@@ -1,8 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// B2 统一视觉设计系统 Token（所有页面必须引用 DS.*，禁止在业务视图中硬编码色值与非网格间距）
+/// B2 统一视觉设计系统 Token（所有页面必须引用 DS.*，支持「经典橙蓝」与「iStat 霓虹粉蓝」双主题实时联动）
 enum DS {
+    /// 当前激活的主题配色（由 AppState 启动与设置变更时实时同步）
+    nonisolated(unsafe) static var activePalette: AccentPalette = .classicOrangeBlue
+
     /// 8pt 基准间距网格（4 / 8 / 12 / 16 / 24 / 32）
     enum Space {
         static let xxs: CGFloat = 4
@@ -22,15 +25,74 @@ enum DS {
 
     /// 全局语义颜色 Token
     enum Colors {
-        // 上传橙
-        static let upload = Color(red: 1.0, green: 0.54, blue: 0.04)
-        static let uploadBright = Color(red: 1.0, green: 0.64, blue: 0.12)
-        static let uploadDeep = Color(red: 0.96, green: 0.39, blue: 0.0)
+        // 上传主色（经典橙 #FF9F0A -> #FF6B00  |  iStat 玫粉 #FF4F9A -> #FF2D78）
+        static var upload: Color {
+            switch DS.activePalette {
+            case .classicOrangeBlue:
+                return Color(red: 1.0, green: 0.54, blue: 0.04)
+            case .istatPinkBlue:
+                return Color(red: 1.0, green: 0.31, blue: 0.604)
+            }
+        }
 
-        // 下载蓝
-        static let download = Color(red: 0.06, green: 0.54, blue: 1.0)
-        static let downloadBright = Color(red: 0.35, green: 0.78, blue: 0.98)
-        static let downloadDeep = Color(red: 0.02, green: 0.40, blue: 0.88)
+        static var uploadBright: Color {
+            switch DS.activePalette {
+            case .classicOrangeBlue:
+                return Color(red: 1.0, green: 0.64, blue: 0.12)
+            case .istatPinkBlue:
+                return Color(red: 1.0, green: 0.42, blue: 0.68)
+            }
+        }
+
+        static var uploadDeep: Color {
+            switch DS.activePalette {
+            case .classicOrangeBlue:
+                return Color(red: 0.96, green: 0.39, blue: 0.0)
+            case .istatPinkBlue:
+                return Color(red: 1.0, green: 0.176, blue: 0.471)
+            }
+        }
+
+        // 下载主色（经典蓝 #0A84FF -> #5AC8FA  |  iStat 电光蓝 #2E8BFF -> #5AC8FA）
+        static var download: Color {
+            switch DS.activePalette {
+            case .classicOrangeBlue:
+                return Color(red: 0.06, green: 0.54, blue: 1.0)
+            case .istatPinkBlue:
+                return Color(red: 0.18, green: 0.545, blue: 1.0)
+            }
+        }
+
+        static var downloadBright: Color {
+            Color(red: 0.35, green: 0.78, blue: 0.98)
+        }
+
+        static var downloadDeep: Color {
+            switch DS.activePalette {
+            case .classicOrangeBlue:
+                return Color(red: 0.02, green: 0.40, blue: 0.88)
+            case .istatPinkBlue:
+                return Color(red: 0.11, green: 0.44, blue: 0.92)
+            }
+        }
+
+        static func previewUpload(for palette: AccentPalette) -> Color {
+            switch palette {
+            case .classicOrangeBlue:
+                return Color(red: 1.0, green: 0.54, blue: 0.04)
+            case .istatPinkBlue:
+                return Color(red: 1.0, green: 0.31, blue: 0.604)
+            }
+        }
+
+        static func previewDownload(for palette: AccentPalette) -> Color {
+            switch palette {
+            case .classicOrangeBlue:
+                return Color(red: 0.06, green: 0.54, blue: 1.0)
+            case .istatPinkBlue:
+                return Color(red: 0.18, green: 0.545, blue: 1.0)
+            }
+        }
 
         // 局域网紫
         static let lan = Color(red: 0.56, green: 0.50, blue: 0.90)
@@ -125,6 +187,24 @@ enum DS {
 
     enum NSColors {
         static let statusAnomaly = NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1.0)
+
+        static var upload: NSColor {
+            switch DS.activePalette {
+            case .classicOrangeBlue:
+                return NSColor(srgbRed: 1.0, green: 0.58, blue: 0.05, alpha: 1.0)
+            case .istatPinkBlue:
+                return NSColor(srgbRed: 1.0, green: 0.31, blue: 0.604, alpha: 1.0)
+            }
+        }
+
+        static var download: NSColor {
+            switch DS.activePalette {
+            case .classicOrangeBlue:
+                return NSColor(srgbRed: 0.08, green: 0.56, blue: 1.0, alpha: 1.0)
+            case .istatPinkBlue:
+                return NSColor(srgbRed: 0.18, green: 0.545, blue: 1.0, alpha: 1.0)
+            }
+        }
     }
 
     /// 字体规范（正文 13pt，次要 11pt secondary，大数字 SF Pro Rounded Semibold）
@@ -155,7 +235,7 @@ enum MetricTextSplitter {
     }
 
     static func splitRate(_ bytesPerSec: Double) -> (number: String, unit: String) {
-        splitFormatted(Fmt.rate(bytesPerSec))
+        splitFormatted(Fmt.rate(bytesPerSec, useBits: Fmt.activeBandwidthUnit == .bitsPerSec))
     }
 
     static func splitFormatted(_ str: String) -> (number: String, unit: String) {

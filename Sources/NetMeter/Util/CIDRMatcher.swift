@@ -194,7 +194,7 @@ enum LANClassifier {
         }
     }
 
-    /// 读取本机物理网卡 (en*) 上的全局单播 IPv6 同链路子网前缀（如 240e:3a5:5022:8bc0::/64），每 15 秒刷新缓存
+    /// 读取本机物理网卡 (en*) 上的全局单播 IPv6 同链路子网前缀（如 2001:db8:1000:2000::/64），每 15 秒刷新缓存
     static func localOnLinkV6Rules() -> [CIDRRule] {
         let now = Date().timeIntervalSince1970
         onLinkLock.lock()

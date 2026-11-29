@@ -58,6 +58,10 @@ final class FlowSampler: @unchecked Sendable {
     private var lastSampleTime = Date()
     private(set) var nettopAvailable = true
 
+    var currentProxyPorts: [Int] {
+        discoveredProxyPorts.compactMap { Int($0) }.sorted()
+    }
+
     func establishInitialBaseline(customRules: [CIDRRule]) {
         _ = sample(customRules: customRules, maxNewConnUpBudget: 0, maxNewConnDownBudget: 0)
     }

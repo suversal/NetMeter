@@ -3,6 +3,9 @@ import SwiftUI
 import AppKit
 
 enum Fmt {
+    /// 全局动态带宽单位偏好（由 AppState 实时同步，作用于菜单栏、Popover 峰值/实时速率与进程速率）
+    nonisolated(unsafe) static var activeBandwidthUnit: BandwidthUnitFormat = .bytesPerSec
+
     /// 十进制单位（1 GB = 10^9 B），与运营商计费口径一致
     static func bytes(_ b: Double) -> String {
         let safe = max(0, b)
@@ -40,9 +43,24 @@ enum Fmt {
         return "\(bytes(safe))/s"
     }
 
-    /// 菜单栏紧凑固定格式（避免宽度跳动），如 "1.2 MB/s"、"340 KB/s"、"0 B/s"
-    static func menuRate(_ bytesPerSec: Double) -> String {
+    /// 菜单栏与紧凑列表固定格式（自动跟随全局带宽单位 MB/s 或 Mbps，避免宽度跳动）
+    static func menuRate(_ bytesPerSec: Double, unit: BandwidthUnitFormat = Fmt.activeBandwidthUnit) -> String {
         let safe = max(0, bytesPerSec)
+        if unit == .bitsPerSec {
+            let bits = safe * 8.0
+            if bits < 800 {
+                return "\(Int(bits)) bps"
+            } else if bits < 1_000_000 {
+                let kb = bits / 1_000.0
+                return kb < 10 ? String(format: "%.1f Kbps", kb) : String(format: "%.0f Kbps", kb)
+            } else if bits < 1_000_000_000 {
+                let mb = bits / 1_000_000.0
+                return mb < 10 ? String(format: "%.1f Mbps", mb) : String(format: "%.0f Mbps", mb)
+            } else {
+                return String(format: "%.2f Gbps", bits / 1_000_000_000.0)
+            }
+        }
+
         if safe < 100 {
             return "\(Int(safe)) B/s"
         }
@@ -61,6 +79,23 @@ enum Fmt {
         } else {
             return String(format: "%.0f %@", v, units[i])
         }
+    }
+
+    /// IP 隐私打码辅助（如 "114.221.35.88" -> "114.•••.•••.88"，状态文案保持原样）
+    static func maskIP(_ ip: String, masked: Bool) -> String {
+        guard masked else { return ip }
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        let v4Parts = trimmed.split(separator: ".")
+        if v4Parts.count == 4, v4Parts.allSatisfy({ UInt8($0) != nil }) {
+            return "\(v4Parts[0]).•••.•••.\(v4Parts[3])"
+        }
+        if trimmed.contains(":") && trimmed.count > 6 {
+            let v6Parts = trimmed.split(separator: ":", omittingEmptySubsequences: true)
+            if let first = v6Parts.first, let last = v6Parts.last, v6Parts.count >= 2 {
+                return "\(first):••••:\(last)"
+            }
+        }
+        return ip
     }
 
     static func mbps(_ bytesPerSec: Double) -> String {
@@ -142,6 +177,13 @@ enum Fmt {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "M月d日 HH:mm"
+        return f
+    }()
+
+    static let shortStartTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
         return f
     }()
 

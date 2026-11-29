@@ -1,6 +1,7 @@
 import Foundation
 
 enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case graphAndDualLine = "graphDualLine"
     case dualLine = "dualLine"
     case wanUploadOnly = "wanUpload"
     case iconOnly = "iconOnly"
@@ -9,9 +10,103 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
+        case .graphAndDualLine: return "微缩频谱 + 双行速率（iStat 风格）"
         case .dualLine: return "双行速率（↑ 上传 / ↓ 下载）"
         case .wanUploadOnly: return "仅公网上传速率"
         case .iconOnly: return "仅显示图标"
+        }
+    }
+}
+
+enum BandwidthUnitFormat: String, Codable, CaseIterable, Identifiable, Sendable {
+    case bytesPerSec = "bytes"
+    case bitsPerSec = "bits"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .bytesPerSec: return "字节每秒 (MB/s, KB/s)"
+        case .bitsPerSec: return "比特每秒 (Mbps, Kbps)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .bytesPerSec: return "MB/s · KB/s"
+        case .bitsPerSec: return "Mbps · Kbps"
+        }
+    }
+}
+
+enum PopoverChartStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case centeredBars = "centeredBars"
+    case smoothArea = "smoothArea"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .centeredBars: return "居中镜像频谱"
+        case .smoothArea: return "平滑面积曲线"
+        }
+    }
+}
+
+enum AccentPalette: String, Codable, CaseIterable, Identifiable, Sendable {
+    case classicOrangeBlue = "classic"
+    case istatPinkBlue = "istatPinkBlue"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .classicOrangeBlue: return "经典橙蓝"
+        case .istatPinkBlue: return "iStat 霓虹粉蓝"
+        }
+    }
+}
+
+enum PopoverTabSelection: String, Codable, CaseIterable, Identifiable, Sendable {
+    case liveNetwork = "live"
+    case reconcile = "reconcile"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .liveNetwork: return "网络与实时"
+        case .reconcile: return "流量对账"
+        }
+    }
+}
+
+enum PopoverProcessSortMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case liveRate = "liveRate"
+    case todayWanTotal = "todayWan"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .liveRate: return "实时网速"
+        case .todayWanTotal: return "今日公网"
+        }
+    }
+}
+
+enum PingTargetPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case gateway = "gateway"
+    case aliDNS = "223.5.5.5"
+    case custom = "custom"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .gateway: return "网关"
+        case .aliDNS: return "223.5.5.5"
+        case .custom: return "自定义"
         }
     }
 }
@@ -105,13 +200,23 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     // 网络：自定义局域网 CIDR 列表
     var customLANCIDRs: [String] = []
 
+    // v3.5 iStat 风格视觉与实时诊断定制
+    var bandwidthUnit: BandwidthUnitFormat = .bytesPerSec
+    var chartStyle: PopoverChartStyle = .centeredBars
+    var accentPalette: AccentPalette = .classicOrangeBlue
+    var popoverSelectedTab: PopoverTabSelection = .liveNetwork
+    var popoverProcessSort: PopoverProcessSortMode = .liveRate
+    var maskPublicIPs: Bool = false
+    var pingPreset: PingTargetPreset = .gateway
+    var customPingHost: String = "1.1.1.1"
+
     var parsedCustomRules: [CIDRRule] {
         customLANCIDRs.compactMap { CIDRRule.parse($0) }
     }
 
     init() {}
 
-    /// 向前/向后兼容解码（保证从 v2 settings_v2 JSON 平滑读取所有已有配置，新增 v3 字段自动使用默认值）
+    /// 向前/向后兼容解码（保证从 v2/v3 settings_v2 JSON 平滑读取所有已有配置，新增 v3.5 字段自动使用默认值）
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         menuBarMode = (try? c.decodeIfPresent(MenuBarDisplayMode.self, forKey: .menuBarMode)) ?? .dualLine
@@ -142,5 +247,14 @@ struct AppSettingsData: Codable, Equatable, Sendable {
         globalHotKeyModifiers = (try? c.decodeIfPresent(UInt32.self, forKey: .globalHotKeyModifiers)) ?? 0x0900
         manualRouterWanUploadGB = try? c.decodeIfPresent(Double.self, forKey: .manualRouterWanUploadGB)
         customLANCIDRs = (try? c.decodeIfPresent([String].self, forKey: .customLANCIDRs)) ?? []
+
+        bandwidthUnit = (try? c.decodeIfPresent(BandwidthUnitFormat.self, forKey: .bandwidthUnit)) ?? .bytesPerSec
+        chartStyle = (try? c.decodeIfPresent(PopoverChartStyle.self, forKey: .chartStyle)) ?? .centeredBars
+        accentPalette = (try? c.decodeIfPresent(AccentPalette.self, forKey: .accentPalette)) ?? .classicOrangeBlue
+        popoverSelectedTab = (try? c.decodeIfPresent(PopoverTabSelection.self, forKey: .popoverSelectedTab)) ?? .liveNetwork
+        popoverProcessSort = (try? c.decodeIfPresent(PopoverProcessSortMode.self, forKey: .popoverProcessSort)) ?? .liveRate
+        maskPublicIPs = (try? c.decodeIfPresent(Bool.self, forKey: .maskPublicIPs)) ?? false
+        pingPreset = (try? c.decodeIfPresent(PingTargetPreset.self, forKey: .pingPreset)) ?? .gateway
+        customPingHost = (try? c.decodeIfPresent(String.self, forKey: .customPingHost)) ?? "1.1.1.1"
     }
 }

@@ -146,7 +146,121 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             let width: CGFloat = 68
             statusItem.length = width
             button.image = renderDualLineImage(upText: upStr, downText: downStr, width: width - 4, isAlert: isAlert)
+
+        case .graphAndDualLine:
+            let upStr = Fmt.menuRate(appState.menuUpRate)
+            let downStr = Fmt.menuRate(appState.menuDownRate)
+            let isDarkMenu = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let bars = buildMiniSpectrumBars(count: 11)
+            let barSig = bars.map { "\(Int($0.upNorm * 15)):\(Int($0.downNorm * 15))" }.joined(separator: ",")
+            let key = "gdual|\(upStr)|\(downStr)|\(isAlert)|\(isDarkMenu)|\(appState.settings.accentPalette.rawValue)|\(barSig)"
+            guard key != lastCacheKey else { return }
+            lastCacheKey = key
+            let width: CGFloat = 94
+            statusItem.length = width
+            button.image = renderGraphAndDualLineImage(
+                bars: bars,
+                upText: upStr,
+                downText: downStr,
+                width: width - 4,
+                isAlert: isAlert,
+                isDarkMenu: isDarkMenu
+            )
         }
+    }
+
+    private func buildMiniSpectrumBars(count: Int) -> [(upNorm: CGFloat, downNorm: CGFloat)] {
+        let recent = Array(appState.rateHistory.suffix(count))
+        let padCount = max(0, count - recent.count)
+        let useWan = appState.settings.rateScope == .wanOnly
+
+        var raw: [(u: Double, d: Double)] = Array(repeating: (0, 0), count: padCount)
+        for pt in recent {
+            let u = max(0, useWan ? pt.wanUpRate : pt.totalUpRate)
+            let d = max(0, useWan ? pt.wanDownRate : pt.totalDownRate)
+            raw.append((u, d))
+        }
+
+        let maxU = max(1024.0, (raw.map(\.u).max() ?? 0) * 1.1)
+        let maxD = max(1024.0, (raw.map(\.d).max() ?? 0) * 1.1)
+        return raw.map { item in
+            let un: CGFloat = item.u > 1 ? CGFloat(pow(min(1.0, item.u / maxU), 0.76)) : 0
+            let dn: CGFloat = item.d > 1 ? CGFloat(pow(min(1.0, item.d / maxD), 0.76)) : 0
+            return (un, dn)
+        }
+    }
+
+    private func renderGraphAndDualLineImage(
+        bars: [(upNorm: CGFloat, downNorm: CGFloat)],
+        upText: String,
+        downText: String,
+        width: CGFloat,
+        isAlert: Bool,
+        isDarkMenu: Bool
+    ) -> NSImage {
+        let size = NSSize(width: width, height: 22)
+        let img = NSImage(size: size, flipped: true) { rect in
+            let textFg = isAlert
+                ? DS.NSColors.statusAnomaly
+                : (isDarkMenu ? NSColor.white : NSColor.black)
+            let axisColor = (isDarkMenu ? NSColor.white : NSColor.black).withAlphaComponent(0.24)
+            let upBarColor = isAlert ? DS.NSColors.statusAnomaly : DS.NSColors.upload
+            let downBarColor = isAlert ? DS.NSColors.statusAnomaly : DS.NSColors.download
+
+            // 左侧 22×16pt 微缩镜像频谱图
+            let graphX: CGFloat = 1.0
+            let graphW: CGFloat = 22.0
+            let midY: CGFloat = 11.0
+            let halfH: CGFloat = 7.5
+
+            axisColor.setFill()
+            NSBezierPath(rect: NSRect(x: graphX, y: midY - 0.3, width: graphW, height: 0.6)).fill()
+
+            let count = max(1, bars.count)
+            let gap: CGFloat = 0.65
+            let barW = max(1.2, (graphW - gap * CGFloat(count - 1)) / CGFloat(count))
+
+            for (idx, b) in bars.enumerated() {
+                let bx = graphX + CGFloat(idx) * (barW + gap)
+                if b.upNorm > 0.01 {
+                    let h = max(1.2, b.upNorm * halfH)
+                    upBarColor.setFill()
+                    NSBezierPath(roundedRect: NSRect(x: bx, y: midY - 0.5 - h, width: barW, height: h), xRadius: 0.6, yRadius: 0.6).fill()
+                }
+                if b.downNorm > 0.01 {
+                    let h = max(1.2, b.downNorm * halfH)
+                    downBarColor.setFill()
+                    NSBezierPath(roundedRect: NSRect(x: bx, y: midY + 0.5, width: barW, height: h), xRadius: 0.6, yRadius: 0.6).fill()
+                }
+            }
+
+            // 右侧固定宽度双行等宽数字
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
+            let arrowFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+            let rightStyle = NSMutableParagraphStyle()
+            rightStyle.alignment = .right
+            rightStyle.lineBreakMode = .byClipping
+
+            let numAttrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: textFg,
+                .paragraphStyle: rightStyle,
+            ]
+            let arrowAttrs: [NSAttributedString.Key: Any] = [
+                .font: arrowFont,
+                .foregroundColor: textFg,
+            ]
+
+            let textOriginX: CGFloat = 25.5
+            ("↑" as NSString).draw(in: NSRect(x: textOriginX, y: 0.5, width: 10, height: 10.5), withAttributes: arrowAttrs)
+            (upText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 0.5, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: numAttrs)
+
+            ("↓" as NSString).draw(in: NSRect(x: textOriginX, y: 11.0, width: 10, height: 10.5), withAttributes: arrowAttrs)
+            (downText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 11.0, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: numAttrs)
+            return true
+        }
+        img.isTemplate = false
+        return img
     }
 
     private func renderDualLineImage(upText: String, downText: String, width: CGFloat, isAlert: Bool) -> NSImage {

@@ -81,6 +81,12 @@ enum LocationDetector {
         )
     }
 
+    /// 供实时诊断面板零开销查询当前默认物理网关 IP
+    static func currentGatewayIP(preferredInterface: String = "en0", localIP: String = "") -> String {
+        let hit = physicalGateway(preferredInterface: preferredInterface, localIP: localIP)
+        return hit.ip
+    }
+
     /// 优先通过内核 sysctl(NET_RT_DUMP) 零子进程开销直读物理网卡 (en*) 的真实 default 网关 IP 与 ARP 二层 MAC
     private static func physicalGateway(preferredInterface: String, localIP: String) -> (ip: String, iface: String, mac: String) {
         if let kernelHit = gatewayFromKernelSysctl(preferredInterface: preferredInterface, localIP: localIP),

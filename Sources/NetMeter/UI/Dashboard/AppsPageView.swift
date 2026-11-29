@@ -302,7 +302,7 @@ struct AppsPageView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help(showInspector ? "收起右侧应用详情栏" : "展开右侧应用详情栏")
+            .dsTooltip(showInspector ? "收起右侧应用详情栏" : "展开右侧应用详情栏", id: "apps_inspector_toggle", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
         .frame(height: 38)
@@ -590,7 +590,7 @@ struct AppsPageView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(runningTarget == nil)
-                            .help(runningTarget == nil ? "当前未检测到可退出的用户态应用实例" : "请求 \(app.displayName) 正常退出")
+                            .dsTooltip(runningTarget == nil ? "当前未检测到可退出的用户态应用实例" : "请求 \(app.displayName) 正常退出", id: "apps_quit_btn")
                         }
 
                         if let msg = actionFeedbackMessage {

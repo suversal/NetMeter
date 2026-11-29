@@ -8,10 +8,15 @@ import SwiftUI
 final class AppState: ObservableObject {
     let db: Database
     let collector: TrafficCollector
+    let diagnostics = NetworkDiagnosticsService()
+    private var diagnosticsCancellable: AnyCancellable? = nil
 
     @Published var settings: AppSettingsData {
         didSet {
             guard settings != oldValue else { return }
+            DS.activePalette = settings.accentPalette
+            Fmt.activeBandwidthUnit = settings.bandwidthUnit
+            diagnostics.configure(preset: settings.pingPreset, customHost: settings.customPingHost)
             db.saveSettings(settings)
             collector.updateSettings(settings)
             refreshAggregatedStatsAsync()
@@ -31,6 +36,7 @@ final class AppState: ObservableObject {
 
     var isPopoverVisible: Bool = false {
         didSet {
+            diagnostics.setPopoverVisible(isPopoverVisible)
             if isPopoverVisible && !oldValue {
                 applyLatestSnapshotToPublishedUI()
             }
@@ -72,6 +78,8 @@ final class AppState: ObservableObject {
     @Published var currentMonthBucket: TrafficBucket = TrafficBucket()
     @Published var billingCycleBucket: TrafficBucket = TrafficBucket()
     @Published var top5WanUploadApps: [AppUsageRow] = []
+    @Published var top5WanDownloadApps: [AppUsageRow] = []
+    @Published var liveTop5Processes: [LiveProcessRateItem] = []
     @Published var allTodayRealApps: [AppUsageRow] = []
     @Published var todayCategoryBreakdown: [(category: AppCategory, wanUp: UInt64)] = []
     @Published var todayProxyAttributions: [ProxyAttributionRow] = []
@@ -126,10 +134,16 @@ final class AppState: ObservableObject {
     init(db: Database) {
         let loadedSettings = db.loadSettings()
         let initialBaseline = db.loadBaseline()
+        DS.activePalette = loadedSettings.accentPalette
+        Fmt.activeBandwidthUnit = loadedSettings.bandwidthUnit
         self.db = db
         self.settings = loadedSettings
         self.sinceDate = initialBaseline.since
         self.collector = TrafficCollector(db: db, initialSettings: loadedSettings)
+        self.diagnostics.configure(preset: loadedSettings.pingPreset, customHost: loadedSettings.customPingHost)
+        self.diagnosticsCancellable = self.diagnostics.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let info = NetworkInfoReader.current()
@@ -158,6 +172,10 @@ final class AppState: ObservableObject {
 
     func start() {
         collector.start()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            self?.diagnostics.refreshNetworkAndIPs(force: false)
+        }
     }
 
     func setCategoryOverride(for app: AppUsageRow, category: AppCategory?) {
@@ -228,6 +246,8 @@ final class AppState: ObservableObject {
 
     private func handleSnapshot(_ snap: CollectorLiveSnapshot, didFlush: Bool) {
         latestSnapshot = snap
+        diagnostics.updateDiscoveredProxyPorts(snap.discoveredProxyPorts)
+        diagnostics.notifyLocalIPMaybeChanged(snap.networkSummary.localIP)
 
         switch settings.rateScope {
         case .totalInterface:
@@ -286,6 +306,7 @@ final class AppState: ObservableObject {
         if selectedDashboardSection == .connections || selectedDashboardSection == .apps || activeConnections.isEmpty {
             activeConnections = Array(snap.activeConnections.prefix(250))
         }
+        liveTop5Processes = buildLiveTopProcesses(from: snap)
 
         let curPend = filteredPendingBucket(from: snap)
         if curPend != lastDerivedPendingToday || snap.ongoingEvent != lastDerivedOngoingEvent || allTodayRealApps.isEmpty {
@@ -395,6 +416,13 @@ final class AppState: ObservableObject {
         )
         allTodayRealApps = realRankedApps
         top5WanUploadApps = Array(realRankedApps.prefix(5))
+
+        let realDownRankedApps = buildRealAppDownloadRanking(
+            baseProcs: dbTodayProcsBase,
+            pendingProcs: pendProcs,
+            proxyAttrs: liveAttrs
+        )
+        top5WanDownloadApps = Array(realDownRankedApps.prefix(5))
 
         // 计算按应用分类的今日公网上传汇总（B3.4 & A5）
         var catMap: [AppCategory: UInt64] = [:]
@@ -578,6 +606,184 @@ final class AppState: ObservableObject {
         return displayMap.values
             .filter { $0.wanUp > 0 }
             .sorted { $0.wanUp > $1.wanUp }
+    }
+
+    private func buildRealAppDownloadRanking(
+        baseProcs: [AppUsageRow],
+        pendingProcs: [String: Database.ProcessDeltaRecord],
+        proxyAttrs: [ProxyAttributionRow]
+    ) -> [AppUsageRow] {
+        var rawByKey: [String: AppUsageRow] = [:]
+        for r in baseProcs {
+            let key = ProxyDetector.isProxyCore(r.process) ? "proxy::\(r.process)" : "app::\(r.displayName)"
+            if var cur = rawByKey[key] {
+                cur.wanUp &+= r.wanUp
+                cur.wanDown &+= r.wanDown
+                cur.lanUp &+= r.lanUp
+                cur.lanDown &+= r.lanDown
+                cur.idleWanUp &+= r.idleWanUp
+                rawByKey[key] = cur
+            } else {
+                rawByKey[key] = r
+            }
+        }
+        for (proc, rec) in pendingProcs {
+            let disp = AppResolver.shared.displayName(for: proc, bundleId: rec.bundleId, path: rec.path)
+            let key = ProxyDetector.isProxyCore(proc) ? "proxy::\(proc)" : "app::\(disp)"
+            if var cur = rawByKey[key] {
+                cur.wanUp &+= rec.wanUp
+                cur.wanDown &+= rec.wanDown
+                cur.lanUp &+= rec.lanUp
+                cur.lanDown &+= rec.lanDown
+                cur.idleWanUp &+= rec.idleWanUp
+                if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
+                if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
+                rawByKey[key] = cur
+            } else {
+                let cat = AppCategoryCatalog.classify(process: proc, displayName: disp, bundleId: rec.bundleId, overrides: settings.appCategoryOverrides)
+                rawByKey[key] = AppUsageRow(
+                    process: proc,
+                    displayName: disp,
+                    bundleId: rec.bundleId,
+                    path: rec.path,
+                    category: cat,
+                    wanUp: rec.wanUp,
+                    wanDown: rec.wanDown,
+                    lanUp: rec.lanUp,
+                    lanDown: rec.lanDown,
+                    idleWanUp: rec.idleWanUp
+                )
+            }
+        }
+
+        var displayMap: [String: AppUsageRow] = [:]
+        for (_, row) in rawByKey where !ProxyDetector.isProxyCore(row.process) {
+            displayMap[row.displayName] = row
+        }
+
+        var attributedDownSumByProxy: [String: UInt64] = [:]
+        for attr in proxyAttrs {
+            attributedDownSumByProxy[attr.proxyProcess, default: 0] &+= attr.estWanDown
+            guard attr.appProcess != "__proxy_direct__", attr.estWanDown > 0 else { continue }
+
+            if var existing = displayMap[attr.displayName] {
+                existing.wanUp &+= attr.estWanUp
+                existing.wanDown &+= attr.estWanDown
+                existing.idleWanUp &+= attr.estIdleWanUp
+                existing.isProxiedEstimate = true
+                if existing.bundleId.isEmpty && !attr.bundleId.isEmpty { existing.bundleId = attr.bundleId }
+                if existing.path.isEmpty && !attr.path.isEmpty { existing.path = attr.path }
+                displayMap[attr.displayName] = existing
+            } else {
+                let cat = AppCategoryCatalog.classify(process: attr.appProcess, displayName: attr.displayName, bundleId: attr.bundleId, overrides: settings.appCategoryOverrides)
+                displayMap[attr.displayName] = AppUsageRow(
+                    process: attr.appProcess,
+                    displayName: attr.displayName,
+                    bundleId: attr.bundleId,
+                    path: attr.path,
+                    category: cat,
+                    wanUp: attr.estWanUp,
+                    wanDown: attr.estWanDown,
+                    lanUp: 0,
+                    lanDown: 0,
+                    idleWanUp: attr.estIdleWanUp,
+                    isProxiedEstimate: true
+                )
+            }
+        }
+
+        for (_, proxyRow) in rawByKey where ProxyDetector.isProxyCore(proxyRow.process) && proxyRow.wanDown > 0 {
+            let proc = proxyRow.process
+            let selfDirectDown = proxyAttrs
+                .filter { $0.proxyProcess == proc && $0.appProcess == "__proxy_direct__" }
+                .reduce(UInt64(0)) { $0 &+ $1.estWanDown }
+            let realClientAttrDown = (attributedDownSumByProxy[proc] ?? 0) > selfDirectDown
+                ? ((attributedDownSumByProxy[proc] ?? 0) - selfDirectDown)
+                : 0
+            let residualDown = proxyRow.wanDown > realClientAttrDown ? (proxyRow.wanDown - realClientAttrDown) : 0
+            if residualDown > 0 {
+                var r = proxyRow
+                r.wanDown = residualDown
+                if realClientAttrDown > 0 {
+                    r.displayName = "\(proxyRow.displayName)（未归因/自身）"
+                }
+                displayMap["proxy_down_res::\(proc)"] = r
+            }
+        }
+
+        return displayMap.values
+            .filter { $0.wanDown > 0 }
+            .sorted { $0.wanDown > $1.wanDown }
+    }
+
+    private func buildLiveTopProcesses(from snap: CollectorLiveSnapshot) -> [LiveProcessRateItem] {
+        var byDisplay: [String: LiveProcessRateItem] = [:]
+
+        // 1. 聚合非代理核心的直接物理连接实时速率
+        for conn in snap.activeConnections where !ProxyDetector.isProxyCore(conn.process) {
+            guard conn.upRate > 0.5 || conn.downRate > 0.5 else { continue }
+            if var cur = byDisplay[conn.displayName] {
+                cur.upRate += conn.upRate
+                cur.downRate += conn.downRate
+                byDisplay[conn.displayName] = cur
+            } else {
+                byDisplay[conn.displayName] = LiveProcessRateItem(
+                    process: conn.process,
+                    displayName: conn.displayName,
+                    bundleId: conn.bundleId,
+                    path: conn.path,
+                    upRate: conn.upRate,
+                    downRate: conn.downRate,
+                    isProxied: false
+                )
+            }
+        }
+
+        // 2. 合入经本地代理转发的客户端实时速率（避免只显示 Clash/mihomo 外壳）
+        var proxiedUpSum: Double = 0
+        var proxiedDownSum: Double = 0
+        for pItem in snap.liveProxiedClientRates where pItem.upRate > 0.5 || pItem.downRate > 0.5 {
+            proxiedUpSum += pItem.upRate
+            proxiedDownSum += pItem.downRate
+            if var cur = byDisplay[pItem.displayName] {
+                cur.upRate += pItem.upRate
+                cur.downRate += pItem.downRate
+                cur.isProxied = true
+                byDisplay[pItem.displayName] = cur
+            } else {
+                byDisplay[pItem.displayName] = pItem
+            }
+        }
+
+        // 3. 若代理核心自身有未被客户端覆盖的剩余实时速率，作为残差补充
+        var proxyCoreUp: Double = 0
+        var proxyCoreDown: Double = 0
+        var sampleProxyConn: ActiveConnection? = nil
+        for conn in snap.activeConnections where ProxyDetector.isProxyCore(conn.process) {
+            proxyCoreUp += conn.upRate
+            proxyCoreDown += conn.downRate
+            if sampleProxyConn == nil { sampleProxyConn = conn }
+        }
+        let remUp = max(0, proxyCoreUp - proxiedUpSum)
+        let remDown = max(0, proxyCoreDown - proxiedDownSum)
+        if (remUp > 10 || remDown > 10), let pc = sampleProxyConn {
+            let disp = proxiedUpSum + proxiedDownSum > 10 ? "\(pc.displayName)（自身）" : pc.displayName
+            byDisplay["proxy::\(pc.process)"] = LiveProcessRateItem(
+                process: pc.process,
+                displayName: disp,
+                bundleId: pc.bundleId,
+                path: pc.path,
+                upRate: remUp,
+                downRate: remDown,
+                isProxied: false
+            )
+        }
+
+        return Array(
+            byDisplay.values
+                .sorted { $0.totalRate > $1.totalRate }
+                .prefix(5)
+        )
     }
 
     func openDashboard(section: DashboardSection = .overview, focusProcess: String? = nil) {

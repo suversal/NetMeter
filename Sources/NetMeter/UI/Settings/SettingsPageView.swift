@@ -79,7 +79,10 @@ struct SettingsPageView: View {
                         .background(DS.Colors.statusNormal.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                     }
 
-                    if shouldShow(.general) { generalAndHotKeyCard }
+                    if shouldShow(.general) {
+                        istatCustomizationCard
+                        generalAndHotKeyCard
+                    }
                     if shouldShow(.detection) { detectionAndNotificationsCard }
                     if shouldShow(.billing) { billingCard }
                     if shouldShow(.network) {
@@ -143,6 +146,228 @@ struct SettingsPageView: View {
             }
             .padding(.horizontal, DS.Space.md)
             .padding(.vertical, DS.Space.xs + 2)
+        }
+    }
+
+    // MARK: - 0. v3.5 菜单栏与弹窗视觉定制（iStat 风格实时预览）
+
+    private var istatCustomizationCard: some View {
+        settingsSectionCard(
+            title: "菜单栏与弹窗定制",
+            icon: "paintbrush.pointed",
+            subtitle: "iStat 风格微缩镜像频谱、全局带宽单位、主题高对比配色与实时诊断偏好"
+        ) {
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                // 紧凑实时样式预览条
+                HStack(spacing: DS.Space.md) {
+                    // 模拟菜单栏预览胶囊
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("菜单栏实时预览")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 6) {
+                            if appState.settings.menuBarMode == .iconOnly {
+                                Image(systemName: "arrow.up.arrow.down.circle")
+                                    .font(.system(size: 14, weight: .medium))
+                            } else if appState.settings.menuBarMode == .wanUploadOnly {
+                                Text(verbatim: "↑ \(Fmt.menuRate(1_450_000, unit: appState.settings.bandwidthUnit))")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                            } else {
+                                if appState.settings.menuBarMode == .graphAndDualLine {
+                                    miniPreviewMirroredBars(barCount: 10, height: 16)
+                                        .frame(width: 24, height: 16)
+                                }
+                                VStack(alignment: .trailing, spacing: 0) {
+                                    Text(verbatim: "↑ \(Fmt.menuRate(1_450_000, unit: appState.settings.bandwidthUnit))")
+                                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                    Text(verbatim: "↓ \(Fmt.menuRate(8_620_000, unit: appState.settings.bandwidthUnit))")
+                                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+
+                    Divider().frame(height: 40)
+
+                    // 模拟图表与主题色预览
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: "图表与配色预览 · \(appState.settings.accentPalette.title)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 10) {
+                            if appState.settings.chartStyle == .centeredBars {
+                                miniPreviewMirroredBars(barCount: 18, height: 22)
+                                    .frame(width: 76, height: 22)
+                            } else {
+                                HStack(spacing: 4) {
+                                    Capsule().fill(DS.Colors.uploadGradient).frame(width: 34, height: 6)
+                                    Capsule().fill(DS.Colors.downloadGradient).frame(width: 34, height: 6)
+                                }
+                                .frame(width: 76, height: 22)
+                            }
+
+                            HStack(spacing: 8) {
+                                HStack(spacing: 4) {
+                                    Circle().fill(DS.Colors.upload).frame(width: 7, height: 7)
+                                    Text("上传")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(DS.Colors.upload)
+                                }
+                                HStack(spacing: 4) {
+                                    Circle().fill(DS.Colors.download).frame(width: 7, height: 7)
+                                    Text("下载")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(DS.Colors.download)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(DS.Space.xs + 2)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+
+                Divider()
+
+                settingRow(label: "菜单栏显示模式") {
+                    Picker("", selection: $appState.settings.menuBarMode) {
+                        ForEach(MenuBarDisplayMode.allCases) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .frame(width: 280)
+                }
+
+                settingRow(label: "全局带宽速率单位") {
+                    Picker("", selection: $appState.settings.bandwidthUnit) {
+                        ForEach(BandwidthUnitFormat.allCases) { u in
+                            Text(u.title).tag(u)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
+                }
+
+                settingRow(label: "实时速率图表样式") {
+                    Picker("", selection: $appState.settings.chartStyle) {
+                        ForEach(PopoverChartStyle.allCases) { s in
+                            Text(s.title).tag(s)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
+                }
+
+                settingRow(label: "主题配色方案") {
+                    HStack(spacing: DS.Space.xs) {
+                        paletteChoiceButton(
+                            palette: .classicOrangeBlue,
+                            upPreview: DS.Colors.previewUpload(for: .classicOrangeBlue),
+                            downPreview: DS.Colors.previewDownload(for: .classicOrangeBlue)
+                        )
+                        paletteChoiceButton(
+                            palette: .istatPinkBlue,
+                            upPreview: DS.Colors.previewUpload(for: .istatPinkBlue),
+                            downPreview: DS.Colors.previewDownload(for: .istatPinkBlue)
+                        )
+                    }
+                }
+
+                settingRow(label: "弹窗进程默认排序") {
+                    Picker("", selection: $appState.settings.popoverProcessSort) {
+                        ForEach(PopoverProcessSortMode.allCases) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
+                }
+
+                Divider()
+
+                HStack(spacing: DS.Space.xs) {
+                    Text("弹窗实时 PING 目标")
+                        .font(DS.Typography.body)
+                    Spacer()
+                    Picker("", selection: $appState.settings.pingPreset) {
+                        ForEach(PingTargetPreset.allCases) { p in
+                            Text(p.title).tag(p)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 180)
+
+                    if appState.settings.pingPreset == .custom {
+                        TextField("如 1.1.1.1 或 8.8.8.8", text: $appState.settings.customPingHost)
+                            .textFieldStyle(.roundedBorder)
+                            .font(DS.Typography.monoSmall)
+                            .frame(width: 140)
+                    }
+                }
+            }
+        }
+    }
+
+    private func paletteChoiceButton(palette: AccentPalette, upPreview: Color, downPreview: Color) -> some View {
+        let selected = appState.settings.accentPalette == palette
+        return Button {
+            appState.settings.accentPalette = palette
+        } label: {
+            HStack(spacing: 6) {
+                HStack(spacing: 2) {
+                    Circle().fill(upPreview).frame(width: 9, height: 9)
+                    Circle().fill(downPreview).frame(width: 9, height: 9)
+                }
+                Text(verbatim: palette.title)
+                    .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                selected ? upPreview.opacity(0.14) : DS.Colors.subtleFill(colorScheme),
+                in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .strokeBorder(selected ? upPreview.opacity(0.65) : DS.Colors.cardBorder(colorScheme), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func miniPreviewMirroredBars(barCount: Int, height: CGFloat) -> some View {
+        let sampleUp: [CGFloat] = [0.2, 0.45, 0.3, 0.8, 0.95, 0.55, 0.35, 0.7, 0.5, 0.85, 0.4, 0.6, 0.9, 0.5, 0.3, 0.65, 0.75, 0.45]
+        let sampleDown: [CGFloat] = [0.35, 0.6, 0.85, 0.5, 0.4, 0.9, 0.75, 0.45, 0.65, 0.55, 0.8, 0.4, 0.5, 0.7, 0.6, 0.85, 0.5, 0.7]
+        let halfH = max(4, (height - 2) / 2.0)
+
+        return HStack(spacing: 1.2) {
+            ForEach(0..<barCount, id: \.self) { i in
+                let u = sampleUp[i % sampleUp.count] * halfH
+                let d = sampleDown[i % sampleDown.count] * halfH
+                VStack(spacing: 0.8) {
+                    Spacer(minLength: 0)
+                    RoundedRectangle(cornerRadius: 0.8)
+                        .fill(DS.Colors.upload)
+                        .frame(width: 2.2, height: max(1.5, u))
+                    RoundedRectangle(cornerRadius: 0.8)
+                        .fill(DS.Colors.download)
+                        .frame(width: 2.2, height: max(1.5, d))
+                    Spacer(minLength: 0)
+                }
+                .frame(height: height)
+            }
         }
     }
 

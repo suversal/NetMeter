@@ -461,6 +461,7 @@ struct OverviewPageView: View {
     private var realtimeChartCard: some View {
         let curUp = realtimeScope == .wanOnly ? appState.wanUpRate : appState.totalUpRate
         let curDown = realtimeScope == .wanOnly ? appState.wanDownRate : appState.totalDownRate
+        let isMirrored = appState.settings.chartStyle == .centeredBars
 
         return DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
@@ -476,9 +477,9 @@ struct OverviewPageView: View {
                                     .font(DS.Typography.monoSmall)
                                     .monospacedDigit()
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.76)
+                                    .minimumScaleFactor(0.74)
                                     .foregroundStyle(DS.Colors.upload)
-                                    .frame(width: 152, alignment: .leading)
+                                    .frame(width: 138, alignment: .leading)
                             }
                             HStack(spacing: 4) {
                                 Circle().fill(DS.Colors.download).frame(width: 7, height: 7)
@@ -486,14 +487,23 @@ struct OverviewPageView: View {
                                     .font(DS.Typography.monoSmall)
                                     .monospacedDigit()
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.76)
+                                    .minimumScaleFactor(0.74)
                                     .foregroundStyle(DS.Colors.download)
-                                    .frame(width: 152, alignment: .leading)
+                                    .frame(width: 138, alignment: .leading)
                             }
                         }
                     }
 
-                    Spacer(minLength: DS.Space.xs)
+                    Spacer(minLength: DS.Space.xxs)
+
+                    Picker("", selection: $appState.settings.chartStyle) {
+                        Text("镜像频谱").tag(PopoverChartStyle.centeredBars)
+                        Text("面积曲线").tag(PopoverChartStyle.smoothArea)
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .fixedSize()
 
                     Picker("", selection: $realtimeScope) {
                         Text("仅公网").tag(RateScopeMode.wanOnly)
@@ -516,132 +526,144 @@ struct OverviewPageView: View {
                 }
                 .frame(height: 38)
 
-                Chart {
-                    ForEach(filteredRealtimePoints) { pt in
-                        let dRate = max(0, realtimeScope == .wanOnly ? pt.wanDownRate : pt.totalDownRate)
-                        let uRate = max(0, realtimeScope == .wanOnly ? pt.wanUpRate : pt.totalUpRate)
+                if isMirrored {
+                    DSCenteredMirroredRateChart(
+                        points: filteredRealtimePoints,
+                        windowSeconds: TimeInterval(realtimeMinutes * 60),
+                        scope: realtimeScope,
+                        axisSide: .leading,
+                        showBottomTimeAxis: true,
+                        externalHoveredPoint: hoveredRatePoint
+                    )
+                    .frame(height: 152)
+                } else {
+                    Chart {
+                        ForEach(filteredRealtimePoints) { pt in
+                            let dRate = max(0, realtimeScope == .wanOnly ? pt.wanDownRate : pt.totalDownRate)
+                            let uRate = max(0, realtimeScope == .wanOnly ? pt.wanUpRate : pt.totalUpRate)
 
-                        AreaMark(
-                            x: .value("时间", pt.date),
-                            y: .value("速率", dRate),
-                            series: .value("类型", "下载")
-                        )
-                        .interpolationMethod(.monotone)
-                        .foregroundStyle(DS.Colors.downloadAreaGradient)
+                            AreaMark(
+                                x: .value("时间", pt.date),
+                                y: .value("速率", dRate),
+                                series: .value("类型", "下载")
+                            )
+                            .interpolationMethod(.monotone)
+                            .foregroundStyle(DS.Colors.downloadAreaGradient)
 
-                        LineMark(
-                            x: .value("时间", pt.date),
-                            y: .value("速率", dRate),
-                            series: .value("类型", "下载")
-                        )
-                        .interpolationMethod(.monotone)
-                        .lineStyle(StrokeStyle(lineWidth: 1.8))
-                        .foregroundStyle(DS.Colors.download)
+                            LineMark(
+                                x: .value("时间", pt.date),
+                                y: .value("速率", dRate),
+                                series: .value("类型", "下载")
+                            )
+                            .interpolationMethod(.monotone)
+                            .lineStyle(StrokeStyle(lineWidth: 1.8))
+                            .foregroundStyle(DS.Colors.download)
 
-                        AreaMark(
-                            x: .value("时间", pt.date),
-                            y: .value("速率", uRate),
-                            series: .value("类型", "上传")
-                        )
-                        .interpolationMethod(.monotone)
-                        .foregroundStyle(DS.Colors.uploadAreaGradient)
+                            AreaMark(
+                                x: .value("时间", pt.date),
+                                y: .value("速率", uRate),
+                                series: .value("类型", "上传")
+                            )
+                            .interpolationMethod(.monotone)
+                            .foregroundStyle(DS.Colors.uploadAreaGradient)
 
-                        LineMark(
-                            x: .value("时间", pt.date),
-                            y: .value("速率", uRate),
-                            series: .value("类型", "上传")
-                        )
-                        .interpolationMethod(.monotone)
-                        .lineStyle(StrokeStyle(lineWidth: 1.8))
-                        .foregroundStyle(DS.Colors.upload)
+                            LineMark(
+                                x: .value("时间", pt.date),
+                                y: .value("速率", uRate),
+                                series: .value("类型", "上传")
+                            )
+                            .interpolationMethod(.monotone)
+                            .lineStyle(StrokeStyle(lineWidth: 1.8))
+                            .foregroundStyle(DS.Colors.upload)
+                        }
+
+                        if let hp = hoveredRatePoint {
+                            RuleMark(x: .value("悬停", hp.date))
+                                .foregroundStyle(Color.secondary.opacity(0.45))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        }
                     }
-
-                    if let hp = hoveredRatePoint {
-                        RuleMark(x: .value("悬停", hp.date))
-                            .foregroundStyle(Color.secondary.opacity(0.45))
-                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                    }
-                }
-                .chartYScale(domain: .automatic(includesZero: true))
-                .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: 5)) { value in
-                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                            .foregroundStyle(DS.Colors.chartGrid)
-                        AxisValueLabel {
-                            if let d = value.as(Date.self) {
-                                Text(verbatim: Fmt.timeHMSFormatter.string(from: d))
-                                    .font(DS.Typography.monoCaption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
+                    .chartYScale(domain: .automatic(includesZero: true))
+                    .chartXAxis {
+                        AxisMarks(values: .automatic(desiredCount: 5)) { value in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                                .foregroundStyle(DS.Colors.chartGrid)
+                            AxisValueLabel {
+                                if let d = value.as(Date.self) {
+                                    Text(verbatim: Fmt.timeHMSFormatter.string(from: d))
+                                        .font(DS.Typography.monoCaption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
-                }
-                .chartYAxis {
-                    AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                            .foregroundStyle(DS.Colors.chartGrid)
-                        AxisValueLabel {
-                            if let v = value.as(Double.self) {
-                                Text(verbatim: Fmt.menuRate(max(0, v)))
-                                    .font(DS.Typography.monoCaption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 58, alignment: .trailing)
+                    .chartYAxis {
+                        AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                                .foregroundStyle(DS.Colors.chartGrid)
+                            AxisValueLabel {
+                                if let v = value.as(Double.self) {
+                                    Text(verbatim: Fmt.menuRate(max(0, v)))
+                                        .font(DS.Typography.monoCaption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 58, alignment: .trailing)
+                                }
                             }
                         }
                     }
-                }
-                .chartLegend(.hidden)
-                .chartOverlay { proxy in
-                    GeometryReader { geo in
-                        ZStack(alignment: .topLeading) {
-                            Rectangle()
-                                .fill(Color.clear)
-                                .contentShape(Rectangle())
-                                .onContinuousHover { phase in
-                                    switch phase {
-                                    case .active(let loc):
-                                        if let plotFrame = proxy.plotFrame {
-                                            let plotRect = geo[plotFrame]
-                                            let x = loc.x - plotRect.origin.x
-                                            if x >= -4 && x <= plotRect.width + 4,
-                                               let date: Date = proxy.value(atX: min(max(0, x), plotRect.width)) {
-                                                hoveredRatePoint = filteredRealtimePoints.min(by: {
-                                                    abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
-                                                })
-                                            } else {
-                                                hoveredRatePoint = nil
+                    .chartLegend(.hidden)
+                    .chartOverlay { proxy in
+                        GeometryReader { geo in
+                            ZStack(alignment: .topLeading) {
+                                Rectangle()
+                                    .fill(Color.clear)
+                                    .contentShape(Rectangle())
+                                    .onContinuousHover { phase in
+                                        switch phase {
+                                        case .active(let loc):
+                                            if let plotFrame = proxy.plotFrame {
+                                                let plotRect = geo[plotFrame]
+                                                let x = loc.x - plotRect.origin.x
+                                                if x >= -4 && x <= plotRect.width + 4,
+                                                   let date: Date = proxy.value(atX: min(max(0, x), plotRect.width)) {
+                                                    hoveredRatePoint = filteredRealtimePoints.min(by: {
+                                                        abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
+                                                    })
+                                                } else {
+                                                    hoveredRatePoint = nil
+                                                }
                                             }
+                                        case .ended:
+                                            hoveredRatePoint = nil
                                         }
-                                    case .ended:
-                                        hoveredRatePoint = nil
+                                    }
+
+                                if let hp = hoveredRatePoint, let plotFrame = proxy.plotFrame {
+                                    let plotRect = geo[plotFrame]
+                                    let hUp = realtimeScope == .wanOnly ? hp.wanUpRate : hp.totalUpRate
+                                    let hDown = realtimeScope == .wanOnly ? hp.wanDownRate : hp.totalDownRate
+                                    let anchorX = proxy.position(forX: hp.date) ?? (plotRect.width / 2)
+                                    DSPlotFloatingTooltip(
+                                        plotRect: plotRect,
+                                        anchorX: anchorX,
+                                        chipWidth: DSChartTooltipChip.Style.regular.totalWidth,
+                                        chipHeight: DSChartTooltipChip.Style.regular.height
+                                    ) {
+                                        DSChartTooltipChip(
+                                            title: Fmt.timeHMSFormatter.string(from: hp.date),
+                                            uploadText: Fmt.menuRate(hUp),
+                                            downloadText: Fmt.menuRate(hDown),
+                                            style: .regular
+                                        )
                                     }
                                 }
-
-                            if let hp = hoveredRatePoint, let plotFrame = proxy.plotFrame {
-                                let plotRect = geo[plotFrame]
-                                let hUp = realtimeScope == .wanOnly ? hp.wanUpRate : hp.totalUpRate
-                                let hDown = realtimeScope == .wanOnly ? hp.wanDownRate : hp.totalDownRate
-                                let anchorX = proxy.position(forX: hp.date) ?? (plotRect.width / 2)
-                                DSPlotFloatingTooltip(
-                                    plotRect: plotRect,
-                                    anchorX: anchorX,
-                                    chipWidth: DSChartTooltipChip.Style.regular.totalWidth,
-                                    chipHeight: DSChartTooltipChip.Style.regular.height
-                                ) {
-                                    DSChartTooltipChip(
-                                        title: Fmt.timeHMSFormatter.string(from: hp.date),
-                                        uploadText: Fmt.menuRate(hUp),
-                                        downloadText: Fmt.menuRate(hDown),
-                                        style: .regular
-                                    )
-                                }
                             }
                         }
                     }
+                    .frame(height: 152)
                 }
-                .frame(height: 152)
             }
         }
     }

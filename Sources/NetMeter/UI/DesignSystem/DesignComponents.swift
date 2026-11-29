@@ -466,6 +466,553 @@ struct DSInsightPreviewOverlayCard: View {
     }
 }
 
+/// v3.5 iStat 标志性「居中镜像频谱图」：固定 60 个等宽时间槽位，中央水平零轴线，上半轴向上生长上传柱、下半轴向下生长下载柱，悬停竖向准星与边界钳制浮动气泡（0.0pt 布局位移）
+struct DSCenteredMirroredRateChart: View {
+    enum AxisSide {
+        case leading
+        case trailing
+        case none
+    }
+
+    struct MirroredSlot {
+        let index: Int
+        let date: Date
+        let upRate: Double
+        let downRate: Double
+    }
+
+    let points: [RatePoint]
+    let windowSeconds: TimeInterval
+    let scope: RateScopeMode
+    var slotCount: Int = 60
+    var axisSide: AxisSide = .trailing
+    var showBottomTimeAxis: Bool = false
+    var externalHoveredPoint: RatePoint? = nil
+
+    @State private var hoveredSlotIndex: Int? = nil
+
+    private var slots: [MirroredSlot] {
+        let count = max(12, slotCount)
+        let safeWindow = max(10, windowSeconds)
+        let endDate = points.last?.date ?? Date()
+        let endTs = endDate.timeIntervalSince1970
+        let startTs = endTs - safeWindow
+        let slotDt = safeWindow / Double(count)
+
+        let raw: [(ts: Double, up: Double, down: Double)] = points.map { pt in
+            let u = max(0, scope == .wanOnly ? pt.wanUpRate : pt.totalUpRate)
+            let d = max(0, scope == .wanOnly ? pt.wanDownRate : pt.totalDownRate)
+            return (pt.date.timeIntervalSince1970, u, d)
+        }
+
+        var result: [MirroredSlot] = []
+        result.reserveCapacity(count)
+        var cursor = 0
+        let maxBridgeGap = max(5.2, slotDt * 2.8)
+
+        for i in 0..<count {
+            let t = startTs + (Double(i) + 0.5) * slotDt
+            let slotDate = Date(timeIntervalSince1970: t)
+
+            guard !raw.isEmpty else {
+                result.append(MirroredSlot(index: i, date: slotDate, upRate: 0, downRate: 0))
+                continue
+            }
+
+            while cursor + 1 < raw.count && raw[cursor + 1].ts <= t {
+                cursor += 1
+            }
+
+            var uVal: Double = 0
+            var dVal: Double = 0
+
+            if t < raw[0].ts {
+                if raw[0].ts - t <= slotDt * 0.9 {
+                    uVal = raw[0].up
+                    dVal = raw[0].down
+                }
+            } else if cursor + 1 < raw.count {
+                let p0 = raw[cursor]
+                let p1 = raw[cursor + 1]
+                let span = p1.ts - p0.ts
+                if span > 0.001 && span <= maxBridgeGap {
+                    let frac = min(1.0, max(0.0, (t - p0.ts) / span))
+                    uVal = p0.up + (p1.up - p0.up) * frac
+                    dVal = p0.down + (p1.down - p0.down) * frac
+                } else if abs(t - p0.ts) <= slotDt {
+                    uVal = p0.up
+                    dVal = p0.down
+                } else if abs(p1.ts - t) <= slotDt {
+                    uVal = p1.up
+                    dVal = p1.down
+                }
+            } else {
+                let last = raw[raw.count - 1]
+                if t - last.ts <= max(2.5, slotDt * 1.2) {
+                    uVal = last.up
+                    dVal = last.down
+                }
+            }
+
+            result.append(MirroredSlot(index: i, date: slotDate, upRate: uVal, downRate: dVal))
+        }
+        return result
+    }
+
+    private func resolvedHoverSlot(in slotList: [MirroredSlot]) -> MirroredSlot? {
+        if let hi = hoveredSlotIndex, hi >= 0 && hi < slotList.count {
+            return slotList[hi]
+        }
+        if let ext = externalHoveredPoint, !slotList.isEmpty {
+            return slotList.min(by: { abs($0.date.timeIntervalSince(ext.date)) < abs($1.date.timeIntervalSince(ext.date)) })
+        }
+        return nil
+    }
+
+    var body: some View {
+        let slotList = slots
+        let peakUp = slotList.map(\.upRate).max() ?? 0
+        let peakDown = slotList.map(\.downRate).max() ?? 0
+        let scaleUp = max(1024.0, peakUp * 1.12)
+        let scaleDown = max(1024.0, peakDown * 1.12)
+        let axisWidth: CGFloat = {
+            switch axisSide {
+            case .leading: return 60
+            case .trailing: return 54
+            case .none: return 0
+            }
+        }()
+        let bottomAxisHeight: CGFloat = showBottomTimeAxis ? 17 : 0
+        let activeHover = resolvedHoverSlot(in: slotList)
+
+        GeometryReader { geo in
+            let plotX: CGFloat = axisSide == .leading ? (axisWidth + 4) : 0
+            let plotW: CGFloat = axisSide == .none
+                ? max(60, geo.size.width)
+                : max(60, geo.size.width - axisWidth - 4)
+            let plotH = max(28, geo.size.height - bottomAxisHeight)
+            let plotRect = CGRect(x: plotX, y: 0, width: plotW, height: plotH)
+
+            ZStack(alignment: .topLeading) {
+                Canvas { ctx, _ in
+                    let midY = plotRect.midY
+                    let halfH = max(6, (plotRect.height - 4) / 2.0)
+
+                    // 顶部与底部极细虚线参考网格
+                    for yPos in [plotRect.minY + 1.5, plotRect.maxY - 1.5] {
+                        var gridPath = Path()
+                        gridPath.move(to: CGPoint(x: plotRect.minX, y: yPos))
+                        gridPath.addLine(to: CGPoint(x: plotRect.maxX, y: yPos))
+                        ctx.stroke(
+                            gridPath,
+                            with: .color(DS.Colors.chartGrid),
+                            style: StrokeStyle(lineWidth: 0.5, dash: [3, 3])
+                        )
+                    }
+
+                    // 中央零轴水平细线
+                    var zeroAxis = Path()
+                    zeroAxis.move(to: CGPoint(x: plotRect.minX, y: midY))
+                    zeroAxis.addLine(to: CGPoint(x: plotRect.maxX, y: midY))
+                    ctx.stroke(zeroAxis, with: .color(Color.primary.opacity(0.16)), lineWidth: 0.8)
+
+                    let count = max(1, slotList.count)
+                    let gap: CGFloat = max(1.0, min(2.2, plotRect.width * 0.0042))
+                    let barW = max(1.6, (plotRect.width - gap * CGFloat(count - 1)) / CGFloat(count))
+                    let corner = min(1.8, barW * 0.48)
+
+                    let upShading = GraphicsContext.Shading.linearGradient(
+                        Gradient(colors: [DS.Colors.uploadBright, DS.Colors.uploadDeep]),
+                        startPoint: CGPoint(x: 0, y: plotRect.minY),
+                        endPoint: CGPoint(x: 0, y: midY)
+                    )
+                    let downShading = GraphicsContext.Shading.linearGradient(
+                        Gradient(colors: [DS.Colors.downloadDeep, DS.Colors.downloadBright]),
+                        startPoint: CGPoint(x: 0, y: midY),
+                        endPoint: CGPoint(x: 0, y: plotRect.maxY)
+                    )
+
+                    for s in slotList {
+                        let bx = plotRect.minX + CGFloat(s.index) * (barW + gap)
+                        let isHi = (activeHover?.index == s.index)
+
+                        if s.upRate > 0.5 {
+                            let ratio = min(1.0, s.upRate / scaleUp)
+                            let h = max(1.3, CGFloat(pow(ratio, 0.78)) * halfH)
+                            let r = CGRect(x: bx, y: midY - 0.6 - h, width: barW, height: h)
+                            let path = Path(roundedRect: r, cornerRadius: corner)
+                            ctx.fill(path, with: upShading)
+                            if isHi {
+                                ctx.stroke(path, with: .color(Color.white.opacity(0.65)), lineWidth: 0.6)
+                            }
+                        }
+
+                        if s.downRate > 0.5 {
+                            let ratio = min(1.0, s.downRate / scaleDown)
+                            let h = max(1.3, CGFloat(pow(ratio, 0.78)) * halfH)
+                            let r = CGRect(x: bx, y: midY + 0.6, width: barW, height: h)
+                            let path = Path(roundedRect: r, cornerRadius: corner)
+                            ctx.fill(path, with: downShading)
+                            if isHi {
+                                ctx.stroke(path, with: .color(Color.white.opacity(0.65)), lineWidth: 0.6)
+                            }
+                        }
+                    }
+
+                    // 悬停竖向十字虚线准星
+                    if let hi = activeHover {
+                        let cx = plotRect.minX + CGFloat(hi.index) * (barW + gap) + barW / 2.0
+                        var vLine = Path()
+                        vLine.move(to: CGPoint(x: cx, y: plotRect.minY))
+                        vLine.addLine(to: CGPoint(x: cx, y: plotRect.maxY))
+                        ctx.stroke(
+                            vLine,
+                            with: .color(Color.secondary.opacity(0.55)),
+                            style: StrokeStyle(lineWidth: 1.0, dash: [3, 3])
+                        )
+                    }
+                }
+                .allowsHitTesting(false)
+
+                // 上/中/下固定宽度量程刻度标签（axisSide == .none 时完全隐藏，实现 100% 铺满等宽对齐）
+                if axisSide != .none {
+                    let labelX: CGFloat = axisSide == .leading ? 0 : (plotRect.maxX + 4)
+                    let labelAlign: Alignment = .trailing
+                    VStack(spacing: 0) {
+                        Text(verbatim: peakUp > 0.5 ? Fmt.menuRate(scaleUp) : Fmt.menuRate(0))
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .foregroundStyle(DS.Colors.upload.opacity(0.85))
+                            .frame(width: axisWidth, height: 11, alignment: labelAlign)
+
+                        Spacer(minLength: 0)
+
+                        Text("0")
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                            .frame(width: axisWidth, height: 11, alignment: labelAlign)
+
+                        Spacer(minLength: 0)
+
+                        Text(verbatim: peakDown > 0.5 ? Fmt.menuRate(scaleDown) : Fmt.menuRate(0))
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .foregroundStyle(DS.Colors.download.opacity(0.85))
+                            .frame(width: axisWidth, height: 11, alignment: labelAlign)
+                    }
+                    .frame(width: axisWidth, height: plotH)
+                    .offset(x: labelX, y: 0)
+                    .allowsHitTesting(false)
+                }
+
+                // 可选底部时间刻度行（供概览页大图使用）
+                if showBottomTimeAxis && slotList.count >= 5 {
+                    let lastIdx = slotList.count - 1
+                    let tickSlotIndices = [0, lastIdx / 4, lastIdx / 2, (lastIdx * 3) / 4, lastIdx]
+                    HStack(spacing: 0) {
+                        ForEach(Array(tickSlotIndices.enumerated()), id: \.offset) { pos, sIdx in
+                            if pos > 0 { Spacer(minLength: 0) }
+                            Text(verbatim: Fmt.timeHMSFormatter.string(from: slotList[sIdx].date))
+                                .font(DS.Typography.monoCaption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(width: plotW, height: 14)
+                    .offset(x: plotX, y: plotH + 3)
+                    .allowsHitTesting(false)
+                }
+
+                // 悬停交互捕获层
+                Rectangle()
+                    .fill(Color.clear)
+                    .frame(width: plotW, height: plotH)
+                    .offset(x: plotX, y: 0)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let loc):
+                            let ratio = min(0.999, max(0.0, loc.x / max(1, plotW)))
+                            hoveredSlotIndex = min(slotList.count - 1, max(0, Int(ratio * Double(slotList.count))))
+                        case .ended:
+                            hoveredSlotIndex = nil
+                        }
+                    }
+
+                // 边界钳制浮动提示胶囊（0.0pt 父级布局影响）
+                if let hi = activeHover {
+                    let anchorX = (CGFloat(hi.index) + 0.5) / CGFloat(max(1, slotList.count)) * plotRect.width
+                    DSPlotFloatingTooltip(
+                        plotRect: plotRect,
+                        anchorX: anchorX,
+                        chipWidth: DSChartTooltipChip.Style.regular.totalWidth,
+                        chipHeight: DSChartTooltipChip.Style.regular.height
+                    ) {
+                        DSChartTooltipChip(
+                            title: Fmt.timeHMSFormatter.string(from: hi.date),
+                            uploadText: Fmt.menuRate(hi.upRate),
+                            downloadText: Fmt.menuRate(hi.downRate),
+                            style: .regular
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 即时零延迟统一浮动提示胶囊（替代系统忽快忽慢的 .help NSToolTipManager，恒定 ~38ms 响应、跨按钮 0ms 平滑跟随、自动边界防裁切、0.0pt 布局位移）
+
+enum DSTooltipPreferredEdge: Equatable, Sendable {
+    case top
+    case bottom
+}
+
+struct DSTooltipItem: Equatable {
+    let id: String
+    var text: String
+    var anchorRect: CGRect
+    let preferredEdge: DSTooltipPreferredEdge
+}
+
+@MainActor
+final class DSTooltipController: ObservableObject {
+    @Published private(set) var activeItem: DSTooltipItem? = nil
+
+    private var hoveredId: String? = nil
+    private var showTask: Task<Void, Never>? = nil
+    private var hideTask: Task<Void, Never>? = nil
+
+    func setHovering(_ hovering: Bool, item: DSTooltipItem) {
+        if hovering {
+            guard !item.text.isEmpty else {
+                clearAll()
+                return
+            }
+            hideTask?.cancel()
+            hideTask = nil
+            showTask?.cancel()
+            showTask = nil
+            hoveredId = item.id
+
+            if activeItem != nil {
+                // 相邻按钮间横扫移动时 0ms 无缝跟随切换
+                withAnimation(.easeOut(duration: 0.09)) {
+                    activeItem = item
+                }
+            } else {
+                // 首次进入按钮恒定 ~38ms 即时淡入
+                showTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 38_000_000)
+                    guard !Task.isCancelled, let self, self.hoveredId == item.id else { return }
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        self.activeItem = item
+                    }
+                }
+            }
+        } else {
+            guard hoveredId == item.id else { return }
+            hoveredId = nil
+            showTask?.cancel()
+            showTask = nil
+            hideTask?.cancel()
+            hideTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                guard !Task.isCancelled, let self, self.hoveredId == nil else { return }
+                withAnimation(.easeOut(duration: 0.10)) {
+                    self.activeItem = nil
+                }
+            }
+        }
+    }
+
+    func updateTextIfActive(id: String, text: String) {
+        guard activeItem?.id == id else { return }
+        if text.isEmpty {
+            activeItem = nil
+        } else {
+            activeItem?.text = text
+        }
+    }
+
+    func updateAnchorIfActive(id: String, rect: CGRect) {
+        guard activeItem?.id == id else { return }
+        activeItem?.anchorRect = rect
+    }
+
+    func clearIfMatches(id: String) {
+        if hoveredId == id { hoveredId = nil }
+        if activeItem?.id == id { activeItem = nil }
+    }
+
+    func clearAll() {
+        showTask?.cancel()
+        showTask = nil
+        hideTask?.cancel()
+        hideTask = nil
+        hoveredId = nil
+        activeItem = nil
+    }
+}
+
+private struct DSTooltipControllerKey: EnvironmentKey {
+    static let defaultValue: DSTooltipController? = nil
+}
+
+private struct DSTooltipSpaceNameKey: EnvironmentKey {
+    static let defaultValue: String = "dsTooltipSpace"
+}
+
+extension EnvironmentValues {
+    var dsTooltipController: DSTooltipController? {
+        get { self[DSTooltipControllerKey.self] }
+        set { self[DSTooltipControllerKey.self] = newValue }
+    }
+
+    var dsTooltipSpaceName: String {
+        get { self[DSTooltipSpaceNameKey.self] }
+        set { self[DSTooltipSpaceNameKey.self] = newValue }
+    }
+}
+
+struct DSInstantTooltipHost<Content: View>: View {
+    let coordinateSpaceName: String
+    let content: Content
+    @StateObject private var controller = DSTooltipController()
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(coordinateSpaceName: String = "dsTooltipSpace", @ViewBuilder content: () -> Content) {
+        self.coordinateSpaceName = coordinateSpaceName
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .coordinateSpace(name: coordinateSpaceName)
+            .environment(\.dsTooltipController, controller)
+            .environment(\.dsTooltipSpaceName, coordinateSpaceName)
+            .overlay(alignment: .topLeading) {
+                if let item = controller.activeItem, !item.text.isEmpty, item.anchorRect.width > 0 {
+                    GeometryReader { geo in
+                        let containerW = max(120, geo.size.width)
+                        let containerH = max(80, geo.size.height)
+                        let nsFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+                        let rawTextW = ceil((item.text as NSString).size(withAttributes: [.font: nsFont]).width)
+                        let pillW = min(containerW - 16, rawTextW + 18)
+                        let pillH: CGFloat = 24
+                        let halfW = pillW / 2.0
+                        let halfH = pillH / 2.0
+
+                        let minX = 8.0 + halfW
+                        let maxX = max(minX, containerW - 8.0 - halfW)
+                        let clampedX = min(max(item.anchorRect.midX, minX), maxX)
+
+                        let aboveY = item.anchorRect.minY - 6.0 - halfH
+                        let belowY = item.anchorRect.maxY + 6.0 + halfH
+                        let useBottom = (item.preferredEdge == .bottom) || (aboveY - halfH < 6.0)
+                        let rawY = useBottom ? belowY : aboveY
+                        let minY = 6.0 + halfH
+                        let maxY = max(minY, containerH - 6.0 - halfH)
+                        let clampedY = min(max(rawY, minY), maxY)
+
+                        Text(verbatim: item.text)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .padding(.horizontal, 9)
+                            .frame(width: pillW, height: pillH)
+                            .background {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(.ultraThickMaterial)
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(DS.Colors.floatingPopoverSurface(colorScheme))
+                                }
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 1)
+                            )
+                            .shadow(
+                                color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+                                radius: 8,
+                                x: 0,
+                                y: 3
+                            )
+                            .position(x: clampedX, y: clampedY)
+                    }
+                    .zIndex(95)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
+            .onDisappear {
+                controller.clearAll()
+            }
+    }
+}
+
+private struct DSInstantTooltipModifier: ViewModifier {
+    let text: String
+    let id: String
+    let preferredEdge: DSTooltipPreferredEdge
+
+    @Environment(\.dsTooltipController) private var controller
+    @Environment(\.dsTooltipSpaceName) private var spaceName
+    @State private var anchorRect: CGRect = .zero
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                GeometryReader { proxy in
+                    let rect = proxy.frame(in: .named(spaceName))
+                    Color.clear
+                        .onAppear {
+                            anchorRect = rect
+                        }
+                        .onChange(of: rect) { _, newRect in
+                            anchorRect = newRect
+                            controller?.updateAnchorIfActive(id: id, rect: newRect)
+                        }
+                }
+            )
+            .onHover { hovering in
+                controller?.setHovering(
+                    hovering,
+                    item: DSTooltipItem(
+                        id: id,
+                        text: text,
+                        anchorRect: anchorRect,
+                        preferredEdge: preferredEdge
+                    )
+                )
+            }
+            .onChange(of: text) { _, newText in
+                controller?.updateTextIfActive(id: id, text: newText)
+            }
+            .onDisappear {
+                controller?.clearIfMatches(id: id)
+            }
+    }
+}
+
+extension View {
+    func dsTooltip(
+        _ text: String,
+        id: String,
+        preferredEdge: DSTooltipPreferredEdge = .top
+    ) -> some View {
+        modifier(DSInstantTooltipModifier(text: text, id: id, preferredEdge: preferredEdge))
+    }
+}
+
 /// B2 骨架屏占位条
 struct DSSkeletonBar: View {
     var width: CGFloat? = nil

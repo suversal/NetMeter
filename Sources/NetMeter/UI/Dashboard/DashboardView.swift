@@ -52,52 +52,54 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebarPane
-                .frame(width: 196)
-                .background(
-                    DSVisualEffectView(
-                        material: .sidebar,
-                        blendingMode: .behindWindow
+        DSInstantTooltipHost(coordinateSpaceName: "dashboardTooltipSpace") {
+            HStack(spacing: 0) {
+                sidebarPane
+                    .frame(width: 196)
+                    .background(
+                        DSVisualEffectView(
+                            material: .sidebar,
+                            blendingMode: .behindWindow
+                        )
+                        .ignoresSafeArea()
                     )
-                    .ignoresSafeArea()
-                )
 
-            Divider()
-
-            VStack(spacing: 0) {
-                unifiedToolbar
                 Divider()
 
-                ZStack {
-                    switch appState.selectedDashboardSection {
-                    case .overview:
-                        OverviewPageView(appState: appState)
-                    case .connections:
-                        ConnectionsPageView(appState: appState)
-                    case .apps:
-                        AppsPageView(appState: appState)
-                    case .destinations:
-                        DestinationsPageView(appState: appState)
-                    case .events:
-                        EventsPageView(appState: appState)
-                    case .history:
-                        HistoryPageView(appState: appState)
-                    case .report:
-                        ReportPageView(appState: appState)
-                    case .settings:
-                        SettingsPageView(appState: appState)
+                VStack(spacing: 0) {
+                    unifiedToolbar
+                    Divider()
+
+                    ZStack {
+                        switch appState.selectedDashboardSection {
+                        case .overview:
+                            OverviewPageView(appState: appState)
+                        case .connections:
+                            ConnectionsPageView(appState: appState)
+                        case .apps:
+                            AppsPageView(appState: appState)
+                        case .destinations:
+                            DestinationsPageView(appState: appState)
+                        case .events:
+                            EventsPageView(appState: appState)
+                        case .history:
+                            HistoryPageView(appState: appState)
+                        case .report:
+                            ReportPageView(appState: appState)
+                        case .settings:
+                            SettingsPageView(appState: appState)
+                        }
                     }
+                    .id(appState.selectedDashboardSection)
+                    .transition(.opacity)
+                    .animation(.easeOut(duration: 0.2), value: appState.selectedDashboardSection)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .id(appState.selectedDashboardSection)
-                .transition(.opacity)
-                .animation(.easeOut(duration: 0.2), value: appState.selectedDashboardSection)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+            .ignoresSafeArea(.container, edges: .top)
         }
-        .ignoresSafeArea(.container, edges: .top)
         .onChange(of: appState.searchFocusTrigger) { _, _ in
             if !supportsSearchField {
                 appState.selectedDashboardSection = .apps
@@ -243,7 +245,7 @@ struct DashboardView: View {
                     .foregroundStyle(DS.Colors.statusNotice)
                     .frame(width: 14, height: 14)
                     .opacity(appState.isUserIdle ? 1 : 0)
-                    .help(appState.isUserIdle ? "当前处于无人值守状态" : "")
+                    .dsTooltip(appState.isUserIdle ? "当前处于无人值守状态" : "", id: "dash_idle_moon")
             }
             .padding(.horizontal, DS.Space.md)
             .frame(height: 46)
@@ -472,7 +474,7 @@ struct DashboardView: View {
                         .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("打开快捷命令面板 (⌘K)")
+                .dsTooltip("打开快捷命令面板 (⌘K)", id: "dash_cmd_k", preferredEdge: .bottom)
             }
             .padding(.horizontal, DS.Space.xs)
             .frame(height: 26)

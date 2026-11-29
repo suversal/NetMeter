@@ -115,7 +115,7 @@ struct HistoryPageView: View {
                     Image(systemName: "chevron.left")
                         .frame(width: 24, height: 22)
                 }
-                .help("更早周期")
+                .dsTooltip("更早周期", id: "hist_prev", preferredEdge: .bottom)
 
                 Text(verbatim: rangeTitle)
                     .font(DS.Typography.monoSmall)
@@ -130,7 +130,7 @@ struct HistoryPageView: View {
                         .frame(width: 24, height: 22)
                 }
                 .disabled(pageOffset == 0)
-                .help("更新周期")
+                .dsTooltip("更新周期", id: "hist_next", preferredEdge: .bottom)
 
                 if pageOffset > 0 {
                     Button("回到最新") {

@@ -1,5 +1,18 @@
 import Foundation
 
+struct LiveProcessRateItem: Identifiable, Equatable, Sendable {
+    var id: String { displayName }
+    let process: String
+    let displayName: String
+    let bundleId: String
+    let path: String
+    var upRate: Double
+    var downRate: Double
+    var isProxied: Bool
+
+    var totalRate: Double { upRate + downRate }
+}
+
 struct CollectorLiveSnapshot: Sendable {
     let timestamp: Date
     let activeLocation: NetworkLocationRecord
@@ -16,6 +29,8 @@ struct CollectorLiveSnapshot: Sendable {
     let pendingTodayProxyAttrsByLoc: [String: [String: Database.ProxyAttributionRecord]]
     let ongoingEvent: UploadEventRecord?
     let activeConnections: [ActiveConnection]
+    let liveProxiedClientRates: [LiveProcessRateItem]
+    let discoveredProxyPorts: [Int]
     let nettopAvailable: Bool
     let networkSummary: NetworkSummary
     let cumulative64: [String: IfStat]
@@ -71,6 +86,7 @@ final class TrafficCollector: @unchecked Sendable {
     private var pendingDestHours: [Database.HourLocKey: [String: Database.DestinationDeltaRecord]] = [:]
 
     private var cachedConnections: [ActiveConnection] = []
+    private var cachedLiveProxyRates: [LiveProcessRateItem] = []
     private var cachedNetwork: NetworkSummary = .placeholder
     private var lastNetworkCheckAt: Date = .distantPast
     private var lastPruneAt: Date = Date()
@@ -258,6 +274,19 @@ final class TrafficCollector: @unchecked Sendable {
             windowIfDownBudget = 0
 
             lastFlowSampleAt = flowRes.now
+            let safeDt = max(0.25, flowRes.dt)
+            cachedLiveProxyRates = flowRes.proxyClientDeltas.values.map { item in
+                let disp = AppResolver.shared.displayName(for: item.process, bundleId: item.bundleId, path: item.path)
+                return LiveProcessRateItem(
+                    process: item.process,
+                    displayName: disp,
+                    bundleId: item.bundleId,
+                    path: item.path,
+                    upRate: Double(item.upBytes) / safeDt,
+                    downRate: Double(item.downBytes) / safeDt,
+                    isProxied: true
+                )
+            }
             let (eventApps, eventDests) = recordFlowDeltaLocked(flowRes, isIdle: isIdle)
 
             let effectiveWanRate = min(latestWanUpRate, max(ifRes.totalUpRate, latestWanUpRate))
@@ -750,6 +779,8 @@ final class TrafficCollector: @unchecked Sendable {
             pendingTodayProxyAttrsByLoc: pendingAttrsByLoc,
             ongoingEvent: latestOngoingEvent,
             activeConnections: cachedConnections,
+            liveProxiedClientRates: cachedLiveProxyRates,
+            discoveredProxyPorts: flowSampler.currentProxyPorts,
             nettopAvailable: flowSampler.nettopAvailable,
             networkSummary: cachedNetwork,
             cumulative64: interfaceSampler.cumulative64,

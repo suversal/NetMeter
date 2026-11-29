@@ -274,7 +274,7 @@ struct DestinationsPageView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help(showInspector ? "收起去向详情栏" : "展开去向详情栏")
+            .dsTooltip(showInspector ? "收起去向详情栏" : "展开去向详情栏", id: "dest_inspector_toggle", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
         .frame(height: 40)
