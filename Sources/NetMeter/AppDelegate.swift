@@ -1,0 +1,232 @@
+import AppKit
+import Darwin
+import Foundation
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let db: Database = {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--db-path"), idx + 1 < args.count {
+            return Database(customURL: URL(fileURLWithPath: args[idx + 1]))
+        }
+        if args.contains("--verify-hover-layout") {
+            let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("netmeter_delegate_tmp_\(ProcessInfo.processInfo.processIdentifier).sqlite")
+            return Database(customURL: tmp)
+        }
+        return Database()
+    }()
+    lazy var appState = AppState(db: db)
+    var statusBarController: StatusBarController?
+    var dashboardWindowController: DashboardWindowController?
+    var alertManager: AlertManager?
+
+    private var sigtermSource: DispatchSourceSignal?
+    private var sigintSource: DispatchSourceSignal?
+    private var isTerminatingAfterFlush = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
+        setupSignalHandlers()
+        setupSleepObserver()
+
+        dashboardWindowController = DashboardWindowController(appState: appState)
+        alertManager = AlertManager(appState: appState)
+        statusBarController = StatusBarController(appState: appState)
+
+        setupGlobalHotKey()
+
+        let args = CommandLine.arguments
+        if let verifyIdx = args.firstIndex(of: "--verify-hover-layout"), verifyIdx + 1 < args.count {
+            let outDir = args[verifyIdx + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                ScreenCaptureHelper.runHoverLayoutVerificationAndExit(outputDir: outDir)
+            }
+            return
+        }
+        if let renderIdx = args.firstIndex(of: "--render-v4-screens"), renderIdx + 1 < args.count {
+            let outDir = args[renderIdx + 1]
+            appState.start()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self else { return }
+                ScreenCaptureHelper.runAllCapturesAndExit(appState: self.appState, outputDir: outDir)
+            }
+            return
+        }
+
+        appState.start()
+        if let idx = args.firstIndex(of: "--open-dashboard") {
+            var sec: DashboardSection = .overview
+            if idx + 1 < args.count {
+                switch args[idx + 1] {
+                case "overview": sec = .overview
+                case "connections": sec = .connections
+                case "apps": sec = .apps
+                case "destinations": sec = .destinations
+                case "events": sec = .events
+                case "history": sec = .history
+                case "report": sec = .report
+                case "settings": sec = .settings
+                default: sec = .overview
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.dashboardWindowController?.showWindow(section: sec)
+            }
+        } else if args.contains("--open-popover") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.statusBarController?.showPopover()
+            }
+        }
+    }
+
+    private func setupGlobalHotKey() {
+        GlobalHotKeyManager.shared.onHotKeyPressed = { [weak self] in
+            self?.statusBarController?.togglePopover()
+        }
+        let s = appState.settings
+        GlobalHotKeyManager.shared.apply(
+            enabled: s.globalHotKeyEnabled,
+            keyCode: s.globalHotKeyCode,
+            modifiers: s.globalHotKeyModifiers
+        )
+        appState.onHotKeySettingsChanged = { [weak self] in
+            guard let self else { return }
+            let cfg = self.appState.settings
+            GlobalHotKeyManager.shared.apply(
+                enabled: cfg.globalHotKeyEnabled,
+                keyCode: cfg.globalHotKeyCode,
+                modifiers: cfg.globalHotKeyModifiers
+            )
+        }
+    }
+
+    /// 退出前采用 AppKit 官方异步推迟机制落盘内存缓冲，零主线程阻塞
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isTerminatingAfterFlush {
+            return .terminateNow
+        }
+        isTerminatingAfterFlush = true
+        GlobalHotKeyManager.shared.unregister()
+        appState.collector.flushPendingAsync {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // 1. 应用菜单
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "打开主面板", action: #selector(openMainWindow), keyEquivalent: "o")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 NetMeter", action: #selector(quitApp), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        // 2. 编辑菜单
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        // 3. A10 导航与快捷操作菜单（⌘1…⌘7、⌘F、⌘K）
+        let navMenuItem = NSMenuItem()
+        mainMenu.addItem(navMenuItem)
+        let navMenu = NSMenu(title: "导航")
+        navMenu.addItem(withTitle: "概览", action: #selector(switchTab1), keyEquivalent: "1")
+        navMenu.addItem(withTitle: "实时连接", action: #selector(switchTab2), keyEquivalent: "2")
+        navMenu.addItem(withTitle: "应用", action: #selector(switchTab3), keyEquivalent: "3")
+        navMenu.addItem(withTitle: "去向", action: #selector(switchTab4), keyEquivalent: "4")
+        navMenu.addItem(withTitle: "事件", action: #selector(switchTab5), keyEquivalent: "5")
+        navMenu.addItem(withTitle: "历史", action: #selector(switchTab6), keyEquivalent: "6")
+        navMenu.addItem(withTitle: "报告", action: #selector(switchTab7), keyEquivalent: "7")
+        navMenu.addItem(.separator())
+        navMenu.addItem(withTitle: "搜索过滤", action: #selector(focusSearchField), keyEquivalent: "f")
+        navMenu.addItem(withTitle: "快捷命令面板…", action: #selector(openCommandPalette), keyEquivalent: "k")
+        navMenuItem.submenu = navMenu
+
+        // 4. 窗口菜单
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openMainWindow() { appState.openDashboard(section: .overview) }
+    @objc private func openSettings() { appState.openDashboard(section: .settings) }
+    @objc private func switchTab1() { appState.openDashboard(section: .overview) }
+    @objc private func switchTab2() { appState.openDashboard(section: .connections) }
+    @objc private func switchTab3() { appState.openDashboard(section: .apps) }
+    @objc private func switchTab4() { appState.openDashboard(section: .destinations) }
+    @objc private func switchTab5() { appState.openDashboard(section: .events) }
+    @objc private func switchTab6() { appState.openDashboard(section: .history) }
+    @objc private func switchTab7() { appState.openDashboard(section: .report) }
+
+    @objc private func focusSearchField() {
+        if !appState.isDashboardVisible {
+            appState.openDashboard(section: .apps)
+        }
+        appState.searchFocusTrigger &+= 1
+    }
+
+    @objc private func openCommandPalette() {
+        if !appState.isDashboardVisible {
+            appState.openDashboard(section: appState.selectedDashboardSection)
+        }
+        appState.isCommandPalettePresented.toggle()
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    private func setupSleepObserver() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.appState.collector.flushPendingAsync()
+            }
+        }
+    }
+
+    private func setupSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let collector = appState.collector
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+        termSrc.setEventHandler {
+            collector.flushForSignalExitOnBackground()
+            _exit(0)
+        }
+        termSrc.resume()
+        sigtermSource = termSrc
+
+        let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInitiated))
+        intSrc.setEventHandler {
+            collector.flushForSignalExitOnBackground()
+            _exit(0)
+        }
+        intSrc.resume()
+        sigintSource = intSrc
+    }
+}

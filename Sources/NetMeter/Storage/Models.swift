@@ -1,0 +1,360 @@
+import Foundation
+
+/// 三口径流量汇总 + 空闲时公网上传累计（见 PRD-v2 1.5 与 PRD-v3 A3）
+struct TrafficBucket: Equatable, Sendable, Codable {
+    var wanUp: UInt64 = 0
+    var wanDown: UInt64 = 0
+    var lanUp: UInt64 = 0
+    var lanDown: UInt64 = 0
+    var totalUp: UInt64 = 0
+    var totalDown: UInt64 = 0
+    var idleWanUp: UInt64 = 0
+
+    var unclassifiedUp: UInt64 {
+        let classified = wanUp &+ lanUp
+        return totalUp > classified ? (totalUp - classified) : 0
+    }
+
+    var unclassifiedDown: UInt64 {
+        let classified = wanDown &+ lanDown
+        return totalDown > classified ? (totalDown - classified) : 0
+    }
+
+    mutating func add(_ other: TrafficBucket) {
+        wanUp &+= other.wanUp
+        wanDown &+= other.wanDown
+        lanUp &+= other.lanUp
+        lanDown &+= other.lanDown
+        totalUp &+= other.totalUp
+        totalDown &+= other.totalDown
+        idleWanUp &+= other.idleWanUp
+    }
+}
+
+/// 实时速率采样点（2s 粒度，保留最近 10 分钟环形缓冲）
+struct RatePoint: Identifiable, Equatable, Sendable {
+    var id: Int { timestampMs }
+    let timestampMs: Int
+    let date: Date
+    var totalUpRate: Double
+    var totalDownRate: Double
+    var wanUpRate: Double
+    var wanDownRate: Double
+    var lanUpRate: Double
+    var lanDownRate: Double
+}
+
+struct HourlyTrafficPoint: Identifiable, Equatable, Sendable {
+    var id: Int { hourTs }
+    let hourTs: Int
+    var hourLabel: String
+    var bucket: TrafficBucket
+
+    var date: Date { Date(timeIntervalSince1970: TimeInterval(hourTs)) }
+}
+
+struct PeriodTrafficRow: Identifiable, Equatable, Sendable {
+    var id: String { key }
+    let key: String
+    let label: String
+    let startTs: Int
+    var bucket: TrafficBucket
+}
+
+/// B4 应用流量表模型（支持先按 bundleId 再按 displayName 通用归并、空闲时上传、迷你趋势序列、代理展开子行）
+struct AppUsageRow: Identifiable, Equatable, Sendable {
+    var id: String {
+        if let parent = parentProxyProcess {
+            return "proxy_child::\(parent)::\(mergeKey)"
+        }
+        return mergeKey
+    }
+
+    var mergeKey: String {
+        if ProxyDetector.isProxyCore(process) { return "proxy::\(process)" }
+        if !bundleId.isEmpty { return "bundle::\(bundleId.lowercased())" }
+        return "name::\(displayName)"
+    }
+
+    var process: String
+    var memberProcesses: [String]
+    var displayName: String
+    var bundleId: String
+    var path: String
+    var category: AppCategory = .other
+    var wanUp: UInt64
+    var wanDown: UInt64
+    var lanUp: UInt64
+    var lanDown: UInt64
+    var idleWanUp: UInt64 = 0
+    var trendSparkline: [Double] = []
+    var isProxiedEstimate: Bool = false
+    var isUnattributedHistory: Bool = false
+    var parentProxyProcess: String? = nil
+
+    init(
+        process: String,
+        memberProcesses: [String]? = nil,
+        displayName: String,
+        bundleId: String,
+        path: String,
+        category: AppCategory = .other,
+        wanUp: UInt64,
+        wanDown: UInt64,
+        lanUp: UInt64,
+        lanDown: UInt64,
+        idleWanUp: UInt64 = 0,
+        trendSparkline: [Double] = [],
+        isProxiedEstimate: Bool = false,
+        isUnattributedHistory: Bool = false,
+        parentProxyProcess: String? = nil
+    ) {
+        self.process = process
+        self.memberProcesses = memberProcesses ?? [process]
+        self.displayName = displayName
+        self.bundleId = bundleId
+        self.path = path
+        self.category = category
+        self.wanUp = wanUp
+        self.wanDown = wanDown
+        self.lanUp = lanUp
+        self.lanDown = lanDown
+        self.idleWanUp = idleWanUp
+        self.trendSparkline = trendSparkline
+        self.isProxiedEstimate = isProxiedEstimate
+        self.isUnattributedHistory = isUnattributedHistory
+        self.parentProxyProcess = parentProxyProcess
+    }
+
+    var isProxyBreakdownChild: Bool { parentProxyProcess != nil }
+    var wanTotal: UInt64 { wanUp &+ wanDown }
+    var lanTotal: UInt64 { lanUp &+ lanDown }
+    var grandTotal: UInt64 { wanUp &+ wanDown &+ lanUp &+ lanDown }
+}
+
+/// U12 经代理应用归因估算记录（含空闲时经代理上传估算）
+struct ProxyAttributionRow: Identifiable, Equatable, Sendable {
+    var id: String { "\(proxyProcess)|\(mergeKey)" }
+    var mergeKey: String {
+        if !bundleId.isEmpty { return "bundle::\(bundleId.lowercased())" }
+        return "name::\(displayName)"
+    }
+    let proxyProcess: String
+    var appProcess: String
+    var displayName: String
+    var bundleId: String
+    var path: String
+    var estWanUp: UInt64
+    var estWanDown: UInt64
+    var estIdleWanUp: UInt64 = 0
+}
+
+/// 实时活跃连接模型
+struct ActiveConnection: Identifiable, Equatable, Sendable {
+    let id: String
+    let process: String
+    let pid: Int32?
+    let displayName: String
+    let bundleId: String
+    let path: String
+    let interfaceName: String
+    let proto: String
+    let localEndpoint: String
+    let localPort: String
+    let remoteAddress: String
+    let remotePort: String
+    let state: String
+    let isLAN: Bool
+    let upRate: Double
+    let downRate: Double
+    let totalBytesOut: UInt64
+    let totalBytesIn: UInt64
+}
+
+/// A7 网络位置记录
+struct NetworkLocationRecord: Identifiable, Equatable, Codable, Sendable {
+    var id: String { locationId }
+    let locationId: String
+    var name: String
+    var ssid: String
+    var gatewayMAC: String
+    var interfaceName: String
+    var includeInISP: Bool
+    var createdTs: Int
+    var lastSeenTs: Int
+}
+
+/// 顶部位置切换器过滤模式
+enum LocationFilterSelection: Hashable, Equatable, Sendable {
+    case ispCountedOnly         // 默认：所有标记「计入运营商对账」的位置（如家里）
+    case allLocations           // 全部位置合计
+    case single(String)         // 单个特定 locationId
+
+    var storageKey: String {
+        switch self {
+        case .ispCountedOnly: return "__ISP__"
+        case .allLocations: return "__ALL__"
+        case .single(let id): return id
+        }
+    }
+
+    static func fromStorageKey(_ key: String) -> LocationFilterSelection {
+        switch key {
+        case "__ALL__": return .allLocations
+        case "__ISP__", "": return .ispCountedOnly
+        default: return .single(key)
+        }
+    }
+}
+
+/// A1 洞察结论模型
+struct InsightDetailItem: Identifiable, Equatable, Sendable {
+    var id: String { title }
+    let level: InsightLevel
+    let icon: String
+    let title: String
+    let detail: String
+}
+
+struct DailyInsightSummary: Equatable, Sendable {
+    var level: InsightLevel = .normal
+    var headline: String = "正在汇总今日公网与局域网流量结论…"
+    var avg7DayWanUp: UInt64 = 0
+    var items: [InsightDetailItem] = []
+}
+
+/// A2 上传突发事件模型
+struct UploadEventAppSlice: Codable, Equatable, Identifiable, Sendable {
+    var id: String { displayName }
+    let process: String
+    let displayName: String
+    let bundleId: String
+    let path: String
+    let bytes: UInt64
+    let isProxied: Bool
+}
+
+struct UploadEventDestSlice: Codable, Equatable, Identifiable, Sendable {
+    var id: String { destKey }
+    let destKey: String
+    let serviceName: String
+    let bytes: UInt64
+    let isProxied: Bool
+}
+
+struct UploadEventRecord: Identifiable, Equatable, Sendable {
+    let id: Int64
+    let locationId: String
+    var startTs: Int
+    var endTs: Int
+    var totalWanUp: UInt64
+    var peakRateBps: Double
+    var wasIdle: Bool
+    var topApps: [UploadEventAppSlice]
+    var topDestinations: [UploadEventDestSlice]
+    var rateSeries: [Double]
+    var isOngoing: Bool = false
+
+    var durationSeconds: Int { max(1, endTs - startTs) }
+    var startDate: Date { Date(timeIntervalSince1970: TimeInterval(startTs)) }
+    var endDate: Date { Date(timeIntervalSince1970: TimeInterval(endTs)) }
+}
+
+/// A4 去向分析汇总模型
+struct DestinationAppSlice: Identifiable, Equatable, Sendable {
+    var id: String { displayName }
+    let process: String
+    let displayName: String
+    let bundleId: String
+    var wanUp: UInt64
+    var wanDown: UInt64
+}
+
+struct DestinationSummaryRow: Identifiable, Equatable, Sendable {
+    var id: String { destKey }
+    let destKey: String             // 注册域名（如 icloud.com）或 /24 网段（如 203.0.113.0/24）
+    var serviceName: String         // 常见服务名（如 "iCloud"、"OpenAI"），未知为空
+    var isProxiedNode: Bool         // 代理服务器去向（注明：经代理，真实去向不可见）
+    var wanUp: UInt64
+    var wanDown: UInt64
+    var firstSeenTs: Int
+    var lastSeenTs: Int
+    var apps: [DestinationAppSlice]
+
+    var totalBytes: UInt64 { wanUp &+ wanDown }
+}
+
+/// A8 7×24 热力图单元格（weekday: 0=周一...6=周日，hour: 0...23）
+struct HeatmapCell: Identifiable, Equatable, Sendable {
+    var id: Int { weekday * 24 + hour }
+    let weekday: Int
+    let hour: Int
+    var wanUpBytes: UInt64
+}
+
+enum AppTimeRange: String, CaseIterable, Identifiable, Sendable {
+    case today = "今天"
+    case yesterday = "昨天"
+    case last7Days = "近 7 天"
+    case last30Days = "近 30 天"
+    case billingCycle = "本计费周期"
+    case custom = "自定义"
+
+    var id: String { rawValue }
+}
+
+/// B1 侧边栏分组与八大页面
+enum SidebarGroup: String, CaseIterable, Identifiable {
+    case monitor = "监控"
+    case analyze = "分析"
+    case misc = "其他"
+
+    var id: String { rawValue }
+}
+
+enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
+    case overview = "概览"
+    case connections = "实时连接"
+    case apps = "应用"
+    case destinations = "去向"
+    case events = "事件"
+    case history = "历史"
+    case report = "报告"
+    case settings = "设置"
+
+    var id: String { rawValue }
+
+    var group: SidebarGroup {
+        switch self {
+        case .overview, .connections: return .monitor
+        case .apps, .destinations, .events, .history: return .analyze
+        case .report, .settings: return .misc
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .overview: return "gauge.with.dots.needle.33percent"
+        case .connections: return "point.3.connected.trianglepath.dotted"
+        case .apps: return "square.stack.3d.up"
+        case .destinations: return "globe.asia.australia"
+        case .events: return "bolt.horizontal.circle"
+        case .history: return "chart.bar.xaxis"
+        case .report: return "doc.richtext"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var shortcutKey: Character? {
+        switch self {
+        case .overview: return "1"
+        case .connections: return "2"
+        case .apps: return "3"
+        case .destinations: return "4"
+        case .events: return "5"
+        case .history: return "6"
+        case .report: return "7"
+        case .settings: return nil
+        }
+    }
+}

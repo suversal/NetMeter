@@ -1,0 +1,227 @@
+import AppKit
+import SwiftUI
+
+/// B2 统一视觉设计系统 Token（所有页面必须引用 DS.*，禁止在业务视图中硬编码色值与非网格间距）
+enum DS {
+    /// 8pt 基准间距网格（4 / 8 / 12 / 16 / 24 / 32）
+    enum Space {
+        static let xxs: CGFloat = 4
+        static let xs: CGFloat = 8
+        static let sm: CGFloat = 12
+        static let md: CGFloat = 16
+        static let lg: CGFloat = 24
+        static let xl: CGFloat = 32
+    }
+
+    /// 圆角规范（卡片 12，控件 8，胶囊 999）
+    enum Radius {
+        static let card: CGFloat = 12
+        static let control: CGFloat = 8
+        static let pill: CGFloat = 999
+    }
+
+    /// 全局语义颜色 Token
+    enum Colors {
+        // 上传橙
+        static let upload = Color(red: 1.0, green: 0.54, blue: 0.04)
+        static let uploadBright = Color(red: 1.0, green: 0.64, blue: 0.12)
+        static let uploadDeep = Color(red: 0.96, green: 0.39, blue: 0.0)
+
+        // 下载蓝
+        static let download = Color(red: 0.06, green: 0.54, blue: 1.0)
+        static let downloadBright = Color(red: 0.35, green: 0.78, blue: 0.98)
+        static let downloadDeep = Color(red: 0.02, green: 0.40, blue: 0.88)
+
+        // 局域网紫
+        static let lan = Color(red: 0.56, green: 0.50, blue: 0.90)
+
+        // 未归类灰
+        static let unclassified = Color(nsColor: .systemGray)
+
+        // 三级状态色：正常绿 / 警示黄 / 异常红
+        static let statusNormal = Color(red: 0.18, green: 0.78, blue: 0.44)
+        static let statusNotice = Color(red: 0.96, green: 0.68, blue: 0.12)
+        static let statusAnomaly = Color(red: 0.96, green: 0.28, blue: 0.26)
+
+        // 分类与服务扩展品牌色 Token（统一收口在 DesignSystem）
+        static let brandNavyTop = Color(red: 0.14, green: 0.20, blue: 0.34)
+        static let brandNavyBottom = Color(red: 0.07, green: 0.10, blue: 0.19)
+        static let categoryBrowser = Color(red: 0.18, green: 0.65, blue: 0.95)
+        static let categoryAI = Color(red: 0.62, green: 0.42, blue: 0.96)
+        static let categoryVideo = Color(red: 0.95, green: 0.36, blue: 0.52)
+        static let serviceMicrosoft = Color(red: 0.0, green: 0.47, blue: 0.84)
+        static let serviceSteam = Color(red: 0.24, green: 0.56, blue: 0.78)
+
+        // 渐变
+        static var uploadGradient: LinearGradient {
+            LinearGradient(colors: [uploadBright, uploadDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+
+        static var downloadGradient: LinearGradient {
+            LinearGradient(colors: [downloadDeep, downloadBright], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+
+        static var uploadAreaGradient: LinearGradient {
+            LinearGradient(colors: [upload.opacity(0.32), upload.opacity(0.02)], startPoint: .top, endPoint: .bottom)
+        }
+
+        static var downloadAreaGradient: LinearGradient {
+            LinearGradient(colors: [download.opacity(0.30), download.opacity(0.02)], startPoint: .top, endPoint: .bottom)
+        }
+
+        // 表面与边框色（深色模式采用抬升半透明表面，绝不用纯黑块）
+        static func cardSurface(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color(white: 0.165, opacity: 0.88)
+                : Color(white: 1.0, opacity: 0.94)
+        }
+
+        static func cardHoverSurface(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color(white: 0.195, opacity: 0.92)
+                : Color(white: 1.0, opacity: 1.0)
+        }
+
+        static func cardBorder(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color.white.opacity(0.09)
+                : Color.black.opacity(0.07)
+        }
+
+        static func subtleFill(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color.white.opacity(0.055)
+                : Color.black.opacity(0.04)
+        }
+
+        static func primaryText(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color(white: 0.94, opacity: 1.0)
+                : Color(white: 0.10, opacity: 1.0)
+        }
+
+        static func secondaryText(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color(white: 0.65, opacity: 1.0)
+                : Color(white: 0.44, opacity: 1.0)
+        }
+
+        static func inspectorSurface(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color(white: 0.135, opacity: 1.0)
+                : Color(white: 0.975, opacity: 1.0)
+        }
+
+        static func floatingPopoverSurface(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color(red: 0.145, green: 0.150, blue: 0.168, opacity: 0.96)
+                : Color(white: 0.995, opacity: 0.97)
+        }
+
+        static var chartGrid: Color {
+            Color.primary.opacity(0.07)
+        }
+    }
+
+    enum NSColors {
+        static let statusAnomaly = NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1.0)
+    }
+
+    /// 字体规范（正文 13pt，次要 11pt secondary，大数字 SF Pro Rounded Semibold）
+    enum Typography {
+        static let pageTitle = Font.system(size: 20, weight: .bold)
+        static let sectionTitle = Font.system(size: 14, weight: .semibold)
+        static let body = Font.system(size: 13, weight: .regular)
+        static let bodyMedium = Font.system(size: 13, weight: .medium)
+        static let secondary = Font.system(size: 11, weight: .regular)
+        static let secondaryMedium = Font.system(size: 11, weight: .medium)
+        static let monoSmall = Font.system(size: 11, weight: .regular, design: .monospaced)
+        static let monoCaption = Font.system(size: 10, weight: .regular, design: .monospaced)
+
+        static func metricNumber(size: CGFloat) -> Font {
+            .system(size: size, weight: .semibold, design: .rounded)
+        }
+
+        static func metricUnit(size: CGFloat) -> Font {
+            .system(size: max(10, round(size * 0.56)), weight: .medium, design: .rounded)
+        }
+    }
+}
+
+/// 拆分数值与单位函数（如 "0.92 GB" -> ("0.92", "GB")，"407 KB/s" -> ("407", "KB/s")）
+enum MetricTextSplitter {
+    static func splitBytes(_ bytes: UInt64) -> (number: String, unit: String) {
+        splitFormatted(Fmt.bytes(bytes))
+    }
+
+    static func splitRate(_ bytesPerSec: Double) -> (number: String, unit: String) {
+        splitFormatted(Fmt.rate(bytesPerSec))
+    }
+
+    static func splitFormatted(_ str: String) -> (number: String, unit: String) {
+        let parts = str.split(separator: " ", maxSplits: 1).map(String.init)
+        if parts.count == 2 {
+            return (parts[0], parts[1])
+        }
+        return (str, "")
+    }
+}
+
+/// B2 标准大数字组件：SF Pro Rounded Semibold，数字与单位分开排版，单位缩小一号并变灰，固定单行行高杜绝 numericText 过渡高度抖动
+struct DSMetricBytesText: View {
+    let bytes: UInt64
+    var size: CGFloat = 24
+    var color: Color = .primary
+    var prefix: String = ""
+
+    var body: some View {
+        let sp = MetricTextSplitter.splitBytes(bytes)
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            if !prefix.isEmpty {
+                Text(verbatim: prefix)
+                    .font(DS.Typography.metricUnit(size: size))
+                    .foregroundStyle(color.opacity(0.85))
+            }
+            Text(verbatim: sp.number)
+                .font(DS.Typography.metricNumber(size: size))
+                .monospacedDigit()
+                .foregroundStyle(color)
+                .contentTransition(.numericText())
+                .animation(NSApp.isActive ? .easeOut(duration: 0.22) : nil, value: sp.number)
+            if !sp.unit.isEmpty {
+                Text(verbatim: sp.unit)
+                    .font(DS.Typography.metricUnit(size: size))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(height: ceil(size * 1.22))
+    }
+}
+
+struct DSMetricRateText: View {
+    let bytesPerSec: Double
+    var size: CGFloat = 22
+    var color: Color = .primary
+
+    var body: some View {
+        let sp = MetricTextSplitter.splitRate(bytesPerSec)
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(verbatim: sp.number)
+                .font(DS.Typography.metricNumber(size: size))
+                .monospacedDigit()
+                .foregroundStyle(color)
+            if !sp.unit.isEmpty {
+                Text(verbatim: sp.unit)
+                    .font(DS.Typography.metricUnit(size: size))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(height: ceil(size * 1.22))
+    }
+}

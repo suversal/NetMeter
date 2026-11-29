@@ -1,0 +1,27 @@
+# Build artifacts & module cache
+build/
+.build/
+.swiftpm/
+DerivedData/
+*.dSYM/
+*.o
+
+# macOS system files
+.DS_Store
+**/.DS_Store
+.AppleDouble
+.LSOverride
+
+# Local SQLite databases & temporary dumps
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.db-*
+
+# Editor & backup files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

@@ -1,0 +1,489 @@
+import AppKit
+import Darwin
+import Foundation
+
+struct ResolvedProcessInfo: Sendable {
+    let rawName: String
+    let displayName: String
+    let bundleId: String
+    let path: String
+}
+
+enum ProxyDetector {
+    static let proxyCoreNames: Set<String> = [
+        "verge-mihomo", "mihomo", "clash", "clash-meta", "ClashX", "ClashX Pro",
+        "sing-box", "xray", "v2ray", "surge", "SurgeMac", "ss-local",
+        "shadowsocks", "trojan", "hysteria", "tuic", "naive", "privoxy"
+    ]
+
+    static let proxyGUIControllerNames: Set<String> = [
+        "clash-verge", "Clash Verge", "Clash Nyanpasu", "FlClash"
+    ]
+
+    static let defaultProxyPorts: Set<String> = [
+        "7890", "7891", "7892", "7893", "7895", "7897", "7898", "7899",
+        "1080", "1086", "1087", "10808", "10809", "6152", "6153", "8118"
+    ]
+
+    static func isProxyCore(_ rawName: String) -> Bool {
+        if proxyCoreNames.contains(rawName) { return true }
+        let lower = rawName.lowercased()
+        return lower.contains("mihomo") || lower == "clash" || lower.hasPrefix("clash-") && !proxyGUIControllerNames.contains(rawName)
+            || lower == "sing-box" || lower == "xray" || lower == "v2ray"
+    }
+
+    static func isProxyControllerGUI(_ rawName: String) -> Bool {
+        proxyGUIControllerNames.contains(rawName)
+    }
+}
+
+/// 进程友好名称与 App 图标解析器（带内存缓存，后台线程可安全调用元数据解析，图标在主线程读取/缓存）
+final class AppResolver: @unchecked Sendable {
+    static let shared = AppResolver()
+
+    private let lock = NSLock()
+    private var pidCache: [Int32: (ts: TimeInterval, info: ResolvedProcessInfo)] = [:]
+    private var nameCache: [String: ResolvedProcessInfo] = [:]
+    private var displayCache: [String: String] = [:]
+    private var iconCache: [String: NSImage] = [:]
+
+    /// 系统/常见后台进程的精炼友好中文名称映射表（紧凑不截断，见 PRD 第 2 节与 U3）
+    static let friendlyNames: [String: String] = [
+        "kernel_task": "系统内核（SMB/文件共享）",
+        "avconferenced": "屏幕共享 / FaceTime",
+        "screensharingd": "屏幕共享服务",
+        "verge-mihomo": "代理（Clash/mihomo）",
+        "mihomo": "代理（Clash/mihomo）",
+        "clash": "代理（Clash）",
+        "clash-meta": "代理（Clash Meta）",
+        "clash-verge": "Clash Verge",
+        "sing-box": "代理（sing-box）",
+        "xray": "代理（Xray）",
+        "v2ray": "代理（V2Ray）",
+        "surge": "代理（Surge）",
+        "__proxy_direct__": "代理自身（规则/测速）",
+        "mDNSResponder": "Bonjour 局域网发现",
+        "rapportd": "接力与隔空投送",
+        "sharingd": "隔空投送与共享",
+        "netbiosd": "NetBIOS 局域网发现",
+        "apsd": "Apple 推送通知",
+        "nsurlsessiond": "系统后台传输 (iCloud)",
+        "cloudd": "iCloud 云同步",
+        "bird": "iCloud Drive 同步",
+        "photolibraryd": "系统照片库同步",
+        "trustd": "系统证书验证",
+        "softwareupdated": "macOS 软件更新",
+        "com.apple.WebKit.Networking": "Safari 网络引擎",
+        "com.apple.WebKit": "Safari 网络引擎",
+        "com.docker.backend": "Docker Desktop",
+        "com.docker.back": "Docker Desktop",
+        "WeType": "微信输入法",
+        "UURemoteServer": "UU 远程桌面",
+        "UU远程": "UU 远程桌面",
+        "Tailscaled": "Tailscale 组网",
+        "tailscaled": "Tailscale 组网",
+        "agy": "Antigravity",
+        "com.apple.Safari": "Safari 浏览器",
+        "com.apple.Safar": "Safari 浏览器",
+        "networkserviceproxy": "Apple 私密转接",
+        "networkservicep": "Apple 私密转接",
+        "mobileassetd": "系统资源更新",
+        "itunescloudd": "Apple 媒体云同步",
+        "timed": "系统时间同步",
+        "helpd": "macOS 帮助服务",
+        "syspolicyd": "系统安全策略",
+        "parsec-fbf": "Spotlight 建议",
+        "parsecd": "Spotlight 建议",
+        "sshd": "SSH 远程服务",
+        "ssh": "SSH 客户端",
+        "curl": "命令行 curl",
+        "git-remote-https": "Git 网络传输",
+        "node": "Node.js 服务",
+        "Python": "Python 进程",
+        "python3": "Python 进程",
+    ]
+
+    private init() {}
+
+    /// 从 nettop 的 "Google Chrome H.1234" 提取 (rawName, pid)
+    static func splitNettopProcess(_ procToken: String) -> (rawName: String, pid: Int32?) {
+        if let dot = procToken.lastIndex(of: "."),
+           let pidVal = Int32(procToken[procToken.index(after: dot)...]) {
+            return (String(procToken[..<dot]), pidVal)
+        }
+        return (procToken, nil)
+    }
+
+    func resolve(rawName: String, pid: Int32?) -> ResolvedProcessInfo {
+        let now = Date().timeIntervalSince1970
+        if let pid, pid > 0 {
+            lock.lock()
+            if let hit = pidCache[pid], now - hit.ts < 120, hit.info.rawName == rawName {
+                lock.unlock()
+                return hit.info
+            }
+            lock.unlock()
+
+            let resolved = resolveUncached(rawName: rawName, pid: pid)
+            lock.lock()
+            pidCache[pid] = (now, resolved)
+            if pidCache.count > 1024 {
+                pidCache = pidCache.filter { now - $0.value.ts < 300 }
+            }
+            if !resolved.path.isEmpty || !resolved.bundleId.isEmpty {
+                nameCache[rawName] = resolved
+            }
+            lock.unlock()
+            return resolved
+        }
+
+        lock.lock()
+        if let cached = nameCache[rawName] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let fallback = ResolvedProcessInfo(
+            rawName: rawName,
+            displayName: Self.friendlyDisplayName(rawName: rawName, bundleName: nil),
+            bundleId: "",
+            path: ""
+        )
+        return fallback
+    }
+
+    func displayName(for rawName: String, bundleId: String = "", path: String = "") -> String {
+        if let mapped = Self.friendlyNames[rawName] {
+            return mapped
+        }
+        let dKey = "\(rawName)|\(bundleId)|\(path)"
+        lock.lock()
+        if let hit = displayCache[dKey] {
+            lock.unlock()
+            return hit
+        }
+        if let cached = nameCache[rawName], cached.displayName != rawName {
+            displayCache[dKey] = cached.displayName
+            lock.unlock()
+            return cached.displayName
+        }
+        lock.unlock()
+
+        func storeAndReturn(_ result: String, cacheInNameMap: Bool = false) -> String {
+            lock.lock()
+            if displayCache.count > 4096 {
+                displayCache.removeAll(keepingCapacity: true)
+            }
+            displayCache[dKey] = result
+            if cacheInNameMap && result != rawName && nameCache[rawName] == nil {
+                nameCache[rawName] = ResolvedProcessInfo(rawName: rawName, displayName: result, bundleId: bundleId, path: path)
+            }
+            lock.unlock()
+            return result
+        }
+
+        if !path.isEmpty, let appURL = Self.outermostAppBundleURL(fromPath: path),
+           let bundle = Bundle(url: appURL) {
+            let bName = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String)
+                ?? (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+                ?? (bundle.infoDictionary?["CFBundleName"] as? String)
+                ?? appURL.deletingPathExtension().lastPathComponent
+            let name = Self.friendlyDisplayName(rawName: rawName, bundleName: bName)
+            return storeAndReturn(name, cacheInNameMap: true)
+        }
+
+        if !bundleId.isEmpty,
+           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            let name = Self.friendlyDisplayName(rawName: rawName, bundleName: appURL.deletingPathExtension().lastPathComponent)
+            return storeAndReturn(name, cacheInNameMap: true)
+        }
+
+        return storeAndReturn(Self.friendlyDisplayName(rawName: rawName, bundleName: nil))
+    }
+
+    @MainActor
+    func icon(rawName: String, bundleId: String = "", path: String = "") -> NSImage {
+        let cacheKey = "\(rawName)|\(bundleId)|\(path)"
+        lock.lock()
+        if let cached = iconCache[cacheKey] {
+            lock.unlock()
+            return cached
+        }
+        let knownInfo = nameCache[rawName]
+        lock.unlock()
+
+        let effectivePath = !path.isEmpty ? path : (knownInfo?.path ?? "")
+        let effectiveBundle = !bundleId.isEmpty ? bundleId : (knownInfo?.bundleId ?? "")
+
+        var img: NSImage?
+        if !effectivePath.isEmpty,
+           let appURL = Self.outermostAppBundleURL(fromPath: effectivePath),
+           FileManager.default.isReadableFile(atPath: appURL.path),
+           FileManager.default.isReadableFile(atPath: appURL.appendingPathComponent("Contents/Info.plist").path) {
+            img = NSWorkspace.shared.icon(forFile: appURL.path)
+        }
+
+        if img == nil, !effectiveBundle.isEmpty,
+           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: effectiveBundle),
+           FileManager.default.isReadableFile(atPath: appURL.appendingPathComponent("Contents/Info.plist").path) {
+            img = NSWorkspace.shared.icon(forFile: appURL.path)
+        }
+
+        if img == nil {
+            let rawLower = rawName.lowercased()
+            let dispLower = Self.friendlyDisplayName(rawName: rawName, bundleName: nil).lowercased()
+            for app in NSWorkspace.shared.runningApplications {
+                let exeLower = app.executableURL?.lastPathComponent.lowercased() ?? ""
+                let locLower = app.localizedName?.lowercased() ?? ""
+                let matched = (!exeLower.isEmpty && (exeLower == rawLower || exeLower.hasPrefix(rawLower) || rawLower.hasPrefix(exeLower)))
+                    || (!locLower.isEmpty && locLower == dispLower)
+                if matched,
+                   let rawBundleURL = app.bundleURL,
+                   let outerURL = Self.outermostAppBundleURL(fromPath: rawBundleURL.path) ?? (rawBundleURL.pathExtension == "app" ? rawBundleURL : nil),
+                   FileManager.default.isReadableFile(atPath: outerURL.appendingPathComponent("Contents/Info.plist").path) {
+                    img = NSWorkspace.shared.icon(forFile: outerURL.path)
+                    break
+                }
+            }
+        }
+
+        if img == nil {
+            // 针对未带完整路径的历史记录，按常见安装目录补充查找 .app Bundle（如 WeType 输入法、Codex/ChatGPT 等）
+            let disp = Self.friendlyDisplayName(rawName: rawName, bundleName: nil)
+            let candidatePaths = [
+                "/Applications/\(rawName).app",
+                "/Applications/\(disp).app",
+                "/Applications/Codex.app",
+                "/Applications/ChatGPT.app",
+                "/Library/Input Methods/\(rawName).app",
+                NSHomeDirectory() + "/Library/Input Methods/\(rawName).app",
+            ]
+            for cand in candidatePaths {
+                let candName = (cand as NSString).deletingPathExtension.components(separatedBy: "/").last?.lowercased() ?? ""
+                if candName == rawName.lowercased() || candName == disp.lowercased() || (rawName.lowercased().hasPrefix("codex") && (candName == "codex" || candName == "chatgpt")),
+                   FileManager.default.isReadableFile(atPath: cand + "/Contents/Info.plist") {
+                    img = NSWorkspace.shared.icon(forFile: cand)
+                    break
+                }
+            }
+        }
+
+        let resolvedIcon: NSImage
+        if let found = img, let verified = Self.rasterizeIfVisible(found) {
+            resolvedIcon = verified
+        } else {
+            resolvedIcon = Self.renderFallbackBadgeIcon(rawName: rawName)
+        }
+        resolvedIcon.size = NSSize(width: 32, height: 32)
+
+        lock.lock()
+        iconCache[cacheKey] = resolvedIcon
+        lock.unlock()
+        return resolvedIcon
+    }
+
+    /// F3: 将获取到的系统图标光栅化并检查非透明像素占比；若因沙箱/Assets.car/缺失图标导致全透明空白，立即回退到精致通用图标，绝不留空白方块
+    private static func rasterizeIfVisible(_ source: NSImage) -> NSImage? {
+        let px = 64
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: px * 4,
+            bitsPerPixel: 32
+        ), let ptr = rep.bitmapData else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+            source.draw(in: NSRect(x: 0, y: 0, width: px, height: px), from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        var visiblePixels = 0
+        var nonBlackPixels = 0
+        let totalPixels = px * px
+        for i in 0..<totalPixels {
+            let r = Int(ptr[i * 4])
+            let g = Int(ptr[i * 4 + 1])
+            let b = Int(ptr[i * 4 + 2])
+            let alpha = Int(ptr[i * 4 + 3])
+            if alpha > 24 {
+                visiblePixels += 1
+                if (r + g + b) > 40 {
+                    nonBlackPixels += 1
+                }
+            }
+        }
+        // 至少 5% 像素可见且至少 2.5% 像素非纯黑（排除 IconServices 失败时绘制的全黑 0,0,0,255 方块）
+        guard visiblePixels > (totalPixels / 20), nonBlackPixels > (totalPixels / 40) else { return nil }
+
+        rep.size = NSSize(width: 32, height: 32)
+        let out = NSImage(size: NSSize(width: 32, height: 32))
+        out.addRepresentation(rep)
+        return out
+    }
+
+    private static func renderFallbackBadgeIcon(rawName: String) -> NSImage {
+        let symbolName: String
+        let topColor: NSColor
+        let bottomColor: NSColor
+
+        let lower = rawName.lowercased()
+        if rawName == "kernel_task" {
+            symbolName = "cpu.fill"
+            topColor = NSColor(calibratedRed: 0.36, green: 0.42, blue: 0.55, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.20, green: 0.25, blue: 0.36, alpha: 1.0)
+        } else if lower.contains("mihomo") || lower.contains("clash") || lower.contains("sing-box") || lower.contains("xray") {
+            symbolName = "globe.asia.australia.fill"
+            topColor = NSColor(calibratedRed: 0.16, green: 0.56, blue: 0.98, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.08, green: 0.34, blue: 0.78, alpha: 1.0)
+        } else if lower == "agy" || lower.contains("antigravity") || lower.hasPrefix("codex") || lower.contains("claude") {
+            symbolName = "sparkles"
+            topColor = NSColor(calibratedRed: 0.62, green: 0.40, blue: 0.98, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.38, green: 0.20, blue: 0.82, alpha: 1.0)
+        } else if lower == "curl" || lower.hasPrefix("git") || lower.contains("ssh") {
+            symbolName = "terminal.fill"
+            topColor = NSColor(calibratedRed: 0.98, green: 0.56, blue: 0.14, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.84, green: 0.34, blue: 0.04, alpha: 1.0)
+        } else if lower == "node" || lower.hasPrefix("python") || lower == "go" || lower == "cargo" {
+            symbolName = "chevron.left.forwardslash.chevron.right"
+            topColor = NSColor(calibratedRed: 0.20, green: 0.76, blue: 0.48, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.10, green: 0.52, blue: 0.32, alpha: 1.0)
+        } else if lower == "cloudd" || lower == "bird" || lower == "nsurlsessiond" || lower == "photolibraryd" {
+            symbolName = "icloud.fill"
+            topColor = NSColor(calibratedRed: 0.22, green: 0.68, blue: 0.98, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.08, green: 0.44, blue: 0.88, alpha: 1.0)
+        } else if lower.contains("avconference") || lower.contains("screensharing") || lower.contains("remote") {
+            symbolName = "display"
+            topColor = NSColor(calibratedRed: 0.54, green: 0.44, blue: 0.92, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.36, green: 0.28, blue: 0.72, alpha: 1.0)
+        } else if lower.contains("docker") {
+            symbolName = "shippingbox.fill"
+            topColor = NSColor(calibratedRed: 0.12, green: 0.62, blue: 0.94, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.05, green: 0.42, blue: 0.76, alpha: 1.0)
+        } else {
+            symbolName = "app.connected.to.app.below.fill"
+            topColor = NSColor(calibratedRed: 0.42, green: 0.48, blue: 0.58, alpha: 1.0)
+            bottomColor = NSColor(calibratedRed: 0.26, green: 0.31, blue: 0.40, alpha: 1.0)
+        }
+
+        let size = NSSize(width: 32, height: 32)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let inset = rect.insetBy(dx: 2, dy: 2)
+            let path = NSBezierPath(roundedRect: inset, xRadius: 7, yRadius: 7)
+            if let grad = NSGradient(starting: topColor, ending: bottomColor) {
+                grad.draw(in: path, angle: -90)
+            } else {
+                topColor.setFill()
+                path.fill()
+            }
+            let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: rawName)?
+                .withSymbolConfiguration(cfg) {
+                let tinted = NSImage(size: sym.size, flipped: false) { sRect in
+                    sym.draw(in: sRect)
+                    NSColor.white.set()
+                    sRect.fill(using: .sourceAtop)
+                    return true
+                }
+                let symRect = NSRect(
+                    x: (rect.width - sym.size.width) / 2,
+                    y: (rect.height - sym.size.height) / 2,
+                    width: sym.size.width,
+                    height: sym.size.height
+                )
+                tinted.draw(in: symRect)
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    private func resolveUncached(rawName: String, pid: Int32) -> ResolvedProcessInfo {
+        var exePath = ""
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        if len > 0 {
+            exePath = String(cString: buf)
+        }
+
+        var bundleId = ""
+        var bundleDisplayName: String? = nil
+        var bestPath = exePath
+
+        if let running = NSRunningApplication(processIdentifier: pid) {
+            if let bid = running.bundleIdentifier {
+                bundleId = bid
+            }
+            if let locName = running.localizedName, !locName.isEmpty {
+                bundleDisplayName = locName
+            }
+            if let bURL = running.bundleURL {
+                bestPath = bURL.path
+            }
+        }
+
+        if !exePath.isEmpty, let appURL = Self.outermostAppBundleURL(fromPath: exePath) {
+            bestPath = appURL.path
+            if let bundle = Bundle(url: appURL) {
+                if bundleId.isEmpty, let bid = bundle.bundleIdentifier {
+                    bundleId = bid
+                }
+                if bundleDisplayName == nil {
+                    bundleDisplayName = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                        ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String)
+                        ?? (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+                        ?? (bundle.infoDictionary?["CFBundleName"] as? String)
+                        ?? appURL.deletingPathExtension().lastPathComponent
+                }
+            }
+        }
+
+        let display = Self.friendlyDisplayName(rawName: rawName, bundleName: bundleDisplayName)
+        return ResolvedProcessInfo(rawName: rawName, displayName: display, bundleId: bundleId, path: bestPath)
+    }
+
+    static func friendlyDisplayName(rawName: String, bundleName: String?) -> String {
+        // 优先匹配明确的系统/代理核心映射表（如 verge-mihomo 在 Clash Verge 内时明确标出代理核心）
+        if let mapped = friendlyNames[rawName] {
+            return mapped
+        }
+        if let bName = bundleName, !bName.isEmpty {
+            if let bundleAlias = friendlyNames[bName] {
+                return bundleAlias
+            }
+            return bName
+        }
+        // 处理常见浏览器/Electron/AI 助手 Helper 多进程与截断名合并
+        if rawName.hasPrefix("Google Chrome") { return "Google Chrome" }
+        if rawName.hasPrefix("Microsoft Edge") { return "Microsoft Edge" }
+        if rawName.lowercased().hasPrefix("codex") { return "ChatGPT" }
+        return rawName
+    }
+
+    /// 向上查找最外层的 .app Bundle（使浏览器/Electron 的 Helper 子进程归属到主应用图标与名称）
+    static func outermostAppBundleURL(fromPath path: String) -> URL? {
+        let components = (path as NSString).pathComponents
+        var outermostIndex: Int? = nil
+        for (idx, comp) in components.enumerated() {
+            if comp.hasSuffix(".app") {
+                outermostIndex = idx
+                break
+            }
+        }
+        guard let idx = outermostIndex else { return nil }
+        let prefixComponents = Array(components[0...idx])
+        let appPath = NSString.path(withComponents: prefixComponents)
+        return URL(fileURLWithPath: appPath)
+    }
+}
