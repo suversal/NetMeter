@@ -8,6 +8,7 @@ import SwiftUI
 /// + 常驻底部 iStat 快捷图标栏
 struct PopoverView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var hoverCoordinator: InterfaceHoverCoordinator
     var onDismissPopover: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -25,17 +26,55 @@ struct PopoverView: View {
     @State private var copiedFieldTag: String? = nil
     @State private var copyResetTask: Task<Void, Never>? = nil
     @State private var showAllIPsOverlay: Bool = false
+    @State private var showTopCountPicker: Bool = false
     @State private var reconcileTopDirection: ReconcileTopDirection = .upload
 
-    private let lowerTabFixedHeight: CGFloat = 288
+    private let networkCardFixedHeight: CGFloat = 152
+
+    private struct LowerTabMetrics {
+        let lowerHeight: CGFloat
+        let tab1ProcessCardHeight: CGFloat
+        let tab2TopAppsCardHeight: CGFloat
+        let tab1NeedsScroll: Bool
+        let tab2NeedsScroll: Bool
+    }
+
+    private var lowerMetrics: LowerTabMetrics {
+        let n = appState.settings.clampedPopoverTopCount
+        let countF = CGFloat(n)
+        let gapsF = CGFloat(max(0, n - 1))
+
+        let tab1RowsH: CGFloat = countF * 18.0 + gapsF * 2.5
+        let tab1ProcRaw: CGFloat = ceil(38.0 + tab1RowsH)
+        let tab1TotalRaw: CGFloat = networkCardFixedHeight + 6.0 + tab1ProcRaw
+
+        let tab2RowsH: CGFloat = countF * 22.0 + gapsF * 3.5
+        let tab2AppsRaw: CGFloat = ceil(37.5 + tab2RowsH)
+        let tab2TotalRaw: CGFloat = 124.0 + tab2AppsRaw
+
+        let unclamped = max(tab1TotalRaw, tab2TotalRaw)
+        let screenVisibleH = NSScreen.main?.visibleFrame.height ?? 900
+        let maxSafeLowerH = max(252, floor(screenVisibleH - 310))
+        let finalLower = min(unclamped, maxSafeLowerH)
+
+        return LowerTabMetrics(
+            lowerHeight: finalLower,
+            tab1ProcessCardHeight: max(92, finalLower - networkCardFixedHeight - 6),
+            tab2TopAppsCardHeight: max(108, finalLower - 124),
+            tab1NeedsScroll: finalLower < tab1TotalRaw,
+            tab2NeedsScroll: finalLower < tab2TotalRaw
+        )
+    }
 
     init(
         appState: AppState,
+        hoverCoordinator: InterfaceHoverCoordinator? = nil,
         onDismissPopover: @escaping () -> Void,
         initialHoveredPoint: RatePoint? = nil,
         initialInsightHovered: Bool = false
     ) {
         self.appState = appState
+        _hoverCoordinator = ObservedObject(wrappedValue: hoverCoordinator ?? InterfaceHoverCoordinator())
         self.onDismissPopover = onDismissPopover
         _hoveredRatePoint = State(initialValue: initialHoveredPoint)
         _isInsightHovered = State(initialValue: initialInsightHovered)
@@ -68,6 +107,8 @@ struct PopoverView: View {
     }
 
     var body: some View {
+        let metrics = lowerMetrics
+
         DSInstantTooltipHost(coordinateSpaceName: "popoverTooltipSpace") {
             VStack(spacing: 7) {
                 lightHeaderRow
@@ -82,12 +123,12 @@ struct PopoverView: View {
 
                 ZStack(alignment: .top) {
                     if appState.settings.popoverSelectedTab == .liveNetwork {
-                        liveNetworkTabContent
+                        liveNetworkTabContent(metrics: metrics)
                     } else {
-                        reconcileTabContent
+                        reconcileTabContent(metrics: metrics)
                     }
                 }
-                .frame(height: lowerTabFixedHeight, alignment: .top)
+                .frame(height: metrics.lowerHeight, alignment: .top)
 
                 footerQuickActionBar
             }
@@ -142,6 +183,36 @@ struct PopoverView: View {
                     .zIndex(75)
                     .transition(.opacity)
                 }
+
+                if showTopCountPicker && !isInsightHovered {
+                    GeometryReader { geo in
+                        let cardTopOffset: CGFloat = {
+                            let upperBase: CGFloat = appState.nettopAvailable ? 266 : 299
+                            if appState.settings.popoverSelectedTab == .liveNetwork {
+                                return upperBase + networkCardFixedHeight + 6 + 30
+                            } else {
+                                return upperBase + 124 + 30
+                            }
+                        }()
+
+                        ZStack(alignment: .topTrailing) {
+                            Color.black.opacity(0.001)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        showTopCountPicker = false
+                                    }
+                                }
+
+                            topCountFloatingBar
+                                .padding(.trailing, DS.Space.sm + 8)
+                                .padding(.top, cardTopOffset)
+                        }
+                    }
+                    .zIndex(80)
+                    .transition(.opacity)
+                }
             }
         }
         .onDisappear {
@@ -150,29 +221,57 @@ struct PopoverView: View {
             copyResetTask?.cancel()
             copyResetTask = nil
             showAllIPsOverlay = false
+            showTopCountPicker = false
+            hoverCoordinator.dismissImmediately()
         }
     }
 
-    // MARK: - 1. 轻量单行头部
+    // MARK: - 1. 轻量单行头部（左侧当前网络悬停亦可唤出同源侧边网络详情）
 
     private var lightHeaderRow: some View {
-        HStack(spacing: 6) {
-            Image(systemName: appState.networkSummary.isWiFi ? "wifi" : "cable.connector.horizontal")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(appState.networkSummary.localIP == "—" ? Color.secondary : DS.Colors.download)
+        let isHeaderActive = (hoverCoordinator.activeAnchor == .headerNetwork)
 
-            Text(verbatim: appState.activeLocation?.name ?? appState.networkSummary.networkTitle)
-                .font(.system(size: 12, weight: .semibold))
-                .lineLimit(1)
+        return HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: appState.networkSummary.isWiFi ? "wifi" : "cable.connector.horizontal")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(appState.networkSummary.localIP == "—" ? Color.secondary : DS.Colors.download)
 
-            Text("·")
-                .foregroundStyle(.tertiary)
+                Text(verbatim: appState.activeLocation?.name ?? appState.networkSummary.networkTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
 
-            Text(verbatim: Fmt.maskIP(appState.networkSummary.localIP, masked: appState.settings.maskPublicIPs))
-                .font(DS.Typography.monoSmall)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                Text("·")
+                    .foregroundStyle(.tertiary)
+
+                Text(verbatim: Fmt.maskIP(appState.networkSummary.localIP, masked: appState.settings.maskPublicIPs))
+                    .font(DS.Typography.monoSmall)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHeaderActive ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isHeaderActive ? DS.Colors.download.opacity(0.70) : Color.clear, lineWidth: 1)
+            )
+            .background(anchorGeometryTracker(.headerNetwork))
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                let primaryKind: HoveredInterfaceKind = appState.networkSummary.isWiFi
+                    ? .wifi
+                    : appState.diagnostics.primaryInterfaceKind
+                hoverCoordinator.setTriggerHover(
+                    anchor: .headerNetwork,
+                    target: .interface(primaryKind),
+                    hovering: hovering
+                )
+            }
 
             Spacer(minLength: 4)
 
@@ -217,12 +316,15 @@ struct PopoverView: View {
         .background(DS.Colors.statusNotice.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
     }
 
-    // MARK: - 2. A1 单句结论条（完整保留悬停即刻弹出 DSInsightPreviewOverlayCard 浮动预览）
+    // MARK: - 2. A1 单句结论条（悬停在侧边联动弹出同源带箭头的完整诊断详情，不遮挡主弹窗图表）
 
     private var insightSentenceStrip: some View {
-        Button {
+        let isActive = (hoverCoordinator.activeAnchor == .insightStrip) || isInsightHovered
+
+        return Button {
             insightHoverTask?.cancel()
             isInsightHovered = false
+            hoverCoordinator.dismissImmediately()
             onDismissPopover()
             appState.openDashboard(section: .overview)
         } label: {
@@ -239,24 +341,18 @@ struct PopoverView: View {
             .padding(.horizontal, DS.Space.xs + 2)
             .frame(height: 42)
             .background(
-                appState.dailyInsight.level.color.opacity(colorScheme == .dark ? (isInsightHovered ? 0.18 : 0.12) : (isInsightHovered ? 0.13 : 0.08)),
+                appState.dailyInsight.level.color.opacity(colorScheme == .dark ? (isActive ? 0.19 : 0.12) : (isActive ? 0.14 : 0.08)),
                 in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                    .strokeBorder(appState.dailyInsight.level.color.opacity(isInsightHovered ? 0.50 : 0.24), lineWidth: 1)
+                    .strokeBorder(appState.dailyInsight.level.color.opacity(isActive ? 0.65 : 0.24), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
+        .background(anchorGeometryTracker(.insightStrip))
         .onHover { hovering in
-            insightHoverTask?.cancel()
-            insightHoverTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: hovering ? 75_000_000 : 120_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.16)) {
-                    isInsightHovered = hovering
-                }
-            }
+            hoverCoordinator.setTriggerHover(anchor: .insightStrip, target: .insight, hovering: hovering)
         }
     }
 
@@ -500,6 +596,8 @@ struct PopoverView: View {
             ForEach(PopoverTabSelection.allCases) { tab in
                 let selected = appState.settings.popoverSelectedTab == tab
                 Button {
+                    showTopCountPicker = false
+                    hoverCoordinator.dismissImmediately()
                     appState.settings.popoverSelectedTab = tab
                 } label: {
                     HStack(spacing: 5) {
@@ -528,17 +626,17 @@ struct PopoverView: View {
         .background(Color.primary.opacity(0.065), in: Capsule())
     }
 
-    // MARK: - 5A. 页签 ①「网络与实时」（精确总高 144 + 6 + 138 = 288pt）
+    // MARK: - 5A. 页签 ①「网络与实时」（动态适配 Top N 行数且与页签 ② 严格等高零跳动）
 
-    private var liveNetworkTabContent: some View {
+    private func liveNetworkTabContent(metrics: LowerTabMetrics) -> some View {
         VStack(spacing: 6) {
             networkInterfacesAndIPCard
-                .frame(height: 144)
+                .frame(height: networkCardFixedHeight)
 
-            liveAndTodayProcessesCard
-                .frame(height: 138)
+            liveAndTodayProcessesCard(metrics: metrics)
+                .frame(height: metrics.tab1ProcessCardHeight)
         }
-        .frame(height: lowerTabFixedHeight, alignment: .top)
+        .frame(height: metrics.lowerHeight, alignment: .top)
     }
 
     private var networkInterfacesAndIPCard: some View {
@@ -553,43 +651,23 @@ struct PopoverView: View {
         }()
 
         return DSCard(padding: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                // 多网卡状态（Wi-Fi + 以太网）
-                HStack(spacing: 5) {
-                    Image(systemName: "wifi")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(hw.wifiConnected ? DS.Colors.statusNormal : Color.secondary)
-                        .frame(width: 13)
-                    Text("Wi‑Fi")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Text(verbatim: hw.wifiSummary)
-                        .font(.system(size: 10, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .foregroundStyle(hw.wifiConnected ? .primary : .tertiary)
-                }
-                .frame(height: 14)
+            VStack(alignment: .leading, spacing: 3.5) {
+                // 多网卡状态（Wi-Fi + 以太网：鼠标悬停高亮并在侧边弹出 iStat 风格详细接口参数面板）
+                interfaceHoverableRow(
+                    kind: .wifi,
+                    symbol: "wifi",
+                    title: "Wi‑Fi",
+                    summary: hw.wifiSummary,
+                    isConnected: hw.wifiConnected
+                )
 
-                HStack(spacing: 5) {
-                    Image(systemName: "cable.connector.horizontal")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(hw.ethernetConnected ? DS.Colors.statusNormal : Color.secondary)
-                        .frame(width: 13)
-                    Text("以太网")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Text(verbatim: hw.ethernetSummary)
-                        .font(.system(size: 10, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .foregroundStyle(hw.ethernetConnected ? .primary : .tertiary)
-                }
-                .frame(height: 14)
+                interfaceHoverableRow(
+                    kind: .ethernet,
+                    symbol: "cable.connector.horizontal",
+                    title: "以太网",
+                    summary: hw.ethernetSummary,
+                    isConnected: hw.ethernetConnected
+                )
 
                 Divider().opacity(0.6)
 
@@ -1008,10 +1086,107 @@ struct PopoverView: View {
         }
     }
 
-    // MARK: - 进程排行卡片（支持「实时网速」与「今日公网」一键切换，恒定 5 行不塌陷）
+    private func anchorGeometryTracker(_ anchor: PopoverHoverAnchor) -> some View {
+        GeometryReader { geo in
+            let midY = geo.frame(in: .named("popoverTooltipSpace")).midY
+            Color.clear
+                .onAppear {
+                    hoverCoordinator.recordAnchorMidY(midY, for: anchor)
+                }
+                .onChange(of: midY) { _, newValue in
+                    hoverCoordinator.recordAnchorMidY(newValue, for: anchor)
+                }
+        }
+    }
 
-    private var liveAndTodayProcessesCard: some View {
+    private func interfaceHoverableRow(
+        kind: HoveredInterfaceKind,
+        symbol: String,
+        title: String,
+        summary: String,
+        isConnected: Bool
+    ) -> some View {
+        let anchor: PopoverHoverAnchor = (kind == .wifi) ? .wifiRow : .ethernetRow
+        let isActive = (hoverCoordinator.activeAnchor == anchor)
+
+        return HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(isActive ? DS.Colors.download : (isConnected ? DS.Colors.statusNormal : Color.secondary))
+                .frame(width: 13)
+            Text(verbatim: title)
+                .font(.system(size: 10, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? .primary : .secondary)
+            Spacer(minLength: 4)
+            Text(verbatim: summary)
+                .font(.system(size: 10, design: .monospaced))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(isConnected ? .primary : .tertiary)
+        }
+        .padding(.horizontal, 5)
+        .frame(height: 19)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isActive ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(isActive ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1)
+        )
+        .padding(.horizontal, -3)
+        .background(anchorGeometryTracker(anchor))
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            hoverCoordinator.setTriggerHover(anchor: anchor, target: .interface(kind), hovering: hovering)
+        }
+    }
+
+    // MARK: - 进程排行卡片（支持「实时网速」与「今日公网」一键切换，支持自定义 Top 3~15 数量）
+
+    private func liveAndTodayProcessesCard(metrics: LowerTabMetrics) -> some View {
         let sortMode = appState.settings.popoverProcessSort
+        let topCount = appState.settings.clampedPopoverTopCount
+
+        let rowsList = VStack(spacing: 2.5) {
+            ForEach(0..<topCount, id: \.self) { slot in
+                if sortMode == .liveRate {
+                    if slot < appState.liveTopProcesses.count {
+                        let item = appState.liveTopProcesses[slot]
+                        let isIdleStandby = item.totalRate < 0.5
+                        compactDualMetricProcessRow(
+                            rawProcess: item.process,
+                            displayName: item.displayName,
+                            bundleId: item.bundleId,
+                            path: item.path,
+                            isProxied: item.isProxied,
+                            upText: "↑\(Fmt.menuRate(item.upRate))",
+                            downText: "↓\(Fmt.menuRate(item.downRate))",
+                            isStandbyZero: isIdleStandby
+                        )
+                    } else {
+                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "当前无瞬时活跃传输进程" : nil)
+                    }
+                } else {
+                    if slot < appState.topWanUploadApps.count {
+                        let app = appState.topWanUploadApps[slot]
+                        compactDualMetricProcessRow(
+                            rawProcess: app.process,
+                            displayName: app.displayName,
+                            bundleId: app.bundleId,
+                            path: app.path,
+                            isProxied: app.isProxiedEstimate,
+                            upText: "↑\(Fmt.bytes(app.wanUp))",
+                            downText: "↓\(Fmt.bytes(app.wanDown))",
+                            isStandbyZero: false
+                        )
+                    } else {
+                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "今日暂无公网传输应用记录" : nil)
+                    }
+                }
+            }
+        }
 
         return DSCard(padding: 8) {
             VStack(alignment: .leading, spacing: 4) {
@@ -1041,6 +1216,8 @@ struct PopoverView: View {
 
                     Spacer(minLength: 4)
 
+                    topCountCapsuleButton(topCount: topCount, tooltipId: "pop_live_top_cnt")
+
                     Button("全部 ›") {
                         onDismissPopover()
                         appState.openDashboard(section: .apps)
@@ -1051,40 +1228,12 @@ struct PopoverView: View {
                 }
                 .frame(height: 18)
 
-                VStack(spacing: 2.5) {
-                    ForEach(0..<5, id: \.self) { slot in
-                        if sortMode == .liveRate {
-                            if slot < appState.liveTop5Processes.count {
-                                let item = appState.liveTop5Processes[slot]
-                                compactDualMetricProcessRow(
-                                    rawProcess: item.process,
-                                    displayName: item.displayName,
-                                    bundleId: item.bundleId,
-                                    path: item.path,
-                                    isProxied: item.isProxied,
-                                    upText: "↑\(Fmt.menuRate(item.upRate))",
-                                    downText: "↓\(Fmt.menuRate(item.downRate))"
-                                )
-                            } else {
-                                emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "当前无瞬时活跃传输进程" : nil)
-                            }
-                        } else {
-                            if slot < appState.top5WanUploadApps.count {
-                                let app = appState.top5WanUploadApps[slot]
-                                compactDualMetricProcessRow(
-                                    rawProcess: app.process,
-                                    displayName: app.displayName,
-                                    bundleId: app.bundleId,
-                                    path: app.path,
-                                    isProxied: app.isProxiedEstimate,
-                                    upText: "↑\(Fmt.bytes(app.wanUp))",
-                                    downText: "↓\(Fmt.bytes(app.wanDown))"
-                                )
-                            } else {
-                                emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "今日暂无公网传输应用记录" : nil)
-                            }
-                        }
+                if metrics.tab1NeedsScroll {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        rowsList
                     }
+                } else {
+                    rowsList
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -1098,7 +1247,8 @@ struct PopoverView: View {
         path: String,
         isProxied: Bool,
         upText: String,
-        downText: String
+        downText: String,
+        isStandbyZero: Bool
     ) -> some View {
         Button {
             onDismissPopover()
@@ -1110,7 +1260,8 @@ struct PopoverView: View {
                     .frame(width: 15, height: 15)
 
                 Text(verbatim: displayName)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 10.5, weight: isStandbyZero ? .regular : .medium))
+                    .foregroundStyle(isStandbyZero ? Color.primary.opacity(0.82) : Color.primary)
                     .lineLimit(1)
 
                 if isProxied {
@@ -1126,19 +1277,19 @@ struct PopoverView: View {
                 Spacer(minLength: 2)
 
                 Text(verbatim: upText)
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 9.5, weight: isStandbyZero ? .regular : .semibold, design: .monospaced))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                    .foregroundStyle(DS.Colors.upload)
+                    .foregroundStyle(isStandbyZero ? Color.secondary.opacity(0.68) : DS.Colors.upload)
                     .frame(width: 62, alignment: .trailing)
 
                 Text(verbatim: downText)
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 9.5, weight: isStandbyZero ? .regular : .medium, design: .monospaced))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                    .foregroundStyle(DS.Colors.download)
+                    .foregroundStyle(isStandbyZero ? Color.secondary.opacity(0.68) : DS.Colors.download)
                     .frame(width: 62, alignment: .trailing)
             }
             .frame(height: 18)
@@ -1163,9 +1314,9 @@ struct PopoverView: View {
         .frame(height: 18)
     }
 
-    // MARK: - 5B. 页签 ②「流量对账」（精确总高 76 + 6 + 36 + 6 + 164 = 288pt）
+    // MARK: - 5B. 页签 ②「流量对账」（动态适配 Top N 行数且与页签 ① 严格等高零跳动）
 
-    private var reconcileTabContent: some View {
+    private func reconcileTabContent(metrics: LowerTabMetrics) -> some View {
         VStack(spacing: 6) {
             todayHeroAndLanSection
                 .frame(height: 76)
@@ -1173,10 +1324,10 @@ struct PopoverView: View {
             billingCycleCompactRow
                 .frame(height: 36)
 
-            topAppsSection
-                .frame(height: 164)
+            topAppsSection(metrics: metrics)
+                .frame(height: metrics.tab2TopAppsCardHeight)
         }
-        .frame(height: lowerTabFixedHeight, alignment: .top)
+        .frame(height: metrics.lowerHeight, alignment: .top)
     }
 
     private var todayHeroAndLanSection: some View {
@@ -1307,18 +1458,80 @@ struct PopoverView: View {
         }
     }
 
-    private var topAppsSection: some View {
+    private func topAppsSection(metrics: LowerTabMetrics) -> some View {
         let isUpload = (reconcileTopDirection == .upload)
-        let apps = isUpload ? appState.top5WanUploadApps : appState.top5WanDownloadApps
+        let topCount = appState.settings.clampedPopoverTopCount
+        let apps = isUpload ? appState.topWanUploadApps : appState.topWanDownloadApps
         let maxVal = max(1, isUpload ? (apps.first?.wanUp ?? 1) : (apps.first?.wanDown ?? 1))
         let totalWan = max(1, isUpload ? appState.todayBucket.wanUp : appState.todayBucket.wanDown)
         let accentColor = isUpload ? DS.Colors.upload : DS.Colors.download
         let barGradient = isUpload ? DS.Colors.uploadGradient : DS.Colors.downloadGradient
 
+        let appsRowsView = VStack(spacing: 3.5) {
+            ForEach(apps.prefix(topCount)) { app in
+                let metricBytes = isUpload ? app.wanUp : app.wanDown
+                Button {
+                    onDismissPopover()
+                    appState.openDashboard(section: .apps, focusProcess: app.process)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(nsImage: AppResolver.shared.icon(rawName: app.process, bundleId: app.bundleId, path: app.path))
+                            .resizable()
+                            .frame(width: 17, height: 17)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Text(verbatim: app.displayName)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                if app.isProxiedEstimate {
+                                    Text("经代理")
+                                        .font(.system(size: 8, weight: .semibold))
+                                        .foregroundStyle(DS.Colors.download)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 0.5)
+                                        .background(DS.Colors.download.opacity(0.14), in: Capsule())
+                                        .fixedSize()
+                                }
+                                Spacer(minLength: 4)
+                                Text(verbatim: (app.isProxiedEstimate ? "≈ " : "") + Fmt.bytes(metricBytes))
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .foregroundStyle(accentColor)
+                                    .frame(minWidth: 56, alignment: .trailing)
+                                let rawPct = Double(metricBytes) / Double(totalWan) * 100.0
+                                Text(verbatim: (rawPct > 0 && rawPct < 1.0) ? "<1%" : String(format: "%2.0f%%", min(100, rawPct)))
+                                    .font(.system(size: 8.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 26, alignment: .trailing)
+                            }
+
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.primary.opacity(0.07))
+                                    Capsule()
+                                        .fill(barGradient)
+                                        .frame(width: max(4, geo.size.width * (Double(metricBytes) / Double(maxVal))))
+                                }
+                            }
+                            .frame(height: 2.5)
+                        }
+                    }
+                    .frame(height: 22)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+
         return DSCard(padding: 8) {
             VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 5) {
-                    Text("今日公网 Top 5")
+                    Text("今日公网排行")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
@@ -1344,7 +1557,9 @@ struct PopoverView: View {
 
                     Spacer(minLength: 4)
 
-                    Button("全部明细 ›") {
+                    topCountCapsuleButton(topCount: topCount, tooltipId: "pop_reconcile_top_cnt")
+
+                    Button("全部 ›") {
                         onDismissPopover()
                         appState.openDashboard(section: .apps)
                     }
@@ -1359,71 +1574,93 @@ struct PopoverView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(spacing: 3.5) {
-                        ForEach(apps.prefix(5)) { app in
-                            let metricBytes = isUpload ? app.wanUp : app.wanDown
-                            Button {
-                                onDismissPopover()
-                                appState.openDashboard(section: .apps, focusProcess: app.process)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(nsImage: AppResolver.shared.icon(rawName: app.process, bundleId: app.bundleId, path: app.path))
-                                        .resizable()
-                                        .frame(width: 17, height: 17)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 4) {
-                                            Text(verbatim: app.displayName)
-                                                .font(.system(size: 11, weight: .medium))
-                                                .lineLimit(1)
-                                            if app.isProxiedEstimate {
-                                                Text("经代理")
-                                                    .font(.system(size: 8, weight: .semibold))
-                                                    .foregroundStyle(DS.Colors.download)
-                                                    .padding(.horizontal, 4)
-                                                    .padding(.vertical, 0.5)
-                                                    .background(DS.Colors.download.opacity(0.14), in: Capsule())
-                                                    .fixedSize()
-                                            }
-                                            Spacer(minLength: 4)
-                                            Text(verbatim: (app.isProxiedEstimate ? "≈ " : "") + Fmt.bytes(metricBytes))
-                                                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                                                .monospacedDigit()
-                                                .lineLimit(1)
-                                                .foregroundStyle(accentColor)
-                                                .frame(minWidth: 56, alignment: .trailing)
-                                            let rawPct = Double(metricBytes) / Double(totalWan) * 100.0
-                                            Text(verbatim: (rawPct > 0 && rawPct < 1.0) ? "<1%" : String(format: "%2.0f%%", min(100, rawPct)))
-                                                .font(.system(size: 8.5, design: .monospaced))
-                                                .monospacedDigit()
-                                                .lineLimit(1)
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 26, alignment: .trailing)
-                                        }
-
-                                        GeometryReader { geo in
-                                            ZStack(alignment: .leading) {
-                                                Capsule().fill(Color.primary.opacity(0.07))
-                                                Capsule()
-                                                    .fill(barGradient)
-                                                    .frame(width: max(4, geo.size.width * (Double(metricBytes) / Double(maxVal))))
-                                            }
-                                        }
-                                        .frame(height: 2.5)
-                                    }
-                                }
-                                .frame(height: 22)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Spacer(minLength: 0)
+                } else if metrics.tab2NeedsScroll {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        appsRowsView
                     }
+                } else {
+                    appsRowsView
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+    }
+
+    private func topCountCapsuleButton(topCount: Int, tooltipId: String) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.12)) {
+                showTopCountPicker.toggle()
+            }
+        } label: {
+            HStack(spacing: 2) {
+                Text(verbatim: "Top \(topCount)")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Image(systemName: showTopCountPicker ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+            }
+            .foregroundStyle(showTopCountPicker ? DS.Colors.download : .secondary)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(
+                showTopCountPicker ? DS.Colors.download.opacity(0.15) : Color.primary.opacity(0.065),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .dsTooltip("点击调整 Top 排行显示数量", id: tooltipId)
+    }
+
+    private var topCountFloatingBar: some View {
+        let cur = appState.settings.clampedPopoverTopCount
+
+        return HStack(spacing: 4) {
+            Text("显示数量")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 2)
+
+            ForEach(AppSettingsData.supportedPopoverTopCounts, id: \.self) { count in
+                let selected = (cur == count)
+                Button {
+                    appState.settings.popoverTopCount = count
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        showTopCountPicker = false
+                    }
+                } label: {
+                    Text(verbatim: "\(count)")
+                        .font(.system(size: 10, weight: selected ? .bold : .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(selected ? .white : .primary)
+                        .frame(minWidth: 22, minHeight: 20)
+                        .background(
+                            selected ? DS.Colors.download : Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(.ultraThickMaterial)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(DS.Colors.floatingPopoverSurface(colorScheme))
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(DS.Colors.download.opacity(colorScheme == .dark ? 0.42 : 0.28), lineWidth: 1)
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.16),
+            radius: 10,
+            x: 0,
+            y: 5
+        )
     }
 
     // MARK: - 6. 常驻底部 iStat 快捷图标栏（固定高度 24pt）

@@ -98,6 +98,16 @@ enum Fmt {
         return ip
     }
 
+    /// MAC 地址隐私打码辅助（如 "72:22:6D:0D:AF:5B" -> "72:22:••:••:AF:5B"）
+    static func maskMAC(_ mac: String, masked: Bool) -> String {
+        guard masked else { return mac }
+        let parts = mac.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        if parts.count == 6 {
+            return "\(parts[0]):\(parts[1]):••:••:\(parts[4]):\(parts[5])"
+        }
+        return mac
+    }
+
     static func mbps(_ bytesPerSec: Double) -> String {
         let bits = max(0, bytesPerSec) * 8.0
         if bits >= 1_000_000_000 {

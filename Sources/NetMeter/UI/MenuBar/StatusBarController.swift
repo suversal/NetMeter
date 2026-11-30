@@ -6,6 +6,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let appState: AppState
     private let statusItem: NSStatusItem
     private let popover: NSPopover
+    private let hoverCoordinator = InterfaceHoverCoordinator()
+    private lazy var detailPanelController = InterfaceDetailPanelController(
+        appState: appState,
+        coordinator: hoverCoordinator
+    )
 
     private var lastCacheKey: String = ""
     private var eventMonitor: Any?
@@ -19,8 +24,19 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         configurePopover()
         configureStatusButton()
 
+        hoverCoordinator.onFlyoutStateChanged = { [weak self] in
+            guard let self else { return }
+            self.detailPanelController.syncWithCoordinator(popoverViewController: self.popover.contentViewController)
+        }
+        hoverCoordinator.onDismissPopoverRequested = { [weak self] in
+            self?.closePopover()
+        }
+
         appState.onMenuBarNeedsRefresh = { [weak self] in
             self?.refreshStatusBarAppearance()
+        }
+        appState.onPopoverSizeNeedsRefresh = { [weak self] in
+            self?.refreshOpenPopoverSize()
         }
         refreshStatusBarAppearance()
     }
@@ -31,11 +47,26 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         popover.delegate = self
         let rootView = PopoverView(
             appState: appState,
+            hoverCoordinator: hoverCoordinator,
             onDismissPopover: { [weak self] in self?.closePopover() }
         )
         let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = [.preferredContentSize]
         popover.contentViewController = hosting
+    }
+
+    private func refreshOpenPopoverSize() {
+        guard popover.isShown, let vc = popover.contentViewController else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover.isShown else { return }
+            vc.view.invalidateIntrinsicContentSize()
+            vc.view.layoutSubtreeIfNeeded()
+            let fit = vc.view.fittingSize
+            if fit.width > 0 && fit.height > 0 {
+                self.popover.contentSize = fit
+            }
+            self.detailPanelController.repositionIfVisible()
+        }
     }
 
     private func configureStatusButton() {
@@ -75,6 +106,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func closePopover() {
+        hoverCoordinator.dismissImmediately()
+        detailPanelController.hide()
         if popover.isShown {
             popover.performClose(nil)
         }
@@ -86,6 +119,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        hoverCoordinator.dismissImmediately()
+        detailPanelController.hide()
         appState.isPopoverVisible = false
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)

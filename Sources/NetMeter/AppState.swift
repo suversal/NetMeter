@@ -22,6 +22,9 @@ final class AppState: ObservableObject {
             refreshAggregatedStatsAsync()
             onMenuBarNeedsRefresh?()
             onHotKeySettingsChanged?()
+            if settings.popoverTopCount != oldValue.popoverTopCount {
+                onPopoverSizeNeedsRefresh?()
+            }
         }
     }
 
@@ -77,9 +80,9 @@ final class AppState: ObservableObject {
     @Published var yesterdaySamePeriodBucket: TrafficBucket = TrafficBucket()
     @Published var currentMonthBucket: TrafficBucket = TrafficBucket()
     @Published var billingCycleBucket: TrafficBucket = TrafficBucket()
-    @Published var top5WanUploadApps: [AppUsageRow] = []
-    @Published var top5WanDownloadApps: [AppUsageRow] = []
-    @Published var liveTop5Processes: [LiveProcessRateItem] = []
+    @Published var topWanUploadApps: [AppUsageRow] = []
+    @Published var topWanDownloadApps: [AppUsageRow] = []
+    @Published var liveTopProcesses: [LiveProcessRateItem] = []
     @Published var allTodayRealApps: [AppUsageRow] = []
     @Published var todayCategoryBreakdown: [(category: AppCategory, wanUp: UInt64)] = []
     @Published var todayProxyAttributions: [ProxyAttributionRow] = []
@@ -114,6 +117,7 @@ final class AppState: ObservableObject {
     @Published var dashboardWindowWidth: CGFloat = 1180
 
     var onMenuBarNeedsRefresh: (() -> Void)?
+    var onPopoverSizeNeedsRefresh: (() -> Void)?
     var onOpenDashboardRequested: ((DashboardSection, String?) -> Void)?
     var onAlertCheckRequested: ((Double, TrafficBucket, TrafficBucket) -> Void)?
     var onHotKeySettingsChanged: (() -> Void)?
@@ -306,7 +310,7 @@ final class AppState: ObservableObject {
         if selectedDashboardSection == .connections || selectedDashboardSection == .apps || activeConnections.isEmpty {
             activeConnections = Array(snap.activeConnections.prefix(250))
         }
-        liveTop5Processes = buildLiveTopProcesses(from: snap)
+        liveTopProcesses = buildLiveTopProcesses(from: snap)
 
         let curPend = filteredPendingBucket(from: snap)
         if curPend != lastDerivedPendingToday || snap.ongoingEvent != lastDerivedOngoingEvent || allTodayRealApps.isEmpty {
@@ -415,14 +419,17 @@ final class AppState: ObservableObject {
             proxyAttrs: liveAttrs
         )
         allTodayRealApps = realRankedApps
-        top5WanUploadApps = Array(realRankedApps.prefix(5))
+        topWanUploadApps = Array(realRankedApps.prefix(20))
 
         let realDownRankedApps = buildRealAppDownloadRanking(
             baseProcs: dbTodayProcsBase,
             pendingProcs: pendProcs,
             proxyAttrs: liveAttrs
         )
-        top5WanDownloadApps = Array(realDownRankedApps.prefix(5))
+        topWanDownloadApps = Array(realDownRankedApps.prefix(20))
+        if let snap = latestSnapshot {
+            liveTopProcesses = buildLiveTopProcesses(from: snap)
+        }
 
         // 计算按应用分类的今日公网上传汇总（B3.4 & A5）
         var catMap: [AppCategory: UInt64] = [:]
@@ -779,11 +786,60 @@ final class AppState: ObservableObject {
             )
         }
 
-        return Array(
-            byDisplay.values
-                .sorted { $0.totalRate > $1.totalRate }
-                .prefix(5)
-        )
+        var activeList = byDisplay.values.sorted { $0.totalRate > $1.totalRate }
+
+        // 4. 若当前瞬时活跃传输进程不足上限，像 iStat Menus 一样按活跃套接字与今日流量补齐驻留网络进程（0 B/s），避免多行模式下大片空白
+        if activeList.count < 20 {
+            var seenNames = Set(activeList.map(\.displayName))
+            var standbyByDisplay: [String: (item: LiveProcessRateItem, weight: UInt64)] = [:]
+
+            for conn in snap.activeConnections where !seenNames.contains(conn.displayName) {
+                let w = conn.totalBytesOut &+ conn.totalBytesIn
+                if var cur = standbyByDisplay[conn.displayName] {
+                    cur.weight &+= w
+                    standbyByDisplay[conn.displayName] = cur
+                } else {
+                    let item = LiveProcessRateItem(
+                        process: conn.process,
+                        displayName: conn.displayName,
+                        bundleId: conn.bundleId,
+                        path: conn.path,
+                        upRate: 0,
+                        downRate: 0,
+                        isProxied: false
+                    )
+                    standbyByDisplay[conn.displayName] = (item, w)
+                }
+            }
+
+            let sortedStandby = standbyByDisplay.values.sorted { a, b in
+                if a.weight != b.weight { return a.weight > b.weight }
+                return a.item.displayName < b.item.displayName
+            }
+            for entry in sortedStandby {
+                guard activeList.count < 20 else { break }
+                seenNames.insert(entry.item.displayName)
+                activeList.append(entry.item)
+            }
+
+            if activeList.count < 20 {
+                for app in allTodayRealApps where !seenNames.contains(app.displayName) {
+                    guard activeList.count < 20 else { break }
+                    seenNames.insert(app.displayName)
+                    activeList.append(LiveProcessRateItem(
+                        process: app.process,
+                        displayName: app.displayName,
+                        bundleId: app.bundleId,
+                        path: app.path,
+                        upRate: 0,
+                        downRate: 0,
+                        isProxied: app.isProxiedEstimate
+                    ))
+                }
+            }
+        }
+
+        return Array(activeList.prefix(20))
     }
 
     func openDashboard(section: DashboardSection = .overview, focusProcess: String? = nil) {

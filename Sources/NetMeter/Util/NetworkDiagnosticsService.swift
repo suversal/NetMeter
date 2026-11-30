@@ -29,6 +29,48 @@ struct GeoIPBadge: Equatable, Sendable {
     }
 }
 
+enum HoveredInterfaceKind: String, Equatable, Sendable {
+    case wifi
+    case ethernet
+}
+
+struct WiFiRadioDetail: Equatable, Sendable {
+    var powerOn: Bool = false
+    var ssid: String = ""
+    var phyModeText: String = ""       // 如 "802.11ax (5GHz)"
+    var txRateText: String = ""        // 如 "1080 Mbps"
+    var rssiDbm: Int? = nil            // 如 -47
+    var noiseDbm: Int? = nil           // 如 -94
+    var snrDb: Int? = nil              // 如 47
+    var channelText: String = ""       // 如 "149 (80 MHz)"
+    var securityText: String = ""      // 如 "WPA3 个人级"
+}
+
+struct ActiveTunnelInfo: Identifiable, Equatable, Sendable {
+    var id: String { bsdName }
+    var bsdName: String                // 如 "utun4" / "utun1024"
+    var displayName: String            // 如 "Tailscale" / "TUN 代理隧道"
+    var ipv4: String = ""
+    var ipv6: String = ""
+    var mtu: Int = 0
+}
+
+struct NetworkInterfaceDetail: Equatable, Sendable {
+    var kind: HoveredInterfaceKind
+    var bsdName: String = ""           // 如 "en0"
+    var hardwarePortName: String = ""  // 如 "Wi‑Fi" / "USB 10/100/1000 LAN"
+    var macAddress: String = ""        // 如 "72:22:6D:0D:AF:5B"
+    var mtu: Int = 0                   // 如 1500
+    var isConnected: Bool = false
+    var linkSpeedText: String = ""     // 如 "1080 Mbps" / "1 Gbps"
+    var ipv4Address: String = ""       // 如 "172.20.10.2"
+    var subnetMask: String = ""        // 如 "255.255.255.240"
+    var routerIP: String = ""          // 如 "172.20.10.1"
+    var dnsServers: [String] = []      // 如 ["114.114.114.114"]
+    var ipv6Addresses: [LocalInterfaceAddress] = []
+    var wifiDetail: WiFiRadioDetail? = nil
+}
+
 struct LocalInterfaceAddress: Identifiable, Equatable, Sendable {
     var id: String { "\(bsdName)|\(address)" }
     let bsdName: String             // 如 "en0", "en1"
@@ -56,12 +98,32 @@ private actor GeoIPMemoryCache {
 /// v3.5+ 增强实时网络诊断服务：
 /// 1. 绑定物理网卡绕过 Clash TUN (utun) 的真实宽带双栈公网 IP（IPv4 + IPv6）+ 代理/全局路由双栈出口 IP
 /// 2. 内存缓存的 GeoIP 国旗 Emoji 与运营商/地区短标签（离线前缀兜底 + 在线轻量查询）
-/// 3. getifaddrs 全量物理网卡 IPv4 + IPv6 清单（自动标注 有线/Wi‑Fi + 电信/联通/移动公网 IPv6 / 内网 ULA）
-/// 4. 严格仅在 Popover 打开期间运行的 /sbin/ping 实时延迟监测（关闭即 0% CPU）
+/// 3. getifaddrs + CoreWLAN + SCDynamicStore 零子进程全量网卡参数（MAC、Wi‑Fi 模式/RSSI/噪音/SNR/信道、子网掩码、路由器、DNS、活跃隧道）
+/// 4. 严格仅在 Popover 打开期间运行的 /sbin/ping 实时延迟与射频刷新监测（关闭即 0% CPU）
 @MainActor
 final class NetworkDiagnosticsService: ObservableObject {
     @Published var hardwareStatus: InterfaceHardwareStatus = InterfaceHardwareStatus()
     @Published var localAddresses: [LocalInterfaceAddress] = []
+    @Published var wifiDetail: NetworkInterfaceDetail = NetworkInterfaceDetail(kind: .wifi, bsdName: "en0", hardwarePortName: "Wi‑Fi")
+    @Published var ethernetDetail: NetworkInterfaceDetail = NetworkInterfaceDetail(kind: .ethernet, hardwarePortName: "以太网")
+    @Published var activeTunnels: [ActiveTunnelInfo] = []
+
+    var primaryInterfaceKind: HoveredInterfaceKind {
+        if hardwareStatus.ethernetConnected && !hardwareStatus.wifiConnected {
+            return .ethernet
+        }
+        if hardwareStatus.wifiConnected {
+            return .wifi
+        }
+        return hardwareStatus.ethernetConnected ? .ethernet : .wifi
+    }
+
+    func detail(for kind: HoveredInterfaceKind) -> NetworkInterfaceDetail {
+        switch kind {
+        case .wifi: return wifiDetail
+        case .ethernet: return ethernetDetail
+        }
+    }
 
     @Published var directPublicIP: String = "查询中…"
     @Published var directPublicIPv6: String = ""
@@ -134,11 +196,18 @@ final class NetworkDiagnosticsService: ObservableObject {
             let snap = Self.readHardwareAndAddressesSync()
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.hardwareStatus = snap.status
-                self.localAddresses = snap.addresses
-                self.updateActivePingDisplayTarget()
+                self.applyHardwareSnapshot(snap)
             }
         }
+    }
+
+    private func applyHardwareSnapshot(_ snap: HardwareInventorySnapshot) {
+        if hardwareStatus != snap.status { hardwareStatus = snap.status }
+        if localAddresses != snap.addresses { localAddresses = snap.addresses }
+        if wifiDetail != snap.wifiDetail { wifiDetail = snap.wifiDetail }
+        if ethernetDetail != snap.ethernetDetail { ethernetDetail = snap.ethernetDetail }
+        if activeTunnels != snap.tunnels { activeTunnels = snap.tunnels }
+        updateActivePingDisplayTarget()
     }
 
     func refreshNetworkAndIPs(force: Bool) {
@@ -172,9 +241,7 @@ final class NetworkDiagnosticsService: ObservableObject {
             let hasUTun = Self.hasActiveTunnelInterfaceSync()
 
             DispatchQueue.main.async {
-                self?.hardwareStatus = snap.status
-                self?.localAddresses = snap.addresses
-                self?.updateActivePingDisplayTarget()
+                self?.applyHardwareSnapshot(snap)
             }
 
             Task.detached(priority: .utility) {
@@ -256,7 +323,9 @@ final class NetworkDiagnosticsService: ObservableObject {
         timer.schedule(deadline: .now() + .milliseconds(2500), repeating: .milliseconds(2500), leeway: .milliseconds(200))
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
-                self?.triggerSinglePing()
+                guard let self, self.isPopoverOpen else { return }
+                self.refreshHardwareStatusAsync()
+                self.triggerSinglePing()
             }
         }
         timer.resume()
@@ -315,18 +384,38 @@ final class NetworkDiagnosticsService: ObservableObject {
         return nil
     }
 
-    // MARK: - Multi-NIC Hardware + Full Labeled IPv4/IPv6 Inventory (Zero Subprocess)
+    // MARK: - Multi-NIC Hardware + Wi-Fi Radio + IPv4/IPv6 + Router/DNS + Tunnel Inventory (Zero Subprocess)
 
-    private nonisolated static func readHardwareAndAddressesSync() -> (status: InterfaceHardwareStatus, addresses: [LocalInterfaceAddress]) {
+    private struct HardwareInventorySnapshot: Sendable {
+        var status: InterfaceHardwareStatus
+        var addresses: [LocalInterfaceAddress]
+        var wifiDetail: NetworkInterfaceDetail
+        var ethernetDetail: NetworkInterfaceDetail
+        var tunnels: [ActiveTunnelInfo]
+    }
+
+    private struct ServiceNetConfig {
+        var router: String = ""
+        var subnetMask: String = ""
+        var dnsServers: [String] = []
+    }
+
+    private nonisolated static func readHardwareAndAddressesSync() -> HardwareInventorySnapshot {
         var status = InterfaceHardwareStatus()
         var wifiBSDSet = Set<String>()
         var ethBSDList: [(bsd: String, name: String)] = []
+        var portNameByBSD: [String: String] = [:]
+        var scMACByBSD: [String: String] = [:]
 
         if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
             for iface in list {
                 guard let bsd = SCNetworkInterfaceGetBSDName(iface) as String?, bsd.hasPrefix("en"),
                       let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else { continue }
                 let disp = (SCNetworkInterfaceGetLocalizedDisplayName(iface) as String?) ?? bsd
+                portNameByBSD[bsd] = disp
+                if let mac = SCNetworkInterfaceGetHardwareAddressString(iface) as String?, !mac.isEmpty {
+                    scMACByBSD[bsd] = mac.uppercased()
+                }
                 if type == (kSCNetworkInterfaceTypeIEEE80211 as String) || disp.localizedCaseInsensitiveContains("Wi-Fi") {
                     wifiBSDSet.insert(bsd)
                 } else {
@@ -338,13 +427,20 @@ final class NetworkDiagnosticsService: ObservableObject {
         // 若某块 en* 是 CoreWLAN 接口但未在上面命中，补充标记为 Wi‑Fi
         for candidate in ["en0", "en1"] where CWWiFiClient.shared().interface(withName: candidate) != nil {
             wifiBSDSet.insert(candidate)
+            if portNameByBSD[candidate] == nil {
+                portNameByBSD[candidate] = "Wi‑Fi"
+            }
             ethBSDList.removeAll { $0.bsd == candidate }
         }
 
         var ipv4ByBSD: [String: String] = [:]
+        var netmaskByBSD: [String: String] = [:]
         var baudByBSD: [String: UInt64] = [:]
+        var mtuByBSD: [String: Int] = [:]
+        var liveMACByBSD: [String: String] = [:]
         var collected: [LocalInterfaceAddress] = []
         var seenKey = Set<String>()
+        var utunMap: [String: ActiveTunnelInfo] = [:]
 
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr {
@@ -357,10 +453,18 @@ final class NetworkDiagnosticsService: ObservableObject {
 
                 if (name.hasPrefix("en") || name.hasPrefix("pdp_ip")), let addr = cur.pointee.ifa_addr {
                     let fam = Int32(addr.pointee.sa_family)
-                    if fam == AF_LINK, let dataPtr = cur.pointee.ifa_data {
-                        let ifData = dataPtr.assumingMemoryBound(to: if_data.self).pointee
-                        if ifData.ifi_baudrate > 0 {
-                            baudByBSD[name] = UInt64(ifData.ifi_baudrate)
+                    if fam == AF_LINK {
+                        if let dataPtr = cur.pointee.ifa_data {
+                            let ifData = dataPtr.assumingMemoryBound(to: if_data.self).pointee
+                            if ifData.ifi_baudrate > 0 {
+                                baudByBSD[name] = UInt64(ifData.ifi_baudrate)
+                            }
+                            if ifData.ifi_mtu > 0 {
+                                mtuByBSD[name] = Int(ifData.ifi_mtu)
+                            }
+                        }
+                        if let mac = extractLinkMAC(addr), !mac.isEmpty {
+                            liveMACByBSD[name] = mac
                         }
                     } else if isUp && (fam == AF_INET || fam == AF_INET6) {
                         var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -378,6 +482,14 @@ final class NetworkDiagnosticsService: ObservableObject {
                             if fam == AF_INET {
                                 if !cleanIP.hasPrefix("127.") && !cleanIP.hasPrefix("169.254.") {
                                     if ipv4ByBSD[name] == nil { ipv4ByBSD[name] = cleanIP }
+                                    if netmaskByBSD[name] == nil,
+                                       let maskPtr = cur.pointee.ifa_netmask,
+                                       maskPtr.pointee.sa_family == UInt8(AF_INET) {
+                                        var maskBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                                        if getnameinfo(maskPtr, socklen_t(maskPtr.pointee.sa_len), &maskBuf, socklen_t(maskBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                                            netmaskByBSD[name] = String(cString: maskBuf)
+                                        }
+                                    }
                                     let dedup = "\(name)|\(cleanIP)"
                                     if !seenKey.contains(dedup) {
                                         seenKey.insert(dedup)
@@ -412,6 +524,34 @@ final class NetworkDiagnosticsService: ObservableObject {
                             }
                         }
                     }
+                } else if name.hasPrefix("utun"), let addr = cur.pointee.ifa_addr {
+                    let fam = Int32(addr.pointee.sa_family)
+                    if fam == AF_LINK, let dataPtr = cur.pointee.ifa_data {
+                        let ifData = dataPtr.assumingMemoryBound(to: if_data.self).pointee
+                        if ifData.ifi_mtu > 0 {
+                            var entry = utunMap[name] ?? ActiveTunnelInfo(bsdName: name, displayName: "VPN 隧道")
+                            entry.mtu = Int(ifData.ifi_mtu)
+                            utunMap[name] = entry
+                        }
+                    } else if isUp && (fam == AF_INET || fam == AF_INET6) {
+                        var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            let rawHost = String(cString: hostname)
+                            let cleanIP = String(rawHost.split(separator: "%", maxSplits: 1).first ?? Substring(rawHost))
+                            let lower = cleanIP.lowercased()
+                            if fam == AF_INET, !cleanIP.hasPrefix("169.254."), !cleanIP.hasPrefix("127.") {
+                                var entry = utunMap[name] ?? ActiveTunnelInfo(bsdName: name, displayName: "VPN 隧道")
+                                entry.ipv4 = cleanIP
+                                entry.displayName = classifyTunnelDisplayName(ipv4: cleanIP, ipv6: entry.ipv6)
+                                utunMap[name] = entry
+                            } else if fam == AF_INET6, lower != "::1", !lower.hasPrefix("fe80:") {
+                                var entry = utunMap[name] ?? ActiveTunnelInfo(bsdName: name, displayName: "VPN 隧道")
+                                if entry.ipv6.isEmpty { entry.ipv6 = lower }
+                                entry.displayName = classifyTunnelDisplayName(ipv4: entry.ipv4, ipv6: entry.ipv6)
+                                utunMap[name] = entry
+                            }
+                        }
+                    }
                 }
                 ptr = cur.pointee.ifa_next
             }
@@ -431,22 +571,69 @@ final class NetworkDiagnosticsService: ObservableObject {
             return a.address < b.address
         }
 
-        // 1. Wi-Fi 状态
+        let (serviceConfigs, globalDNS) = readServiceRoutingAndDNSSync()
+
+        // 1. Wi-Fi 状态与完整射频详情
         let sortedWifiBSDs = Array(wifiBSDSet).sorted()
-        if let wBSD = sortedWifiBSDs.first(where: { ipv4ByBSD[$0] != nil }) ?? sortedWifiBSDs.first {
-            status.wifiInterface = wBSD
-            let cw = CWWiFiClient.shared().interface(withName: wBSD)
-            let isConn = ipv4ByBSD[wBSD] != nil || ((cw?.powerOn() == true) && (cw?.rssiValue() ?? 0) != 0)
+        let selectedWifiBSD = sortedWifiBSDs.first(where: { ipv4ByBSD[$0] != nil }) ?? sortedWifiBSDs.first ?? "en0"
+        var wifiDetail = NetworkInterfaceDetail(
+            kind: .wifi,
+            bsdName: selectedWifiBSD,
+            hardwarePortName: portNameByBSD[selectedWifiBSD] ?? "Wi‑Fi",
+            macAddress: liveMACByBSD[selectedWifiBSD] ?? scMACByBSD[selectedWifiBSD] ?? "",
+            mtu: mtuByBSD[selectedWifiBSD] ?? 0
+        )
+
+        if sortedWifiBSDs.contains(selectedWifiBSD) || CWWiFiClient.shared().interface(withName: selectedWifiBSD) != nil {
+            status.wifiInterface = selectedWifiBSD
+            let cw = CWWiFiClient.shared().interface(withName: selectedWifiBSD)
+            let powerOn = cw?.powerOn() ?? false
+            let rssi = cw?.rssiValue() ?? 0
+            let noise = cw?.noiseMeasurement() ?? 0
+            let tx = cw?.transmitRate() ?? 0
+            let isConn = ipv4ByBSD[selectedWifiBSD] != nil || (powerOn && rssi != 0)
+
+            var radio = WiFiRadioDetail(powerOn: powerOn)
+            if let ssid = cw?.ssid(), !ssid.isEmpty {
+                radio.ssid = ssid
+            }
+            let phyStr = formatPHYMode(cw?.activePHYMode() ?? .modeNone)
+            let bandStr = formatChannelBand(cw?.wlanChannel()?.channelBand ?? .bandUnknown)
+            if !phyStr.isEmpty && !bandStr.isEmpty {
+                radio.phyModeText = "\(phyStr) (\(bandStr))"
+            } else {
+                radio.phyModeText = !phyStr.isEmpty ? phyStr : bandStr
+            }
+            if tx > 0 {
+                radio.txRateText = String(format: "%.0f Mbps", tx)
+            }
+            if rssi != 0 {
+                radio.rssiDbm = rssi
+            }
+            if noise != 0 {
+                radio.noiseDbm = noise
+            }
+            if rssi != 0 && noise != 0 {
+                radio.snrDb = rssi - noise
+            }
+            if let ch = cw?.wlanChannel(), ch.channelNumber > 0 {
+                let wStr = formatChannelWidth(ch.channelWidth)
+                radio.channelText = wStr.isEmpty ? "\(ch.channelNumber)" : "\(ch.channelNumber) (\(wStr))"
+            }
+            if let sec = cw?.security() {
+                radio.securityText = formatWiFiSecurity(sec)
+            }
+            wifiDetail.wifiDetail = radio
+            wifiDetail.isConnected = isConn
+            wifiDetail.linkSpeedText = radio.txRateText
+
             if isConn {
                 status.wifiConnected = true
-                let ssid = cw?.ssid()
-                let rssi = cw?.rssiValue() ?? 0
-                let tx = cw?.transmitRate() ?? 0
                 var parts: [String] = []
-                if let ssid, !ssid.isEmpty {
-                    parts.append(ssid)
+                if !radio.ssid.isEmpty {
+                    parts.append(radio.ssid)
                 } else {
-                    parts.append("\(wBSD) 已连接")
+                    parts.append("\(selectedWifiBSD) 已连接")
                 }
                 if rssi != 0 {
                     parts.append("\(rssi) dBm")
@@ -456,26 +643,232 @@ final class NetworkDiagnosticsService: ObservableObject {
                 }
                 status.wifiSummary = parts.joined(separator: " · ")
             } else {
-                status.wifiSummary = "未连接"
+                status.wifiSummary = powerOn ? "未连接" : "已关闭"
             }
+
+            let wIPv4 = ipv4ByBSD[selectedWifiBSD] ?? ""
+            let wSvc = serviceConfigs[selectedWifiBSD]
+            wifiDetail.ipv4Address = wIPv4
+            wifiDetail.subnetMask = netmaskByBSD[selectedWifiBSD] ?? wSvc?.subnetMask ?? ""
+            wifiDetail.routerIP = {
+                if let r = wSvc?.router, !r.isEmpty { return r }
+                return wIPv4.isEmpty ? "" : LocationDetector.currentGatewayIP(preferredInterface: selectedWifiBSD, localIP: wIPv4)
+            }()
+            wifiDetail.dnsServers = resolveInterfaceDNS(serviceDNS: wSvc?.dnsServers ?? [], globalDNS: globalDNS)
+            wifiDetail.ipv6Addresses = collected.filter { $0.bsdName == selectedWifiBSD && $0.isIPv6 }
         }
 
-        // 2. 以太网状态
-        if let activeEth = ethBSDList.first(where: { ipv4ByBSD[$0.bsd] != nil }) {
+        // 2. 以太网状态与完整链路详情
+        let selectedEth = ethBSDList.first(where: { ipv4ByBSD[$0.bsd] != nil }) ?? ethBSDList.first
+        let ethBSD = selectedEth?.bsd ?? ""
+        let ethRateStr = ethBSD.isEmpty ? "" : formatLinkBaudrate(baudByBSD[ethBSD] ?? 0)
+        var ethernetDetail = NetworkInterfaceDetail(
+            kind: .ethernet,
+            bsdName: ethBSD,
+            hardwarePortName: selectedEth?.name ?? "以太网",
+            macAddress: ethBSD.isEmpty ? "" : (liveMACByBSD[ethBSD] ?? scMACByBSD[ethBSD] ?? ""),
+            mtu: ethBSD.isEmpty ? 0 : (mtuByBSD[ethBSD] ?? 0),
+            isConnected: !ethBSD.isEmpty && ipv4ByBSD[ethBSD] != nil,
+            linkSpeedText: ethRateStr
+        )
+
+        if let activeEth = selectedEth, ipv4ByBSD[activeEth.bsd] != nil {
             status.ethernetConnected = true
             status.ethernetInterface = activeEth.bsd
-            let rateStr = formatLinkBaudrate(baudByBSD[activeEth.bsd] ?? 0)
-            status.ethernetSummary = rateStr.isEmpty ? "\(activeEth.bsd) · 已连接" : "\(activeEth.bsd) · 已连接 · \(rateStr)"
+            status.ethernetSummary = ethRateStr.isEmpty ? "\(activeEth.bsd) · 已连接" : "\(activeEth.bsd) · 已连接 · \(ethRateStr)"
+
+            let eIPv4 = ipv4ByBSD[activeEth.bsd] ?? ""
+            let eSvc = serviceConfigs[activeEth.bsd]
+            ethernetDetail.ipv4Address = eIPv4
+            ethernetDetail.subnetMask = netmaskByBSD[activeEth.bsd] ?? eSvc?.subnetMask ?? ""
+            ethernetDetail.routerIP = {
+                if let r = eSvc?.router, !r.isEmpty { return r }
+                return eIPv4.isEmpty ? "" : LocationDetector.currentGatewayIP(preferredInterface: activeEth.bsd, localIP: eIPv4)
+            }()
+            ethernetDetail.dnsServers = resolveInterfaceDNS(serviceDNS: eSvc?.dnsServers ?? [], globalDNS: globalDNS)
+            ethernetDetail.ipv6Addresses = collected.filter { $0.bsdName == activeEth.bsd && $0.isIPv6 }
         } else {
             status.ethernetConnected = false
-            status.ethernetSummary = "未连接"
+            status.ethernetInterface = ethBSD
+            status.ethernetSummary = ethBSD.isEmpty ? "无有线网卡" : "未连接"
         }
 
         // 3. 默认物理网关
         let primaryBSD = status.ethernetConnected ? status.ethernetInterface : (status.wifiConnected ? status.wifiInterface : "en0")
         let primaryIP = ipv4ByBSD[primaryBSD] ?? ""
         status.gatewayIP = LocationDetector.currentGatewayIP(preferredInterface: primaryBSD, localIP: primaryIP)
-        return (status, collected)
+
+        let activeTunnels = utunMap.values
+            .filter { !$0.ipv4.isEmpty || !$0.ipv6.isEmpty }
+            .sorted { a, b in
+                if a.displayName != b.displayName { return a.displayName < b.displayName }
+                return a.bsdName < b.bsdName
+            }
+
+        return HardwareInventorySnapshot(
+            status: status,
+            addresses: collected,
+            wifiDetail: wifiDetail,
+            ethernetDetail: ethernetDetail,
+            tunnels: activeTunnels
+        )
+    }
+
+    private nonisolated static func extractLinkMAC(_ addr: UnsafePointer<sockaddr>) -> String? {
+        let sdl = addr.withMemoryRebound(to: sockaddr_dl.self, capacity: 1) { $0.pointee }
+        let alen = Int(sdl.sdl_alen)
+        let nlen = Int(sdl.sdl_nlen)
+        let dataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) ?? 8
+        let macStart = dataOffset + nlen
+        guard alen == 6, macStart + 6 <= Int(sdl.sdl_len) else { return nil }
+        let rawBytes = UnsafeRawPointer(addr).assumingMemoryBound(to: UInt8.self)
+        let bytes = (0..<6).map { rawBytes[macStart + $0] }
+        if bytes.allSatisfy({ $0 == 0 }) || bytes.allSatisfy({ $0 == 0xFF }) {
+            return nil
+        }
+        return bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    private nonisolated static func readServiceRoutingAndDNSSync() -> (byBSD: [String: ServiceNetConfig], globalDNS: [String]) {
+        guard let store = SCDynamicStoreCreate(nil, "NetMeterDiag" as CFString, nil, nil) else {
+            return ([:], [])
+        }
+        var byBSD: [String: ServiceNetConfig] = [:]
+        var globalDNS: [String] = []
+
+        if let gDict = SCDynamicStoreCopyValue(store, "State:/Network/Global/DNS" as CFString) as? [String: Any],
+           let servers = gDict["ServerAddresses"] as? [String] {
+            globalDNS = servers.filter { !$0.isEmpty }
+        }
+
+        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] {
+            for k in keys {
+                guard let dict = SCDynamicStoreCopyValue(store, k as CFString) as? [String: Any],
+                      let bsd = dict["InterfaceName"] as? String, !bsd.isEmpty else { continue }
+                var cfg = byBSD[bsd] ?? ServiceNetConfig()
+                if let router = dict["Router"] as? String,
+                   !router.isEmpty, !router.hasPrefix("198.18."), !router.hasPrefix("198.19.") {
+                    cfg.router = router
+                }
+                if let masks = dict["SubnetMasks"] as? [String], let firstMask = masks.first, !firstMask.isEmpty {
+                    cfg.subnetMask = firstMask
+                }
+
+                // 提取 ServiceID 读取该物理服务专属的手动/DHCP DNS
+                let parts = k.split(separator: "/")
+                if parts.count >= 4 {
+                    let svcID = String(parts[3])
+                    var dnsList: [String] = []
+                    if let setupDNS = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(svcID)/DNS" as CFString) as? [String: Any],
+                       let sAddrs = setupDNS["ServerAddresses"] as? [String] {
+                        dnsList.append(contentsOf: sAddrs)
+                    }
+                    if let stateDNS = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(svcID)/DNS" as CFString) as? [String: Any],
+                       let dAddrs = stateDNS["ServerAddresses"] as? [String] {
+                        for d in dAddrs where !dnsList.contains(d) {
+                            dnsList.append(d)
+                        }
+                    }
+                    if !dnsList.isEmpty {
+                        cfg.dnsServers = dnsList
+                    }
+                }
+                byBSD[bsd] = cfg
+            }
+        }
+        return (byBSD, globalDNS)
+    }
+
+    private nonisolated static func resolveInterfaceDNS(serviceDNS: [String], globalDNS: [String]) -> [String] {
+        func sanitize(_ rawList: [String], ipv4Only: Bool) -> [String] {
+            var out: [String] = []
+            for raw in rawList {
+                let clean = String(raw.split(separator: "%", maxSplits: 1).first ?? Substring(raw))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = clean.lowercased()
+                guard !clean.isEmpty,
+                      !clean.hasPrefix("198.18."),
+                      !clean.hasPrefix("198.19."),
+                      !lower.hasPrefix("fe80:") else { continue }
+                if ipv4Only && clean.contains(":") { continue }
+                if !out.contains(clean) {
+                    out.append(clean)
+                }
+            }
+            return out
+        }
+
+        let v4Service = sanitize(serviceDNS, ipv4Only: true)
+        if !v4Service.isEmpty { return Array(v4Service.prefix(3)) }
+
+        let v4Global = sanitize(globalDNS, ipv4Only: true)
+        if !v4Global.isEmpty { return Array(v4Global.prefix(3)) }
+
+        let anyClean = sanitize(serviceDNS + globalDNS, ipv4Only: false)
+        return Array(anyClean.prefix(2))
+    }
+
+    private nonisolated static func classifyTunnelDisplayName(ipv4: String, ipv6: String) -> String {
+        if ipv4.hasPrefix("100.") || ipv6.hasPrefix("fd7a:115c:") {
+            return "Tailscale"
+        }
+        if ipv4.hasPrefix("198.18.") || ipv4.hasPrefix("198.19.") || ipv4.hasPrefix("172.19.") || ipv6.hasPrefix("fdfe:dcba:") {
+            return "TUN 代理"
+        }
+        return "VPN 隧道"
+    }
+
+    private nonisolated static func formatPHYMode(_ mode: CWPHYMode) -> String {
+        switch mode {
+        case .modeNone: return ""
+        case .mode11a: return "802.11a"
+        case .mode11b: return "802.11b"
+        case .mode11g: return "802.11g"
+        case .mode11n: return "802.11n"
+        case .mode11ac: return "802.11ac"
+        case .mode11ax: return "802.11ax"
+        case .mode11be: return "802.11be"
+        @unknown default: return "802.11"
+        }
+    }
+
+    private nonisolated static func formatChannelBand(_ band: CWChannelBand) -> String {
+        switch band {
+        case .bandUnknown: return ""
+        case .band2GHz: return "2.4GHz"
+        case .band5GHz: return "5GHz"
+        case .band6GHz: return "6GHz"
+        @unknown default: return ""
+        }
+    }
+
+    private nonisolated static func formatChannelWidth(_ width: CWChannelWidth) -> String {
+        switch width {
+        case .widthUnknown: return ""
+        case .width20MHz: return "20 MHz"
+        case .width40MHz: return "40 MHz"
+        case .width80MHz: return "80 MHz"
+        case .width160MHz: return "160 MHz"
+        @unknown default:
+            return width.rawValue == 5 ? "320 MHz" : ""
+        }
+    }
+
+    private nonisolated static func formatWiFiSecurity(_ sec: CWSecurity) -> String {
+        switch sec {
+        case .none: return "开放网络"
+        case .WEP, .dynamicWEP: return "WEP"
+        case .wpaPersonal, .wpaPersonalMixed: return "WPA 个人级"
+        case .wpa2Personal, .personal: return "WPA2 个人级"
+        case .wpa3Personal: return "WPA3 个人级"
+        case .wpa3Transition: return "WPA2/WPA3"
+        case .wpaEnterprise, .wpaEnterpriseMixed: return "WPA 企业级"
+        case .wpa2Enterprise, .enterprise: return "WPA2 企业级"
+        case .wpa3Enterprise: return "WPA3 企业级"
+        case .OWE, .oweTransition: return "OWE 增强开放"
+        case .unknown: return ""
+        @unknown default: return ""
+        }
     }
 
     private nonisolated static func hasActiveTunnelInterfaceSync() -> Bool {

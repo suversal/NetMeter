@@ -295,6 +295,16 @@ struct SettingsPageView: View {
                     .frame(width: 280)
                 }
 
+                settingRow(label: "弹窗 Top 排行数量") {
+                    Picker("", selection: $appState.settings.popoverTopCount) {
+                        ForEach(AppSettingsData.supportedPopoverTopCounts, id: \.self) { count in
+                            Text("\(count) 个").tag(count)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
+                }
+
                 Divider()
 
                 HStack(spacing: DS.Space.xs) {

@@ -201,14 +201,21 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var customLANCIDRs: [String] = []
 
     // v3.5 iStat 风格视觉与实时诊断定制
+    static let supportedPopoverTopCounts: [Int] = [3, 5, 8, 10, 12, 15]
+
     var bandwidthUnit: BandwidthUnitFormat = .bytesPerSec
     var chartStyle: PopoverChartStyle = .centeredBars
     var accentPalette: AccentPalette = .classicOrangeBlue
     var popoverSelectedTab: PopoverTabSelection = .liveNetwork
     var popoverProcessSort: PopoverProcessSortMode = .liveRate
+    var popoverTopCount: Int = 5
     var maskPublicIPs: Bool = false
     var pingPreset: PingTargetPreset = .gateway
     var customPingHost: String = "1.1.1.1"
+
+    var clampedPopoverTopCount: Int {
+        min(15, max(3, popoverTopCount))
+    }
 
     var parsedCustomRules: [CIDRRule] {
         customLANCIDRs.compactMap { CIDRRule.parse($0) }
@@ -253,6 +260,8 @@ struct AppSettingsData: Codable, Equatable, Sendable {
         accentPalette = (try? c.decodeIfPresent(AccentPalette.self, forKey: .accentPalette)) ?? .classicOrangeBlue
         popoverSelectedTab = (try? c.decodeIfPresent(PopoverTabSelection.self, forKey: .popoverSelectedTab)) ?? .liveNetwork
         popoverProcessSort = (try? c.decodeIfPresent(PopoverProcessSortMode.self, forKey: .popoverProcessSort)) ?? .liveRate
+        let rawTopCount = (try? c.decodeIfPresent(Int.self, forKey: .popoverTopCount)) ?? 5
+        popoverTopCount = min(15, max(3, rawTopCount))
         maskPublicIPs = (try? c.decodeIfPresent(Bool.self, forKey: .maskPublicIPs)) ?? false
         pingPreset = (try? c.decodeIfPresent(PingTargetPreset.self, forKey: .pingPreset)) ?? .gateway
         customPingHost = (try? c.decodeIfPresent(String.self, forKey: .customPingHost)) ?? "1.1.1.1"
