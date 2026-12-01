@@ -14,11 +14,17 @@ final class UploadEventDetector: @unchecked Sendable {
         var appBytes: [String: UploadEventAppSlice] = [:]
         var destBytes: [String: UploadEventDestSlice] = [:]
         var rateSeries: [Double] = []
+        var sampleStride: Int = 1
+        var rawSampleCounter: Int = 0
     }
 
     private var currentBurst: ActiveBurst? = nil
     /// 允许短暂 4 秒速率波动回落而不切断同一连续上传任务
     private let graceDipSeconds: Int = 4
+
+    func reset() {
+        currentBurst = nil
+    }
 
     func processSample(
         now: Date,
@@ -36,6 +42,17 @@ final class UploadEventDetector: @unchecked Sendable {
         let thresholdBps = max(10_000, (thresholdMbps * 1_000_000.0) / 8.0)
         let requiredDuration = max(6, minDurationSeconds)
         let isAbove = wanUpRateBps >= thresholdBps
+
+        // 若中途切换了网络环境（如家庭 Wi-Fi 切到手机热点），先将旧网络上的突发事件封口，防止跨网络混账
+        if let existing = currentBurst, existing.locationId != locationId {
+            if (existing.lastAboveTs - existing.startTs) >= requiredDuration || existing.dbRowId != nil {
+                var closing = existing
+                closing.currentEndTs = max(closing.startTs + 1, closing.lastAboveTs)
+                let finalRec = makeRecord(from: closing, isOngoing: false, overrideId: closing.dbRowId ?? 0)
+                _ = db.upsertUploadEvent(finalRec)
+            }
+            currentBurst = nil
+        }
 
         if isAbove {
             var burst = currentBurst ?? ActiveBurst(
@@ -78,10 +95,14 @@ final class UploadEventDetector: @unchecked Sendable {
                 }
             }
 
-            burst.rateSeries.append(wanUpRateBps)
-            if burst.rateSeries.count > 120 {
-                // 压缩采样点保持轻量
-                burst.rateSeries = stride(from: 0, to: burst.rateSeries.count, by: 2).map { burst.rateSeries[$0] }
+            burst.rawSampleCounter += 1
+            if burst.rawSampleCounter % burst.sampleStride == 0 {
+                burst.rateSeries.append(wanUpRateBps)
+                if burst.rateSeries.count > 120 {
+                    // 等步长抽稀采样点，同时翻倍后续采样步长以保持全序列时间轴比例均匀
+                    burst.rateSeries = stride(from: 0, to: burst.rateSeries.count, by: 2).map { burst.rateSeries[$0] }
+                    burst.sampleStride = min(64, burst.sampleStride * 2)
+                }
             }
 
             // 一旦持续达标满设定秒数（默认 60s），立即写入/更新 SQLite upload_events 表，无需等传输结束即可实时查看

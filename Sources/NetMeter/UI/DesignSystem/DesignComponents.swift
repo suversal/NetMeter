@@ -22,7 +22,152 @@ struct DSVisualEffectView: NSViewRepresentable {
     }
 }
 
-/// B2 标准圆角卡片（12pt 圆角、顶边微高光渐变描边、极淡阴影、无亚像素文字抖动的悬停光泽过渡）
+/// 全局轻量滚动活跃态监测器（非 @Published，零广播开销；在触控板/滚轮滑动及惯性滚动期间静默悬停与重型表格刷新，保障 120Hz ProMotion 满帧顺滑）
+@MainActor
+final class DSScrollActivityMonitor {
+    static let shared = DSScrollActivityMonitor()
+
+    private(set) var isLiveScrolling: Bool = false
+    private var inBracketedLiveScroll: Bool = false
+    private var wheelCooldownWorkItem: DispatchWorkItem?
+    private var startHandlers: [UUID: () -> Void] = [:]
+    private var endHandlers: [UUID: () -> Void] = [:]
+
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleWillStartLiveScroll()
+            }
+        }
+        nc.addObserver(
+            forName: NSScrollView.didLiveScrollNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDidLiveScroll()
+            }
+        }
+        nc.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDidEndLiveScroll()
+            }
+        }
+    }
+
+    @discardableResult
+    func addScrollStartHandler(_ handler: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        startHandlers[id] = handler
+        return id
+    }
+
+    func removeScrollStartHandler(_ id: UUID) {
+        startHandlers.removeValue(forKey: id)
+    }
+
+    @discardableResult
+    func addScrollEndHandler(_ handler: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        endHandlers[id] = handler
+        return id
+    }
+
+    func removeScrollEndHandler(_ id: UUID) {
+        endHandlers.removeValue(forKey: id)
+    }
+
+    private func handleWillStartLiveScroll() {
+        wheelCooldownWorkItem?.cancel()
+        wheelCooldownWorkItem = nil
+        inBracketedLiveScroll = true
+        if !isLiveScrolling {
+            isLiveScrolling = true
+            for handler in startHandlers.values {
+                handler()
+            }
+        }
+    }
+
+    private func handleDidLiveScroll() {
+        if !isLiveScrolling {
+            isLiveScrolling = true
+            for handler in startHandlers.values {
+                handler()
+            }
+        }
+        if !inBracketedLiveScroll {
+            scheduleEndAfterWheelTick()
+        }
+    }
+
+    private func handleDidEndLiveScroll() {
+        inBracketedLiveScroll = false
+        wheelCooldownWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.inBracketedLiveScroll else { return }
+                if self.isLiveScrolling {
+                    self.isLiveScrolling = false
+                    for handler in self.endHandlers.values {
+                        handler()
+                    }
+                }
+            }
+        }
+        wheelCooldownWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: item)
+    }
+
+    private func scheduleEndAfterWheelTick() {
+        wheelCooldownWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.inBracketedLiveScroll else { return }
+                if self.isLiveScrolling {
+                    self.isLiveScrolling = false
+                    for handler in self.endHandlers.values {
+                        handler()
+                    }
+                }
+            }
+        }
+        wheelCooldownWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+    }
+}
+
+private struct DSCardHoverModifier: ViewModifier {
+    let enabled: Bool
+    @Binding var isHovered: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onHover { hovering in
+                if hovering && DSScrollActivityMonitor.shared.isLiveScrolling {
+                    return
+                }
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// B2 标准圆角卡片（12pt 圆角、微高光渐变描边、零离屏高斯阴影合成开销、按需挂载悬停追踪）
 struct DSCard<Content: View>: View {
     var padding: CGFloat
     var hoverable: Bool
@@ -59,17 +204,7 @@ struct DSCard<Content: View>: View {
                         lineWidth: 1
                     )
             )
-            .shadow(
-                color: colorScheme == .dark ? .clear : Color.black.opacity(0.035),
-                radius: 4,
-                x: 0,
-                y: 1.5
-            )
-            .onHover { hovering in
-                if hoverable && isHovered != hovering {
-                    isHovered = hovering
-                }
-            }
+            .modifier(DSCardHoverModifier(enabled: hoverable, isHovered: $isHovered))
     }
 }
 
@@ -153,8 +288,12 @@ struct DSSegmentedControl<Value: Hashable>: View {
             ForEach(options) { opt in
                 let isSelected = (selection == opt.value)
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                    if DS.Motion.shouldReduceMotion {
                         selection = opt.value
+                    } else {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                            selection = opt.value
+                        }
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -683,6 +822,7 @@ struct DSCenteredMirroredRateChart: View {
     var showBottomTimeAxis: Bool = false
     var externalHoveredPoint: RatePoint? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredSlotIndex: Int? = nil
 
     private var slots: [MirroredSlot] {
@@ -826,6 +966,7 @@ struct DSCenteredMirroredRateChart: View {
                         endPoint: CGPoint(x: 0, y: plotRect.maxY)
                     )
 
+                    let hoverStrokeColor = colorScheme == .dark ? Color.white.opacity(0.65) : Color.black.opacity(0.35)
                     for s in slotList {
                         let bx = plotRect.minX + CGFloat(s.index) * (barW + gap)
                         let isHi = (activeHover?.index == s.index)
@@ -837,7 +978,7 @@ struct DSCenteredMirroredRateChart: View {
                             let path = Path(roundedRect: r, cornerRadius: corner)
                             ctx.fill(path, with: upShading)
                             if isHi {
-                                ctx.stroke(path, with: .color(Color.white.opacity(0.65)), lineWidth: 0.6)
+                                ctx.stroke(path, with: .color(hoverStrokeColor), lineWidth: 0.7)
                             }
                         }
 
@@ -848,7 +989,7 @@ struct DSCenteredMirroredRateChart: View {
                             let path = Path(roundedRect: r, cornerRadius: corner)
                             ctx.fill(path, with: downShading)
                             if isHi {
-                                ctx.stroke(path, with: .color(Color.white.opacity(0.65)), lineWidth: 0.6)
+                                ctx.stroke(path, with: .color(hoverStrokeColor), lineWidth: 0.7)
                             }
                         }
                     }
@@ -930,6 +1071,12 @@ struct DSCenteredMirroredRateChart: View {
                     .offset(x: plotX, y: 0)
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
+                        if DSScrollActivityMonitor.shared.isLiveScrolling {
+                            if hoveredSlotIndex != nil {
+                                hoveredSlotIndex = nil
+                            }
+                            return
+                        }
                         switch phase {
                         case .active(let loc):
                             let ratio = min(0.999, max(0.0, loc.x / max(1, plotW)))
@@ -987,10 +1134,25 @@ final class DSTooltipController: ObservableObject {
     private var hoveredId: String? = nil
     private var showTask: Task<Void, Never>? = nil
     private var hideTask: Task<Void, Never>? = nil
+    private var scrollObserverToken: UUID? = nil
+
+    init() {
+        scrollObserverToken = DSScrollActivityMonitor.shared.addScrollStartHandler { [weak self] in
+            self?.clearAll()
+        }
+    }
+
+    deinit {
+        if let token = scrollObserverToken {
+            MainActor.assumeIsolated {
+                DSScrollActivityMonitor.shared.removeScrollStartHandler(token)
+            }
+        }
+    }
 
     func setHovering(_ hovering: Bool, item: DSTooltipItem) {
         if hovering {
-            guard !item.text.isEmpty else {
+            guard !item.text.isEmpty, !DSScrollActivityMonitor.shared.isLiveScrolling else {
                 clearAll()
                 return
             }
@@ -1195,6 +1357,12 @@ private struct DSInstantTooltipModifier: ViewModifier {
                 }
             }
             .onHover { hovering in
+                if hovering && (text.isEmpty || DSScrollActivityMonitor.shared.isLiveScrolling) {
+                    if isHovered {
+                        isHovered = false
+                    }
+                    return
+                }
                 if isHovered != hovering {
                     isHovered = hovering
                 }
@@ -1230,6 +1398,39 @@ extension View {
     }
 }
 
+/// 统一专业指标解释小问号标签（悬停即刻弹出通俗解释：「这是什么 + 异常会影响什么」，0.0pt 布局抖动）
+struct DSInfoHint: View {
+    let text: String
+    let id: String
+    var preferredEdge: DSTooltipPreferredEdge = .top
+    @State private var isHovered: Bool = false
+
+    init(_ text: String, id: String, preferredEdge: DSTooltipPreferredEdge = .top) {
+        self.text = text
+        self.id = id
+        self.preferredEdge = preferredEdge
+    }
+
+    init(text: String, id: String, preferredEdge: DSTooltipPreferredEdge = .top) {
+        self.text = text
+        self.id = id
+        self.preferredEdge = preferredEdge
+    }
+
+    var body: some View {
+        Image(systemName: "questionmark.circle")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(isHovered ? DS.Colors.download : Color.secondary.opacity(0.68))
+            .frame(width: 14, height: 14)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering && DSScrollActivityMonitor.shared.isLiveScrolling { return }
+                if isHovered != hovering { isHovered = hovering }
+            }
+            .dsTooltip(text, id: id, preferredEdge: preferredEdge)
+    }
+}
+
 /// B2 骨架屏占位条
 struct DSSkeletonBar: View {
     var width: CGFloat? = nil
@@ -1241,6 +1442,7 @@ struct DSSkeletonBar: View {
             .fill(Color.primary.opacity(pulse ? 0.10 : 0.05))
             .frame(width: width, height: height)
             .onAppear {
+                guard !DS.Motion.shouldReduceMotion else { return }
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     pulse = true
                 }

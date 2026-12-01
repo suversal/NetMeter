@@ -103,10 +103,27 @@ enum ListeningPortsScanner {
         }
     }
 
-    /// 优雅终止或强制杀死占用端口的进程
+    /// 优雅终止或强制杀死目标进程（发送信号前校验 proc_pidpath 可执行路径/名称一致性，杜绝缓存延迟下 PID 复用误杀）
     @MainActor
-    static func terminateProcess(pid: Int32, force: Bool) -> Bool {
+    static func terminateProcess(pid: Int32, force: Bool, expectedNameOrPath: String? = nil) -> Bool {
         guard pid > 1 && pid != ProcessInfo.processInfo.processIdentifier else { return false }
+        if let expected = expectedNameOrPath?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+            var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            let ret = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            if ret > 0 {
+                let livePath = String(cString: pathBuf)
+                let liveBase = URL(fileURLWithPath: livePath).lastPathComponent.lowercased()
+                let expLower = expected.lowercased()
+                let expBase = URL(fileURLWithPath: expected).lastPathComponent.lowercased()
+                let matches = livePath.lowercased().contains(expLower)
+                    || liveBase == expBase
+                    || liveBase.hasPrefix(expLower)
+                    || expLower.hasPrefix(liveBase)
+                if !matches {
+                    return false
+                }
+            }
+        }
         if !force, let app = NSRunningApplication(processIdentifier: pid) {
             if app.terminate() { return true }
         }

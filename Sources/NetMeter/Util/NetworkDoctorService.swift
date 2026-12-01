@@ -560,21 +560,22 @@ final class NetworkDoctorService: ObservableObject {
         }
     }
 
-    // MARK: - Native Port-43 Recursive WHOIS Query
+    // MARK: - Dual-Engine RDAP (HTTPS 443) + Port-43 WHOIS Query
 
     func runWHOISQuery(target rawTarget: String) {
-        let cleaned = rawTarget
+        var cleaned = rawTarget
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "https://", with: "")
             .replacingOccurrences(of: "http://", with: "")
             .split(separator: "/").first.map(String.init) ?? ""
+        if let colon = cleaned.lastIndex(of: ":"), cleaned.filter({ $0 == ":" }).count == 1 {
+            cleaned = String(cleaned[..<colon])
+        }
         guard !cleaned.isEmpty, !isQueryingWHOIS else { return }
 
         isQueryingWHOIS = true
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                Self.performPort43WHOIS(query: cleaned)
-            }.value
+            let result = await Self.performResilientWHOIS(query: cleaned)
             self?.whoisResult = result
             self?.isQueryingWHOIS = false
         }
@@ -885,26 +886,216 @@ final class NetworkDoctorService: ObservableObject {
         return (true, skew)
     }
 
-    // MARK: - Port-43 Recursive WHOIS Implementation
+    // MARK: - Dual-Engine RDAP over HTTPS (443) + Port-43 WHOIS Implementation
+
+    private nonisolated static func performResilientWHOIS(query: String) async -> WHOISQueryResult {
+        let normalizedTarget = normalizeWhoisDomainOrIP(query)
+
+        // Engine 1: 优先走现代 ICANN 标准 RDAP over HTTPS (TCP 443)，100% 穿透 Clash TUN、系统代理与封禁 43 端口的防火墙
+        if let rdapHit = await queryRDAPOverHTTPS(target: normalizedTarget) {
+            return rdapHit
+        }
+
+        // Engine 2: 对尚未接入公共 RDAP 的后缀（如 .cn / .hk / .jp）回退原生 TCP 43 直查对应注册局
+        return await Task.detached(priority: .userInitiated) {
+            performPort43WHOIS(query: normalizedTarget)
+        }.value
+    }
+
+    private nonisolated static func normalizeWhoisDomainOrIP(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        var v4 = in_addr()
+        if inet_pton(AF_INET, lower, &v4) == 1 { return lower }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, lower, &v6) == 1 { return lower }
+
+        let parts = lower.split(separator: ".").map(String.init)
+        guard parts.count >= 3 else { return lower }
+        let twoPartSuffixes: Set<String> = ["com.cn", "net.cn", "org.cn", "gov.cn", "co.uk", "co.jp", "com.hk", "com.tw", "org.tw"]
+        let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        if twoPartSuffixes.contains(lastTwo), parts.count >= 3 {
+            return "\(parts[parts.count - 3]).\(lastTwo)"
+        }
+        return lastTwo
+    }
+
+    private nonisolated static func queryRDAPOverHTTPS(target: String) async -> WHOISQueryResult? {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        let isIP = inet_pton(AF_INET, target, &v4) == 1 || inet_pton(AF_INET6, target, &v6) == 1
+
+        var endpoints: [String] = []
+        if isIP {
+            endpoints = [
+                "https://rdap.org/ip/\(target)",
+                "https://rdap.arin.net/registry/ip/\(target)",
+                "https://rdap.apnic.net/ip/\(target)",
+            ]
+        } else {
+            let tld = target.split(separator: ".").last.map(String.init) ?? ""
+            if tld == "com" || tld == "net" {
+                endpoints.append("https://rdap.verisign.com/\(tld)/v1/domain/\(target)")
+            } else if tld == "org" {
+                endpoints.append("https://rdap.publicinterestregistry.org/rdap/domain/\(target)")
+            } else if tld == "dev" || tld == "app" || tld == "page" {
+                endpoints.append("https://pubapi.registry.google/rdap/domain/\(target)")
+            }
+            endpoints.append("https://rdap.org/domain/\(target)")
+        }
+
+        for ep in endpoints {
+            guard let res = await CurlHTTPProbe.fetch(ep, timeout: 12.0, mode: .v4Only, maxBytes: 65_536),
+                  (200...299).contains(res.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any] else {
+                continue
+            }
+
+            let serverHost = res.effectiveURL?.host ?? URL(string: ep)?.host ?? "rdap.org"
+            var registrar = ""
+            if let entities = json["entities"] as? [[String: Any]] {
+                for ent in entities {
+                    let roles = (ent["roles"] as? [String]) ?? []
+                    let name = extractVCardFN(from: ent)
+                    if roles.contains("registrar"), !name.isEmpty {
+                        registrar = name
+                        break
+                    } else if registrar.isEmpty, !name.isEmpty {
+                        registrar = name
+                    }
+                }
+            }
+            if registrar.isEmpty {
+                registrar = ((json["name"] as? String) ?? (json["handle"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            var created = ""
+            var expiry = ""
+            var updated = ""
+            if let events = json["events"] as? [[String: Any]] {
+                for ev in events {
+                    let action = ((ev["eventAction"] as? String) ?? "").lowercased()
+                    let dateStr = formatISO8601Short((ev["eventDate"] as? String) ?? "")
+                    if action.contains("registration"), created.isEmpty {
+                        created = dateStr
+                    } else if action.contains("expiration"), expiry.isEmpty {
+                        expiry = dateStr
+                    } else if action.contains("last changed") || action.contains("transfer"), updated.isEmpty {
+                        updated = dateStr
+                    }
+                }
+            }
+
+            var nsOrCIDR: [String] = []
+            if let nss = json["nameservers"] as? [[String: Any]] {
+                for ns in nss.prefix(4) {
+                    if let ldh = ns["ldhName"] as? String, !ldh.isEmpty {
+                        nsOrCIDR.append(ldh.lowercased())
+                    }
+                }
+            }
+            if nsOrCIDR.isEmpty, let cidrs = json["cidr0_cidrs"] as? [[String: Any]] {
+                for c in cidrs.prefix(3) {
+                    let pfx = (c["v4prefix"] as? String) ?? (c["v6prefix"] as? String) ?? ""
+                    let len = c["length"].map { "\($0)" } ?? ""
+                    if !pfx.isEmpty && !len.isEmpty {
+                        nsOrCIDR.append("\(pfx)/\(len)")
+                    }
+                }
+            }
+            if nsOrCIDR.isEmpty,
+               let sAddr = json["startAddress"] as? String,
+               let eAddr = json["endAddress"] as? String {
+                nsOrCIDR.append("\(sAddr) - \(eAddr)")
+            }
+
+            let statuses = ((json["status"] as? [String]) ?? []).prefix(3).joined(separator: ", ")
+            let prettyData = (try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])) ?? res.data
+            let prettyStr = String(decoding: prettyData.prefix(8000), as: UTF8.self)
+
+            var summaryHeader = [
+                "# RDAP over HTTPS (RFC 9083) — 权威源: \(serverHost)",
+                "Query: \(target)",
+                "Registrar / Network: \(registrar.isEmpty ? "—" : registrar)",
+                "Created: \(created.isEmpty ? "—" : created)",
+                "Expires / Updated: \(expiry.isEmpty ? (updated.isEmpty ? "—" : updated) : expiry)",
+                "NameServers / CIDR: \(nsOrCIDR.isEmpty ? "—" : nsOrCIDR.joined(separator: ", "))",
+                "Status: \(statuses.isEmpty ? "active" : statuses)",
+                "",
+            ].joined(separator: "\n")
+            summaryHeader += prettyStr
+
+            return WHOISQueryResult(
+                target: target,
+                serverUsed: "\(serverHost) (HTTPS RDAP)",
+                registrarOrOrg: registrar.isEmpty ? "已返回 RDAP 权威注册记录" : registrar,
+                createdDate: created.isEmpty ? "—" : created,
+                expiryDate: expiry.isEmpty ? (updated.isEmpty ? "—" : "更新于 \(updated)") : expiry,
+                nameServersOrCIDR: nsOrCIDR.isEmpty ? "—" : nsOrCIDR.joined(separator: ", "),
+                statusSummary: statuses.isEmpty ? "Active" : statuses,
+                rawText: summaryHeader,
+                errorMessage: nil
+            )
+        }
+        return nil
+    }
+
+    private nonisolated static func extractVCardFN(from entity: [String: Any]) -> String {
+        guard let vcard = entity["vcardArray"] as? [Any],
+              vcard.count >= 2,
+              let props = vcard[1] as? [[Any]] else {
+            return ""
+        }
+        for prop in props where prop.count >= 4 {
+            let key = ((prop[0] as? String) ?? "").lowercased()
+            if key == "fn" || key == "org" {
+                if let val = prop[3] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return val.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return ""
+    }
+
+    private nonisolated static func formatISO8601Short(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        return String(raw.prefix(19)).replacingOccurrences(of: "T", with: " ")
+    }
 
     private nonisolated static func performPort43WHOIS(query: String) -> WHOISQueryResult {
-        // Step 1: 先向 whois.iana.org:43 查询权威注册局 WHOIS 服务器 (refer:)
-        let ianaResp = queryTCPWhoisServer(server: "whois.iana.org", query: query, timeoutSec: 4)
-        var targetServer = "whois.iana.org"
-        for line in ianaResp.split(whereSeparator: \.isNewline) {
-            let lower = line.lowercased()
-            if lower.hasPrefix("refer:") || lower.hasPrefix("whois:") {
-                let s = line.drop(while: { $0 != ":" }).dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
-                if !s.isEmpty {
-                    targetServer = s
-                    break
+        // 按后缀直连对应权威注册局，避免 whois.iana.org:43 被代理拦截
+        let tld = query.split(separator: ".").last?.lowercased() ?? ""
+        let directTLDMap: [String: String] = [
+            "cn": "whois.cnnic.cn",
+            "hk": "whois.hkirc.hk",
+            "tw": "whois.twnic.net.tw",
+            "jp": "whois.jprs.jp",
+            "kr": "whois.kr",
+            "uk": "whois.nic.uk",
+            "io": "whois.nic.io",
+            "ai": "whois.nic.ai",
+            "me": "whois.nic.me",
+            "co": "whois.nic.co",
+        ]
+
+        var targetServer = directTLDMap[tld] ?? "whois.iana.org"
+        var ianaResp = ""
+        if targetServer == "whois.iana.org" {
+            ianaResp = queryTCPWhoisServer(server: "whois.iana.org", query: query, timeoutSec: 5)
+            for line in ianaResp.split(whereSeparator: \.isNewline) {
+                let lower = line.lowercased()
+                if lower.hasPrefix("refer:") || lower.hasPrefix("whois:") {
+                    let s = line.drop(while: { $0 != ":" }).dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty {
+                        targetServer = s
+                        break
+                    }
                 }
             }
         }
 
         let finalRaw: String
         if targetServer != "whois.iana.org" {
-            let sub = queryTCPWhoisServer(server: targetServer, query: query, timeoutSec: 6)
+            let sub = queryTCPWhoisServer(server: targetServer, query: query, timeoutSec: 7)
             finalRaw = sub.isEmpty ? ianaResp : sub
         } else {
             finalRaw = ianaResp
@@ -914,7 +1105,7 @@ final class NetworkDoctorService: ObservableObject {
             return WHOISQueryResult(
                 target: query,
                 serverUsed: targetServer,
-                errorMessage: "WHOIS 端口 (TCP 43) 请求超时，可能被当前网络或代理规则拦截"
+                errorMessage: "HTTPS RDAP 未收录该后缀，且回退传统 WHOIS 端口 (TCP 43) 被当前网络或代理拦截"
             )
         }
 

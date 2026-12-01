@@ -266,8 +266,12 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
     }
 
+    private var refreshGeneration: UInt64 = 0
+
     func refreshNetworkAndIPs(force: Bool) {
         if isRefreshingIPs && !force { return }
+        refreshGeneration &+= 1
+        let curGen = refreshGeneration
         isRefreshingIPs = true
         hasFetchedInitialIPs = true
         if force {
@@ -285,6 +289,10 @@ final class NetworkDiagnosticsService: ObservableObject {
         workerQueue.async { [weak self] in
             let snap = Self.readHardwareAndAddressesSync()
             let primaryBSD: String = {
+                if let sysPrimary = NetworkInfoReader.primaryPhysicalInterface(),
+                   snap.addresses.contains(where: { $0.bsdName == sysPrimary }) {
+                    return sysPrimary
+                }
                 if snap.status.ethernetConnected && !snap.status.ethernetInterface.isEmpty {
                     return snap.status.ethernetInterface
                 }
@@ -293,16 +301,17 @@ final class NetworkDiagnosticsService: ObservableObject {
                 }
                 return snap.addresses.first?.bsdName ?? "en0"
             }()
-            let localGlobalV6 = snap.addresses.first(where: { $0.isIPv6 && $0.isPublic })?.address ?? ""
             let hasUTun = Self.hasActiveTunnelInterfaceSync()
 
             DispatchQueue.main.async {
-                self?.applyHardwareSnapshot(snap)
+                guard let self, self.refreshGeneration == curGen else { return }
+                self.applyHardwareSnapshot(snap)
             }
 
             Task.detached(priority: .utility) {
                 async let dV4Task = Self.fetchDirectBoundIP(interfaceBSD: primaryBSD, ipv6: false)
-                async let dV6Task = Self.fetchDirectBoundIP(interfaceBSD: primaryBSD, ipv6: true, fallbackInterfaceV6: localGlobalV6)
+                // 严禁在外部 IPv6 回显失败时用本机地址冒充已验证的公网出口 IPv6（本机 IPv6 已在双栈明细独立呈现）
+                async let dV6Task = Self.fetchDirectBoundIP(interfaceBSD: primaryBSD, ipv6: true, fallbackInterfaceV6: "")
                 async let proxyTask = Self.fetchProxyOrTunnelExitIPs(hintPorts: hintPorts, hasUTun: hasUTun)
 
                 let (dV4, dV6, pRes) = await (dV4Task, dV6Task, proxyTask)
@@ -315,16 +324,16 @@ final class NetworkDiagnosticsService: ObservableObject {
                 let finalProxyV6 = isUnproxiedSameExit ? "" : pRes.v6
                 let finalModeLabel: String? = isUnproxiedSameExit ? nil : pRes.modeLabel
 
-                // 并发解析唯一公网 IP 的 GeoIP 国旗与运营商/国家短标签（带内存缓存）
+                // 并发解析唯一出口公网 IP 的 GeoIP 国旗与运营商/国家短标签（优先离线库，在线仅走 HTTPS）
                 async let gDV4 = Self.resolveGeoIPBadge(for: dV4, interfaceBSD: primaryBSD)
                 async let gDV6 = Self.resolveGeoIPBadge(for: dV6, interfaceBSD: primaryBSD)
-                async let gPV4 = Self.resolveGeoIPBadge(for: finalProxyV4, proxyPort: pRes.usedPort)
-                async let gPV6 = Self.resolveGeoIPBadge(for: finalProxyV6, proxyPort: pRes.usedPort)
+                async let gPV4 = Self.resolveGeoIPBadge(for: finalProxyV4, proxyArg: pRes.curlProxyArg)
+                async let gPV6 = Self.resolveGeoIPBadge(for: finalProxyV6, proxyArg: pRes.curlProxyArg)
 
                 let (bDV4, bDV6, bPV4, bPV6) = await (gDV4, gDV6, gPV4, gPV6)
 
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.refreshGeneration == curGen else { return }
                     self.directPublicIP = dV4
                     self.directPublicIPv6 = dV6
                     self.directGeoBadge = bDV4
@@ -1045,14 +1054,13 @@ final class NetworkDiagnosticsService: ObservableObject {
             return fallbackInterfaceV6
         }
 
-        // IPv4：先通过绑定物理网卡 (IP_BOUND_IF) 的原生 UDP Socket 直连 223.5.5.5:53 / 119.29.29.29:53 解析真实 A 记录，
-        // 彻底绕过 Clash TUN (utun1024) 与 mDNSResponder Fake-IP (198.18.0.0/15)，再用 curl --resolve + --interface 直连！
+        // IPv4：全量使用毫秒级响应的 HTTPS 加密回显（移除已下线超时的 https://4.ipw.cn，避免拖慢直连基线导致 WebRTC 漏报）
         let candidates: [DirectEchoCandidate] = [
-            DirectEchoCandidate(host: "4.ipw.cn", port: 443, url: "https://4.ipw.cn"),
-            DirectEchoCandidate(host: "4.ipw.cn", port: 80, url: "http://4.ipw.cn"),
-            DirectEchoCandidate(host: "members.3322.org", port: 80, url: "http://members.3322.org/dyndns/getip"),
+            DirectEchoCandidate(host: "api.bilibili.com", port: 443, url: "https://api.bilibili.com/x/web-interface/zone"),
             DirectEchoCandidate(host: "myip.ipip.net", port: 443, url: "https://myip.ipip.net"),
+            DirectEchoCandidate(host: "whois.pconline.com.cn", port: 443, url: "https://whois.pconline.com.cn/ipJson.jsp?json=true"),
             DirectEchoCandidate(host: "checkip.amazonaws.com", port: 443, url: "https://checkip.amazonaws.com"),
+            DirectEchoCandidate(host: "api.ipify.org", port: 443, url: "https://api.ipify.org"),
         ]
 
         var resolvedHostCache: [String: String] = [:]
@@ -1207,51 +1215,118 @@ final class NetworkDiagnosticsService: ObservableObject {
         return nil
     }
 
+    private nonisolated static func fetchCloudflareTraceExit(
+        proxyArg: String?,
+        ipv6: Bool = false,
+        timeoutSec: Double = 11.0
+    ) async -> (ip: String, countryCode: String)? {
+        let urls = ipv6
+            ? ["https://www.cloudflare.com/cdn-cgi/trace", "https://[2606:4700:4700::1111]/cdn-cgi/trace"]
+            : ["https://chatgpt.com/cdn-cgi/trace", "https://www.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"]
+
+        let maxTimeStr = String(format: "%.1f", timeoutSec)
+        for u in urls {
+            var args = ["-s", "-A", "Mozilla/5.0", "--max-time", maxTimeStr, ipv6 ? "-6" : "-4"]
+            if let proxyArg, !proxyArg.isEmpty {
+                args += ["-x", proxyArg]
+            }
+            args.append(u)
+
+            guard let out = SafeProcessRunner.run(
+                executable: "/usr/bin/curl",
+                arguments: args,
+                timeout: timeoutSec + 1.5
+            ), !out.timedOut, out.status == 0,
+            let text = String(data: out.stdout, encoding: .utf8),
+            text.contains("ip=") else {
+                continue
+            }
+
+            var foundIP = ""
+            var foundLoc = ""
+            for line in text.split(whereSeparator: \.isNewline) {
+                if line.hasPrefix("ip=") {
+                    foundIP = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if line.hasPrefix("loc=") {
+                    foundLoc = String(line.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                }
+            }
+
+            if isValidIPLiteral(foundIP, expectIPv6: ipv6),
+               !foundIP.hasPrefix("198.18."), !foundIP.hasPrefix("198.19."), !foundIP.hasPrefix("127.") {
+                if foundLoc.count == 2 && foundLoc != "XX" {
+                    let seedBadge = buildConciseGeoBadge(countryCode: foundLoc, country: foundLoc, region: "", isp: "")
+                    await GeoIPMemoryCache.shared.set(foundIP.lowercased(), badge: seedBadge)
+                }
+                return (ipv6 ? foundIP.lowercased() : foundIP, foundLoc)
+            }
+        }
+        return nil
+    }
+
     private nonisolated static func fetchProxyOrTunnelExitIPs(
         hintPorts: [Int],
         hasUTun: Bool
-    ) async -> (v4: String, v6: String, modeLabel: String?, usedPort: Int?) {
-        let port = detectActiveLocalProxyPort(hintPorts: hintPorts)
-
-        if let port {
-            let proxyArg = "http://127.0.0.1:\(port)"
+    ) async -> (v4: String, v6: String, modeLabel: String?, curlProxyArg: String?) {
+        // 1. 系统代理明确开启时：优先通过代理端口抓 Cloudflare Trace（规避系统慢 DNS 与无 UA 403 拦截）
+        if let activeSysProxy = detectActiveSystemProxyEndpoint() {
             var v4 = ""
-            for u in ["https://api.ip.sb/ip", "https://api.ipify.org", "https://checkip.amazonaws.com", "https://4.ipw.cn"] {
-                if let hit = runCurlForPlainIP(args: ["-s", "-x", proxyArg, "--max-time", "4", "-4", u], expectIPv6: false) {
-                    v4 = hit
-                    break
+            if let trace = await fetchCloudflareTraceExit(proxyArg: activeSysProxy.curlProxy, ipv6: false, timeoutSec: 7.5) {
+                v4 = trace.ip
+            } else {
+                for u in ["https://api.ipify.org", "https://checkip.amazonaws.com", "https://api.ip.sb/ip"] {
+                    if let hit = runCurlForPlainIP(args: ["-s", "-A", "Mozilla/5.0", "-x", activeSysProxy.curlProxy, "--max-time", "7", "-4", u], expectIPv6: false, runnerTimeout: 8.5) {
+                        v4 = hit
+                        break
+                    }
                 }
             }
             var v6 = ""
-            for u in ["https://api.ip.sb/ip", "https://api6.ipify.org", "https://6.ipw.cn"] {
-                if let hit = runCurlForPlainIP(args: ["-s", "-x", proxyArg, "--max-time", "3", "-6", u], expectIPv6: true) {
-                    v6 = hit
-                    break
+            if let trace6 = await fetchCloudflareTraceExit(proxyArg: activeSysProxy.curlProxy, ipv6: true, timeoutSec: 4.5) {
+                v6 = trace6.ip
+            } else {
+                for u in ["https://api6.ipify.org", "https://6.ipw.cn"] {
+                    if let hit = runCurlForPlainIP(args: ["-s", "-A", "Mozilla/5.0", "-x", activeSysProxy.curlProxy, "--max-time", "4", "-6", u], expectIPv6: true, runnerTimeout: 5.5) {
+                        v6 = hit
+                        break
+                    }
                 }
             }
             if !v4.isEmpty {
-                return (v4, v6, ":\(port)", port)
+                return (v4, v6, ":\(activeSysProxy.port)", activeSysProxy.curlProxy)
             }
         }
 
-        // 若运行在纯 TUN 模式（utun1024 接管默认路由但未暴露已知 HTTP 端口）
+        // 2. TUN 模式（utun 接管路由）：
+        //    ① 若本机同内核混合端口（如 Clash/Mihomo :7897 / Surge :6152）在线，优先走本地端口发域名给代理内核解析（0ms 绕开本机 114.114.114.114 等慢 DNS 5.8s 阻塞），且探测国际分流域名确保分流模式下准确拿到海外代理出口；
+        //    ② 若为无本地端口的纯 TUN（Sing-box / WireGuard），给予充足 11s 超时穿透系统 DNS 回退窗口并兜底 1.1.1.1 字面量。
         if hasUTun {
+            let localPort = detectActiveLocalProxyPort(hintPorts: hintPorts)
+            let fastProxyArg = localPort.map { "http://127.0.0.1:\($0)" }
+
+            if let fastProxyArg,
+               let trace = await fetchCloudflareTraceExit(proxyArg: fastProxyArg, ipv6: false, timeoutSec: 7.5) {
+                let v6 = (await fetchCloudflareTraceExit(proxyArg: fastProxyArg, ipv6: true, timeoutSec: 4.0))?.ip ?? ""
+                return (trace.ip, v6, "TUN", fastProxyArg)
+            }
+
             var v4 = ""
-            for u in ["https://api.ip.sb/ip", "https://api.ipify.org", "https://checkip.amazonaws.com"] {
-                if let hit = runCurlForPlainIP(args: ["-s", "--max-time", "4", "-4", u], expectIPv6: false) {
-                    v4 = hit
-                    break
+            if let trace = await fetchCloudflareTraceExit(proxyArg: nil, ipv6: false, timeoutSec: 11.5) {
+                v4 = trace.ip
+            } else {
+                for u in ["https://api.ipify.org", "https://checkip.amazonaws.com", "https://api.ip.sb/ip"] {
+                    if let hit = runCurlForPlainIP(args: ["-s", "-A", "Mozilla/5.0", "--max-time", "11", "-4", u], expectIPv6: false, runnerTimeout: 12.5) {
+                        v4 = hit
+                        break
+                    }
                 }
             }
             var v6 = ""
-            for u in ["https://api.ip.sb/ip", "https://api6.ipify.org"] {
-                if let hit = runCurlForPlainIP(args: ["-s", "--max-time", "3", "-6", u], expectIPv6: true) {
-                    v6 = hit
-                    break
-                }
+            if let trace6 = await fetchCloudflareTraceExit(proxyArg: nil, ipv6: true, timeoutSec: 5.5) {
+                v6 = trace6.ip
             }
             if !v4.isEmpty {
-                return (v4, v6, "TUN", nil)
+                return (v4, v6, "TUN", fastProxyArg)
             }
         }
 
@@ -1261,12 +1336,13 @@ final class NetworkDiagnosticsService: ObservableObject {
     private nonisolated static func runCurlForPlainIP(
         args: [String],
         expectIPv6: Bool,
-        allowExtractFromText: Bool = false
+        allowExtractFromText: Bool = false,
+        runnerTimeout: TimeInterval = 6.5
     ) -> String? {
         guard let out = SafeProcessRunner.run(
             executable: "/usr/bin/curl",
             arguments: args,
-            timeout: 5.0
+            timeout: runnerTimeout
         ), !out.timedOut, out.status == 0,
         let raw = String(data: out.stdout, encoding: .utf8) else {
             return nil
@@ -1313,41 +1389,38 @@ final class NetworkDiagnosticsService: ObservableObject {
     private nonisolated static func resolveGeoIPBadge(
         for ip: String,
         interfaceBSD: String? = nil,
-        proxyPort: Int? = nil
+        proxyArg: String? = nil
     ) async -> GeoIPBadge? {
         guard isValidIPLiteral(ip) else { return nil }
         let lower = ip.lowercased()
 
-        // 1. 国内三大运营商公网 IPv6 前缀零延迟离线直判
-        if lower.hasPrefix("240e:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "电信") }
-        if lower.hasPrefix("2408:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "联通") }
-        if lower.hasPrefix("2409:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "移动") }
-        if lower.hasPrefix("240a:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "广电") }
+        // 1. 优先查本地零延迟离线前缀库
+        if let offline = OfflineGeoIPDatabase.lookup(ipOrKey: lower) {
+            return offline
+        }
 
         if let cached = await GeoIPMemoryCache.shared.get(lower) {
             return cached
         }
 
-        // 2. 在线轻量 GeoIP 解析：目标 IP 已包含在 URL 路径中，先尝试代理/默认路由快速查询，若需要再绑定物理网卡通过原生 UDP DNS 解析 ip-api.com
+        // 2. 仅对本机自身出口 IP 采用纯 HTTPS 加密查询（api.ip.sb / ipwho.is），彻底停用明文 http://ip-api.com
         let encodedIP = lower.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? lower
-        let ipApiURL = "http://ip-api.com/json/\(encodedIP)?fields=status,countryCode,country,regionName,isp,org&lang=zh-CN"
-
         var primaryArgs: [String] = ["-s", "--max-time", "3.5"]
-        if let p = proxyPort {
-            primaryArgs += ["-x", "http://127.0.0.1:\(p)"]
+        if let proxyArg, !proxyArg.isEmpty {
+            primaryArgs += ["-x", proxyArg]
         }
 
-        if let badge = queryIPApiCom(baseArgs: primaryArgs, url: ipApiURL)
-            ?? queryIPSbGeo(baseArgs: primaryArgs, ip: encodedIP) {
+        if let badge = queryIPSbGeo(baseArgs: primaryArgs, ip: encodedIP)
+            ?? queryIPWhoIsGeo(baseArgs: primaryArgs, ip: encodedIP) {
             await GeoIPMemoryCache.shared.set(lower, badge: badge)
             return badge
         }
 
         if let bsd = interfaceBSD, !bsd.isEmpty,
-           let apiA = resolveIPv4ViaBoundUDPDNS(domain: "ip-api.com", interfaceBSD: bsd),
-           let badge = queryIPApiCom(
-               baseArgs: ["-s", "--interface", bsd, "--noproxy", "*", "--resolve", "ip-api.com:80:\(apiA)", "--max-time", "3.5"],
-               url: ipApiURL
+           let apiA = resolveIPv4ViaBoundUDPDNS(domain: "ipwho.is", interfaceBSD: bsd),
+           let badge = queryIPWhoIsGeo(
+               baseArgs: ["-s", "--interface", bsd, "--noproxy", "*", "--resolve", "ipwho.is:443:\(apiA)", "--max-time", "3.5"],
+               ip: encodedIP
            ) {
             await GeoIPMemoryCache.shared.set(lower, badge: badge)
             return badge
@@ -1355,21 +1428,24 @@ final class NetworkDiagnosticsService: ObservableObject {
         return nil
     }
 
-    private nonisolated static func queryIPApiCom(baseArgs: [String], url: String) -> GeoIPBadge? {
+    private nonisolated static func queryIPWhoIsGeo(baseArgs: [String], ip: String) -> GeoIPBadge? {
+        let url = "https://ipwho.is/\(ip)"
         guard let out = SafeProcessRunner.run(
             executable: "/usr/bin/curl",
             arguments: baseArgs + [url],
             timeout: 4.2
         ), !out.timedOut, out.status == 0,
         let dict = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any],
-        (dict["status"] as? String) == "success" else {
+        (dict["success"] as? Bool) != false else {
             return nil
         }
 
-        let code = ((dict["countryCode"] as? String) ?? "").uppercased()
-        let country = (dict["country"] as? String) ?? ""
-        let region = (dict["regionName"] as? String) ?? ""
-        let isp = ((dict["isp"] as? String) ?? "") + " " + ((dict["org"] as? String) ?? "")
+        let code = ((dict["country_code"] as? String) ?? "").uppercased()
+        guard !code.isEmpty else { return nil }
+        let country = (dict["country"] as? String) ?? code
+        let region = (dict["region"] as? String) ?? ""
+        let conn = dict["connection"] as? [String: Any]
+        let isp = ((conn?["isp"] as? String) ?? "") + " " + ((conn?["org"] as? String) ?? "")
         return buildConciseGeoBadge(countryCode: code, country: country, region: region, isp: isp)
     }
 
@@ -1450,6 +1526,40 @@ final class NetworkDiagnosticsService: ObservableObject {
             scalars.append(indicator)
         }
         return String(scalars)
+    }
+
+    private nonisolated static func detectActiveSystemProxyEndpoint() -> (port: Int, curlProxy: String)? {
+        guard let dict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        if (dict[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1,
+           let host = dict[kCFNetworkProxiesHTTPSProxy as String] as? String, !host.isEmpty,
+           let p = dict[kCFNetworkProxiesHTTPSPort as String] as? Int, p > 0 {
+            if host != "127.0.0.1" && host != "localhost" {
+                return (p, "http://\(host):\(p)")
+            } else if isLocalTCPPortOpen(port: UInt16(clamping: p)) {
+                return (p, "http://127.0.0.1:\(p)")
+            }
+        }
+        if (dict[kCFNetworkProxiesHTTPEnable as String] as? Int) == 1,
+           let host = dict[kCFNetworkProxiesHTTPProxy as String] as? String, !host.isEmpty,
+           let p = dict[kCFNetworkProxiesHTTPPort as String] as? Int, p > 0 {
+            if host != "127.0.0.1" && host != "localhost" {
+                return (p, "http://\(host):\(p)")
+            } else if isLocalTCPPortOpen(port: UInt16(clamping: p)) {
+                return (p, "http://127.0.0.1:\(p)")
+            }
+        }
+        if (dict[kCFNetworkProxiesSOCKSEnable as String] as? Int) == 1,
+           let host = dict[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty,
+           let p = dict[kCFNetworkProxiesSOCKSPort as String] as? Int, p > 0 {
+            if host != "127.0.0.1" && host != "localhost" {
+                return (p, "socks5h://\(host):\(p)")
+            } else if isLocalTCPPortOpen(port: UInt16(clamping: p)) {
+                return (p, "socks5h://127.0.0.1:\(p)")
+            }
+        }
+        return nil
     }
 
     private nonisolated static func detectActiveLocalProxyPort(hintPorts: [Int]) -> Int? {
@@ -1786,75 +1896,20 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     func prefetchGeoBadges(for rawTargets: [String]) {
-        var toFetch: [String] = []
+        // 100% 纯本地离线解析：绝不将用户实时访问的目标服务器 IP 批量外发至第三方服务器
         var offlineUpdates: [String: GeoIPBadge] = [:]
         for raw in rawTargets {
             let key = Self.normalizeGeoLookupKey(raw)
-            guard !key.isEmpty, remoteGeoBadges[key] == nil, !inFlightGeoKeys.contains(key) else { continue }
+            guard !key.isEmpty, remoteGeoBadges[key] == nil else { continue }
             if let offline = Self.offlineGeoHeuristic(for: key) {
                 offlineUpdates[key] = offline
-                continue
             }
-            if Self.isValidIPLiteral(key) {
-                inFlightGeoKeys.insert(key)
-                toFetch.append(key)
-            }
-            if toFetch.count >= 12 { break }
         }
         if !offlineUpdates.isEmpty {
             var next = remoteGeoBadges
-            if next.count > 1024 { next.removeAll(keepingCapacity: true) }
+            if next.count > 2048 { next.removeAll(keepingCapacity: true) }
             for (k, v) in offlineUpdates { next[k] = v }
             remoteGeoBadges = next
-        }
-        guard !toFetch.isEmpty else { return }
-
-        Task.detached(priority: .utility) { [weak self] in
-            var resolvedPairs: [(String, GeoIPBadge)] = []
-            for ip in toFetch {
-                if let cached = await GeoIPMemoryCache.shared.get(ip) {
-                    resolvedPairs.append((ip, cached))
-                }
-            }
-            let cachedKeys = Set(resolvedPairs.map(\.0))
-            let uncachedIPs = toFetch.filter { !cachedKeys.contains($0) }
-
-            if !uncachedIPs.isEmpty,
-               let batchURL = URL(string: "http://ip-api.com/batch?lang=zh-CN&fields=status,query,countryCode,country,regionName,isp"),
-               let bodyData = try? JSONSerialization.data(withJSONObject: uncachedIPs) {
-                var req = URLRequest(url: batchURL, timeoutInterval: 3.5)
-                req.httpMethod = "POST"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = bodyData
-                if let (data, _) = try? await URLSession.shared.data(for: req),
-                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                    for item in arr {
-                        guard (item["status"] as? String) == "success",
-                              let q = item["query"] as? String else { continue }
-                        let cc = ((item["countryCode"] as? String) ?? "").uppercased()
-                        let country = (item["country"] as? String) ?? ""
-                        let region = (item["regionName"] as? String) ?? ""
-                        let isp = (item["isp"] as? String) ?? ""
-                        let badge = Self.buildConciseGeoBadge(countryCode: cc, country: country, region: region, isp: isp)
-                        await GeoIPMemoryCache.shared.set(q, badge: badge)
-                        resolvedPairs.append((q, badge))
-                    }
-                }
-            }
-
-            let pairs = resolvedPairs
-            let fetchedSet = toFetch
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                for k in fetchedSet { self.inFlightGeoKeys.remove(k) }
-                guard !pairs.isEmpty else { return }
-                var next = self.remoteGeoBadges
-                if next.count > 1024 { next.removeAll(keepingCapacity: true) }
-                for (ip, badge) in pairs {
-                    next[ip] = badge
-                }
-                self.remoteGeoBadges = next
-            }
         }
     }
 
@@ -1872,6 +1927,9 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     nonisolated static func offlineGeoHeuristic(for key: String) -> GeoIPBadge? {
+        if let cidrHit = OfflineGeoIPDatabase.lookup(ipOrKey: key) {
+            return cidrHit
+        }
         if key.hasPrefix("240e:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国电信") }
         if key.hasPrefix("2408:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国联通") }
         if key.hasPrefix("2409:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国移动") }

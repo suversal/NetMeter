@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "destinations": sec = .destinations
                 case "events": sec = .events
                 case "history": sec = .history
+                case "ai-guard", "ai": sec = .aiGuard
                 case "ip-audit", "ip": sec = .ipAudit
                 case "control", "network-control": sec = .networkControl
                 case "toolbox": sec = .toolbox
@@ -119,12 +120,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 退出前采用 AppKit 官方异步推迟机制落盘内存缓冲，零主线程阻塞
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        AIGuardService.emergencyResumeAllFrozenProcessesSync()
         if isTerminatingAfterFlush {
             return .terminateNow
         }
         isTerminatingAfterFlush = true
         GlobalHotKeyManager.shared.unregister()
-        appState.collector.flushPendingAsync {
+        appState.collector.flushPendingAsync(finalizeEvents: true) {
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -167,9 +169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         navMenu.addItem(withTitle: "去向", action: #selector(switchTab4), keyEquivalent: "4")
         navMenu.addItem(withTitle: "事件", action: #selector(switchTab5), keyEquivalent: "5")
         navMenu.addItem(withTitle: "历史", action: #selector(switchTab6), keyEquivalent: "6")
-        navMenu.addItem(withTitle: "IP 体检", action: #selector(switchTab7), keyEquivalent: "7")
-        navMenu.addItem(withTitle: "网络控制", action: #selector(switchTab8), keyEquivalent: "8")
-        navMenu.addItem(withTitle: "工具箱", action: #selector(switchTab9), keyEquivalent: "9")
+        navMenu.addItem(withTitle: "AI 护航", action: #selector(switchTabAIGuard), keyEquivalent: "7")
+        navMenu.addItem(withTitle: "IP 体检", action: #selector(switchTab7), keyEquivalent: "8")
+        navMenu.addItem(withTitle: "网络控制", action: #selector(switchTab8), keyEquivalent: "9")
+        navMenu.addItem(withTitle: "工具箱", action: #selector(switchTab9), keyEquivalent: "t")
         navMenu.addItem(withTitle: "报告", action: #selector(switchTab10), keyEquivalent: "0")
         navMenu.addItem(.separator())
         navMenu.addItem(withTitle: "筛选…", action: #selector(focusSearchField), keyEquivalent: "f")
@@ -195,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func switchTab4() { appState.openDashboard(section: .destinations) }
     @objc private func switchTab5() { appState.openDashboard(section: .events) }
     @objc private func switchTab6() { appState.openDashboard(section: .history) }
+    @objc private func switchTabAIGuard() { appState.openDashboard(section: .aiGuard) }
     @objc private func switchTab7() { appState.openDashboard(section: .ipAudit) }
     @objc private func switchTab8() { appState.openDashboard(section: .networkControl) }
     @objc private func switchTab9() { appState.openDashboard(section: .toolbox) }
@@ -219,13 +223,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupSleepObserver() {
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.appState.collector.flushPendingAsync()
+            }
+        }
+        wsnc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.appState.collector.handleSystemDidWake()
+                self.appState.aiGuard.handleSystemDidWake(diagnostics: self.appState.diagnostics)
+                self.appState.diagnostics.refreshNetworkAndIPs(force: false)
+                self.appState.networkControl.refreshAllAsync()
             }
         }
     }
@@ -237,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let collector = appState.collector
         let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
         termSrc.setEventHandler {
+            AIGuardService.emergencyResumeAllFrozenProcessesSync()
             collector.flushForSignalExitOnBackground()
             _exit(0)
         }
@@ -245,6 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInitiated))
         intSrc.setEventHandler {
+            AIGuardService.emergencyResumeAllFrozenProcessesSync()
             collector.flushForSignalExitOnBackground()
             _exit(0)
         }

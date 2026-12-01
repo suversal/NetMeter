@@ -7,12 +7,21 @@ enum ExportFormat: Sendable {
     case fullJSON
 }
 
+enum ExportSaveOutcome: Sendable {
+    case cancelled
+    case saved(URL)
+    case failed(String)
+}
+
 enum TrafficExporter {
     /// UTF-8 BOM，确保 macOS 上的 Microsoft Excel 与 Apple Numbers 直接打开中文列名不乱码
     private static let utf8BOM = "\u{FEFF}"
 
-    static func generateDailySummaryCSV(db: Database) -> String {
-        let allHours = db.queryAllTotalsHoursForExport()
+    static func generateDailySummaryCSV(
+        db: Database,
+        locationFilter: LocationFilterSelection = .ispCountedOnly
+    ) -> String {
+        let allHours = db.queryAllTotalsHoursForExport(locationFilter: locationFilter)
         var dayMap: [String: TrafficBucket] = [:]
         for (hTs, b) in allHours {
             let k = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
@@ -22,11 +31,11 @@ enum TrafficExporter {
         var lines: [String] = []
         lines.append([
             "日期",
-            "公网上传(GB)", "公网下载(GB)",
+            "公网上传(GB)", "公网下载(GB)", "空闲公网上传(GB)",
             "局域网上传(GB)", "局域网下载(GB)",
             "未归类上传(GB)", "未归类下载(GB)",
             "网卡总上传(GB)", "网卡总下载(GB)",
-            "公网上传(字节)", "公网下载(字节)",
+            "公网上传(字节)", "公网下载(字节)", "空闲公网上传(字节)",
             "局域网上传(字节)", "局域网下载(字节)",
             "未归类上传(字节)", "未归类下载(字节)",
             "网卡总上传(字节)", "网卡总下载(字节)"
@@ -38,6 +47,7 @@ enum TrafficExporter {
                 dayKey,
                 Fmt.gbString(b.wanUp, digits: 4),
                 Fmt.gbString(b.wanDown, digits: 4),
+                Fmt.gbString(b.idleWanUp, digits: 4),
                 Fmt.gbString(b.lanUp, digits: 4),
                 Fmt.gbString(b.lanDown, digits: 4),
                 Fmt.gbString(b.unclassifiedUp, digits: 4),
@@ -46,6 +56,7 @@ enum TrafficExporter {
                 Fmt.gbString(b.totalDown, digits: 4),
                 String(b.wanUp),
                 String(b.wanDown),
+                String(b.idleWanUp),
                 String(b.lanUp),
                 String(b.lanDown),
                 String(b.unclassifiedUp),
@@ -58,60 +69,76 @@ enum TrafficExporter {
         return utf8BOM + lines.joined(separator: "\r\n") + "\r\n"
     }
 
-    static func generateAppDailyDetailCSV(db: Database) -> String {
-        let allUsage = db.queryAllUsageHoursForExport()
+    private static func mergedDailyAppUsage(
+        db: Database,
+        locationFilter: LocationFilterSelection,
+        overrides: [String: AppCategory]
+    ) -> [(day: String, row: AppUsageRow)] {
+        let allUsage = db.queryAllUsageHoursForExport(locationFilter: locationFilter)
+        let allAttrs = db.queryAllProxyAttributionHoursForExport(locationFilter: locationFilter)
 
-        struct DayAppKey: Hashable {
-            let day: String
-            let process: String
-        }
-        var grouped: [DayAppKey: AppUsageRow] = [:]
+        var rawByDay: [String: [AppUsageRow]] = [:]
+        var attrsByDay: [String: [ProxyAttributionRow]] = [:]
+        var allDays = Set<String>()
+
         for (hTs, r) in allUsage {
             let dKey = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
-            let key = DayAppKey(day: dKey, process: r.process)
-            if var existing = grouped[key] {
-                existing.wanUp &+= r.wanUp
-                existing.wanDown &+= r.wanDown
-                existing.lanUp &+= r.lanUp
-                existing.lanDown &+= r.lanDown
-                if existing.bundleId.isEmpty && !r.bundleId.isEmpty { existing.bundleId = r.bundleId }
-                if existing.path.isEmpty && !r.path.isEmpty { existing.path = r.path }
-                grouped[key] = existing
-            } else {
-                grouped[key] = r
-            }
+            allDays.insert(dKey)
+            rawByDay[dKey, default: []].append(r)
+        }
+        for (hTs, a) in allAttrs {
+            let dKey = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
+            allDays.insert(dKey)
+            attrsByDay[dKey, default: []].append(a)
         }
 
-        let sortedKeys = grouped.keys.sorted { a, b in
-            if a.day != b.day { return a.day < b.day }
-            let wa = grouped[a]?.wanUp ?? 0
-            let wb = grouped[b]?.wanUp ?? 0
-            if wa != wb { return wa > wb }
-            return a.process < b.process
+        var output: [(day: String, row: AppUsageRow)] = []
+        for dayKey in allDays.sorted() {
+            let merged = ProxyAttributionEngine.merge(
+                rawProcs: rawByDay[dayKey] ?? [],
+                proxyAttrs: attrsByDay[dayKey] ?? [],
+                overrides: overrides
+            ).allActive
+            for r in merged {
+                output.append((dayKey, r))
+            }
         }
+        return output
+    }
+
+    static func generateAppDailyDetailCSV(
+        db: Database,
+        locationFilter: LocationFilterSelection = .ispCountedOnly,
+        overrides: [String: AppCategory] = [:]
+    ) -> String {
+        let mergedRows = mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides)
 
         var lines: [String] = []
         lines.append([
-            "日期", "应用名称", "进程名", "BundleID",
-            "公网上传(GB)", "公网下载(GB)",
+            "日期", "应用名称", "分类", "传输通道", "进程名", "BundleID",
+            "公网上传(GB)", "公网下载(GB)", "空闲公网上传(GB)",
             "局域网上传(GB)", "局域网下载(GB)",
-            "公网上传(字节)", "公网下载(字节)",
+            "公网上传(字节)", "公网下载(字节)", "空闲公网上传(字节)",
             "局域网上传(字节)", "局域网下载(字节)"
         ].joined(separator: ","))
 
-        for key in sortedKeys {
-            guard let r = grouped[key] else { continue }
+        for item in mergedRows {
+            let r = item.row
             let fields: [String] = [
-                key.day,
+                item.day,
                 escapeCSV(r.displayName),
+                escapeCSV(r.category.rawValue),
+                escapeCSV(r.isProxiedEstimate ? "经代理估算" : "物理直连"),
                 escapeCSV(r.process),
                 escapeCSV(r.bundleId),
                 Fmt.gbString(r.wanUp, digits: 4),
                 Fmt.gbString(r.wanDown, digits: 4),
+                Fmt.gbString(r.idleWanUp, digits: 4),
                 Fmt.gbString(r.lanUp, digits: 4),
                 Fmt.gbString(r.lanDown, digits: 4),
                 String(r.wanUp),
                 String(r.wanDown),
+                String(r.idleWanUp),
                 String(r.lanUp),
                 String(r.lanDown)
             ]
@@ -120,11 +147,16 @@ enum TrafficExporter {
         return utf8BOM + lines.joined(separator: "\r\n") + "\r\n"
     }
 
-    static func generateFullJSON(db: Database) -> Data? {
+    static func generateFullJSON(
+        db: Database,
+        locationFilter: LocationFilterSelection = .ispCountedOnly,
+        overrides: [String: AppCategory] = [:]
+    ) -> Data? {
         struct DailyRecord: Codable {
             let date: String
             let wanUploadBytes: UInt64
             let wanDownloadBytes: UInt64
+            let idleWanUploadBytes: UInt64
             let lanUploadBytes: UInt64
             let lanDownloadBytes: UInt64
             let unclassifiedUploadBytes: UInt64
@@ -136,10 +168,13 @@ enum TrafficExporter {
         struct AppDailyRecord: Codable {
             let date: String
             let displayName: String
+            let category: String
+            let isProxiedEstimate: Bool
             let process: String
             let bundleId: String
             let wanUploadBytes: UInt64
             let wanDownloadBytes: UInt64
+            let idleWanUploadBytes: UInt64
             let lanUploadBytes: UInt64
             let lanDownloadBytes: UInt64
         }
@@ -148,13 +183,14 @@ enum TrafficExporter {
             let app: String
             let version: String
             let exportedAt: Date
+            let locationFilter: String
             let unitStandard: String
             let accountingNote: String
             let dailySummary: [DailyRecord]
             let appDailyBreakdown: [AppDailyRecord]
         }
 
-        let allHours = db.queryAllTotalsHoursForExport()
+        let allHours = db.queryAllTotalsHoursForExport(locationFilter: locationFilter)
         var dayMap: [String: TrafficBucket] = [:]
         for (hTs, b) in allHours {
             let k = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
@@ -166,6 +202,7 @@ enum TrafficExporter {
                 date: k,
                 wanUploadBytes: b.wanUp,
                 wanDownloadBytes: b.wanDown,
+                idleWanUploadBytes: b.idleWanUp,
                 lanUploadBytes: b.lanUp,
                 lanDownloadBytes: b.lanDown,
                 unclassifiedUploadBytes: b.unclassifiedUp,
@@ -175,33 +212,19 @@ enum TrafficExporter {
             )
         }
 
-        let allUsage = db.queryAllUsageHoursForExport()
-        struct Key: Hashable { let d: String; let p: String }
-        var appMap: [Key: AppUsageRow] = [:]
-        for (hTs, r) in allUsage {
-            let dKey = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
-            let key = Key(d: dKey, p: r.process)
-            if var ex = appMap[key] {
-                ex.wanUp &+= r.wanUp
-                ex.wanDown &+= r.wanDown
-                ex.lanUp &+= r.lanUp
-                ex.lanDown &+= r.lanDown
-                appMap[key] = ex
-            } else {
-                appMap[key] = r
-            }
-        }
-        let appBreakdown = appMap.keys.sorted {
-            $0.d != $1.d ? ($0.d < $1.d) : ($0.p < $1.p)
-        }.compactMap { k -> AppDailyRecord? in
-            guard let r = appMap[k] else { return nil }
+        let mergedApps = mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides)
+        let appBreakdown = mergedApps.map { item -> AppDailyRecord in
+            let r = item.row
             return AppDailyRecord(
-                date: k.d,
+                date: item.day,
                 displayName: r.displayName,
+                category: r.category.rawValue,
+                isProxiedEstimate: r.isProxiedEstimate,
                 process: r.process,
                 bundleId: r.bundleId,
                 wanUploadBytes: r.wanUp,
                 wanDownloadBytes: r.wanDown,
+                idleWanUploadBytes: r.idleWanUp,
                 lanUploadBytes: r.lanUp,
                 lanDownloadBytes: r.lanDown
             )
@@ -209,10 +232,11 @@ enum TrafficExporter {
 
         let payload = ExportPayload(
             app: "NetMeter",
-            version: "3.0.0",
+            version: "3.5.0",
             exportedAt: Date(),
+            locationFilter: locationFilter.storageKey,
             unitStandard: "十进制 (1 GB = 1,000,000,000 Bytes)",
-            accountingNote: "公网 = 可追溯公网连接增量之和；局域网 = 私网/链路本地/自定义CIDR连接增量之和；未归类 = 物理网卡总计 - 公网 - 局域网。",
+            accountingNote: "公网 = 可追溯公网连接增量之和（经本地代理流量已按标准归因引擎合入真实客户端且守恒不重计）；局域网 = 私网/链路本地/自定义CIDR连接增量之和；未归类 = 物理网卡总计 - 公网 - 局域网。",
             dailySummary: dailySummary,
             appDailyBreakdown: appBreakdown
         )
@@ -227,7 +251,7 @@ enum TrafficExporter {
     static func saveWithPanelAsync(
         format: ExportFormat,
         appState: AppState,
-        completion: @escaping @MainActor @Sendable (URL?) -> Void
+        completion: @escaping @MainActor @Sendable (ExportSaveOutcome) -> Void
     ) {
         let tsFmt = DateFormatter()
         tsFmt.dateFormat = "yyyyMMdd-HHmmss"
@@ -249,40 +273,58 @@ enum TrafficExporter {
         }
 
         guard panel.runModal() == .OK, let url = panel.url else {
-            completion(nil)
+            completion(.cancelled)
             return
         }
         let db = appState.db
+        let locFilter = appState.locationFilter
+        let overrides = appState.settings.appCategoryOverrides
         appState.collector.flushPendingAsync {
             db.runExportOnBackgroundQueue(work: { database in
-                Self.writeExport(format: format, db: database, to: url)
-            }, completion: { ok in
-                completion(ok ? url : nil)
+                Self.writeExport(format: format, db: database, locationFilter: locFilter, overrides: overrides, to: url)
+            }, completion: { errStr in
+                if let errStr {
+                    completion(.failed(errStr))
+                } else {
+                    completion(.saved(url))
+                }
             })
         }
     }
 
-    static func writeExport(format: ExportFormat, db: Database, to url: URL) -> Bool {
+    static func writeExport(
+        format: ExportFormat,
+        db: Database,
+        locationFilter: LocationFilterSelection = .ispCountedOnly,
+        overrides: [String: AppCategory] = [:],
+        to url: URL
+    ) -> String? {
         do {
             switch format {
             case .dailySummaryCSV:
-                let csv = generateDailySummaryCSV(db: db)
+                let csv = generateDailySummaryCSV(db: db, locationFilter: locationFilter)
                 try csv.write(to: url, atomically: true, encoding: .utf8)
             case .appDailyDetailCSV:
-                let csv = generateAppDailyDetailCSV(db: db)
+                let csv = generateAppDailyDetailCSV(db: db, locationFilter: locationFilter, overrides: overrides)
                 try csv.write(to: url, atomically: true, encoding: .utf8)
             case .fullJSON:
-                guard let data = generateFullJSON(db: db) else { return false }
+                guard let data = generateFullJSON(db: db, locationFilter: locationFilter, overrides: overrides) else {
+                    return "生成 JSON 数据失败"
+                }
                 try data.write(to: url, options: .atomic)
             }
-            return true
+            return nil
         } catch {
-            return false
+            return error.localizedDescription
         }
     }
 
-    private static func escapeCSV(_ s: String) -> String {
-        if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+    static func escapeCSV(_ raw: String) -> String {
+        var s = raw
+        if let first = s.first, first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+            s = "'" + s
+        }
+        if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") || s.hasPrefix("'") {
             let escaped = s.replacingOccurrences(of: "\"", with: "\"\"")
             return "\"\(escaped)\""
         }

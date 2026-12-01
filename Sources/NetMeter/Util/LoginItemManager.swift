@@ -31,21 +31,40 @@ enum LoginItemManager {
             }
             return installLaunchAgentPlist()
         } else {
-            try? SMAppService.mainApp.unregister()
-            if FileManager.default.fileExists(atPath: launchAgentURL.path) {
-                try? FileManager.default.removeItem(at: launchAgentURL)
+            var ok = true
+            if SMAppService.mainApp.status == .enabled {
+                do {
+                    try SMAppService.mainApp.unregister()
+                } catch {
+                    ok = false
+                }
             }
-            return true
+            if FileManager.default.fileExists(atPath: launchAgentURL.path) {
+                do {
+                    try FileManager.default.removeItem(at: launchAgentURL)
+                } catch {
+                    ok = false
+                }
+            }
+            return ok
         }
     }
 
     private static func installLaunchAgentPlist() -> Bool {
-        guard let exe = Bundle.main.executablePath else { return false }
+        let preferredInstalledExe = "/Applications/NetMeter.app/Contents/MacOS/NetMeter"
+        let exe: String
+        if FileManager.default.isExecutableFile(atPath: preferredInstalledExe) {
+            exe = preferredInstalledExe
+        } else if let curExe = Bundle.main.executablePath, !curExe.hasPrefix("/tmp/") && !curExe.hasPrefix("/private/tmp/") {
+            exe = curExe
+        } else {
+            return false
+        }
+        // 仅在用户登录时启动一次，不设置 KeepAlive 强制拉起以免干扰用户主动强退或升级
         let plist: [String: Any] = [
             "Label": agentLabel,
             "ProgramArguments": [exe],
             "RunAtLoad": true,
-            "KeepAlive": ["SuccessfulExit": false],
             "ProcessType": "Interactive",
         ]
         do {

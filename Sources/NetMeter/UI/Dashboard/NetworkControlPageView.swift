@@ -38,6 +38,9 @@ struct NetworkControlPageView: View {
     @State private var selectedHostsProfileID: String = ""
     @State private var newHostsProfileName: String = ""
     @State private var showUnmanagedHostsPreview: Bool = false
+    @State private var showTurnOffWiFiConfirm: Bool = false
+    @State private var pendingDeleteSSIDRuleID: String? = nil
+    @State private var pendingDeleteHostsProfileID: String? = nil
 
     init(appState: AppState, initialTab: ControlTab = .all) {
         self.appState = appState
@@ -55,7 +58,7 @@ struct NetworkControlPageView: View {
             Divider()
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: DS.Space.md) {
+                VStack(alignment: .leading, spacing: DS.Space.md) {
                     if let banner = control.statusBanner {
                         feedbackBanner(banner.message, isError: banner.isError)
                     }
@@ -72,6 +75,7 @@ struct NetworkControlPageView: View {
                     }
                     if shouldShow(.interface) {
                         interfaceAndLocationCard
+                        systemSharingAndFirewallCard
                     }
                     if shouldShow(.automation) {
                         ssidAutomationCard
@@ -86,6 +90,7 @@ struct NetworkControlPageView: View {
         .onAppear {
             let primaryBSD = appState.diagnostics.detail(for: appState.diagnostics.primaryInterfaceKind).bsdName
             control.refreshAllAsync(preferredBSD: primaryBSD)
+            control.refreshSystemSharingAuditAsync()
             syncDraftsFromSnapshot()
             if selectedHostsProfileID.isEmpty, let first = control.hostsProfiles.first {
                 selectedHostsProfileID = first.id
@@ -515,7 +520,11 @@ struct NetworkControlPageView: View {
                     }
 
                     Button("应用代理参数") {
-                        let port = Int(proxyPortDraft) ?? 7890
+                        guard let port = Int(proxyPortDraft.trimmingCharacters(in: .whitespaces)),
+                              (1...65535).contains(port) else {
+                            control.showFeedback("代理端口无效，请输入 1 ~ 65535 之间的整数", isError: true)
+                            return
+                        }
                         control.setUnifiedSystemProxy(enabled: true, host: proxyHostDraft, port: port)
                     }
                     .buttonStyle(.borderedProminent)
@@ -591,22 +600,46 @@ struct NetworkControlPageView: View {
                         .foregroundStyle(DS.Colors.upload)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("网卡参数急救与路由优先级")
-                            .font(DS.Typography.sectionTitle)
+                        HStack(spacing: 5) {
+                            Text("网卡参数急救与路由优先级")
+                                .font(DS.Typography.sectionTitle)
+                            DSInfoHint(
+                                text: "当 Clash / Surge / 企业 VPN 强退导致网页打不开（残留死代理或 198.18 劫持 DNS）时，点击右侧「VPN 强退断网急救」即可一键清代理、恢复 DHCP DNS 并刷缓存。",
+                                id: "netctrl_hint_rescue"
+                            )
+                        }
                         Text("一键切换 IPv6、续租 DHCP、调整 MTU、切换系统网络位置及多网卡主次顺序")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer()
+
+                    Button {
+                        control.runVPNCrashFullEmergencyRescue()
+                    } label: {
+                        Label("VPN / 代理强退断网急救", systemImage: "cross.case.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(DS.Colors.upload)
+                    .controlSize(.small)
+                    .disabled(control.isBusy)
+                    .fixedSize()
                 }
 
                 // 快捷开关矩阵
                 VStack(spacing: 10) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("IPv6 协议模式")
-                                .font(DS.Typography.bodyMedium)
+                            HStack(spacing: 4) {
+                                Text("IPv6 协议模式")
+                                    .font(DS.Typography.bodyMedium)
+                                DSInfoHint(
+                                    text: "部分老旧光猫或单栈代理节点未配置 IPv6 转发，会导致双栈网站优先尝试 IPv6 超时转圈 3~5 秒；临时改为「仅本地链路」可立竿见影提速。",
+                                    id: "netctrl_hint_ipv6"
+                                )
+                            }
                             Text("部分宽带或代理环境下 IPv6 路由不通会导致网页加载缓慢，可临时关闭排障")
                                 .font(DS.Typography.secondary)
                                 .foregroundStyle(.secondary)
@@ -633,12 +666,28 @@ struct NetworkControlPageView: View {
                         }
                         Spacer(minLength: 8)
 
-                        Button(control.wifiPowerOn ? "关闭 Wi‑Fi" : "开启 Wi‑Fi") {
-                            control.setWiFiPower(!control.wifiPowerOn)
+                        Button(control.wifiPowerOn ? "关闭 Wi‑Fi…" : "开启 Wi‑Fi") {
+                            if control.wifiPowerOn {
+                                showTurnOffWiFiConfirm = true
+                            } else {
+                                control.setWiFiPower(true)
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .fixedSize()
+                        .confirmationDialog(
+                            "确认关闭本机 Wi‑Fi 无线电源？",
+                            isPresented: $showTurnOffWiFiConfirm,
+                            titleVisibility: .visible
+                        ) {
+                            Button("关闭 Wi‑Fi", role: .destructive) {
+                                control.setWiFiPower(false)
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("若当前未连接有线以太网，关闭 Wi‑Fi 将立即中断网络连接。")
+                        }
 
                         Button("DHCP 重新续租") {
                             control.renewDHCPLease()
@@ -880,7 +929,7 @@ struct NetworkControlPageView: View {
                                 Spacer()
 
                                 Button {
-                                    control.deleteSSIDRule(id: rule.id)
+                                    pendingDeleteSSIDRuleID = rule.id
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.system(size: 11))
@@ -893,6 +942,24 @@ struct NetworkControlPageView: View {
                             .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                         }
                     }
+                }
+            }
+            .confirmationDialog(
+                "确认删除该自动化场景规则？",
+                isPresented: Binding(
+                    get: { pendingDeleteSSIDRuleID != nil },
+                    set: { if !$0 { pendingDeleteSSIDRuleID = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("删除规则", role: .destructive) {
+                    if let id = pendingDeleteSSIDRuleID {
+                        control.deleteSSIDRule(id: id)
+                    }
+                    pendingDeleteSSIDRuleID = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeleteSSIDRuleID = nil
                 }
             }
         }
@@ -991,8 +1058,7 @@ struct NetworkControlPageView: View {
 
                                 if control.hostsProfiles.count > 1 {
                                     Button {
-                                        control.deleteHostsProfile(id: profile.id)
-                                        selectedHostsProfileID = control.hostsProfiles.first?.id ?? ""
+                                        pendingDeleteHostsProfileID = profile.id
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 9.5, weight: .semibold))
@@ -1077,6 +1143,117 @@ struct NetworkControlPageView: View {
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    }
+                }
+            }
+            .confirmationDialog(
+                "确认删除该 Hosts 方案？",
+                isPresented: Binding(
+                    get: { pendingDeleteHostsProfileID != nil },
+                    set: { if !$0 { pendingDeleteHostsProfileID = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("删除方案", role: .destructive) {
+                    if let id = pendingDeleteHostsProfileID {
+                        control.deleteHostsProfile(id: id)
+                        selectedHostsProfileID = control.hostsProfiles.first?.id ?? ""
+                    }
+                    pendingDeleteHostsProfileID = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeleteHostsProfileID = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - 6. macOS 系统共享、防火墙与开发冲突端口透视卡片
+
+    private var systemSharingAndFirewallCard: some View {
+        let wifiMAC = appState.diagnostics.wifiDetail.macAddress
+        return DSCard(padding: DS.Space.md) {
+            VStack(alignment: .leading, spacing: DS.Space.md) {
+                HStack {
+                    Image(systemName: "lock.desktopcomputer")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(DS.Colors.download)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text("macOS 系统共享服务、应用防火墙与开发端口冲突透视")
+                                .font(DS.Typography.sectionTitle)
+                            DSInfoHint(
+                                text: "排查本地 5000 端口被隔空播放占用、公共 Wi‑Fi 下 SSH/SMB 共享裸奔以及系统应用防火墙开关状态，点击右侧按钮可直达系统设置。",
+                                id: "netctrl_hint_sharing"
+                            )
+                        }
+                        Text(verbatim: "应用防火墙：\(control.appFirewallEnabled == true ? "已开启保护" : (control.appFirewallEnabled == false ? "未开启（公共 Wi‑Fi 建议开启）" : "检测中"))"
+                             + (wifiMAC.isEmpty ? "" : " · 当前 Wi‑Fi 硬件/私有 MAC：\(wifiMAC)"))
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+
+                    if let fwURL = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
+                        Button("防火墙与私有地址设置…") {
+                            NSWorkspace.shared.open(fwURL)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+
+                    Button {
+                        control.refreshSystemSharingAuditAsync()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    ForEach(control.systemSharingItems) { item in
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: item.title)
+                                        .font(.system(size: 12, weight: .bold))
+                                    Text(verbatim: item.portLabel)
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(verbatim: item.impactNote)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 4)
+                            VStack(alignment: .trailing, spacing: 5) {
+                                DSStatusBadge(
+                                    level: item.isListening ? .notice : .normal,
+                                    customText: item.isListening ? "监听中" : "已关闭"
+                                )
+                                if let url = URL(string: item.settingsURLString) {
+                                    Button("系统设置") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .fixedSize()
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
+                                .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                        )
                     }
                 }
             }

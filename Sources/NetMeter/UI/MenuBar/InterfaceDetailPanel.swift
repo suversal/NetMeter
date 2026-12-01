@@ -331,12 +331,13 @@ final class InterfaceDetailPanelController {
         let targetH = min(maxAllowedH, max(136, ceil(fitting.height)))
         let targetSize = NSSize(width: totalW, height: targetH)
 
-        // 箭头尖端距主弹窗可见边缘仅留 2pt 微缝（面板主体距主弹窗约 8.5pt，既浑然一体又层次分明）
+        // 箭头尖端距主弹窗可见边缘仅留 2pt 微缝；若左右均空间局促，优先选择空余更大的一侧以防覆盖主弹窗悬停行
         let tipGap: CGFloat = 2.0
-        let leftX = visiblePopRect.minX - totalW - tipGap
-        let placeOnLeft = (leftX >= screenFrame.minX + 6)
+        let leftRoom = visiblePopRect.minX - screenFrame.minX
+        let rightRoom = screenFrame.maxX - visiblePopRect.maxX
+        let placeOnLeft = (leftRoom >= totalW + tipGap + 6) || (leftRoom >= rightRoom)
         let finalX: CGFloat = placeOnLeft
-            ? leftX
+            ? max(screenFrame.minX + 6, visiblePopRect.minX - totalW - tipGap)
             : min(screenFrame.maxX - totalW - 6, visiblePopRect.maxX + tipGap)
         let desiredArrowEdge: HorizontalEdge = placeOnLeft ? .trailing : .leading
 
@@ -472,6 +473,8 @@ struct PopoverSideFlyoutView: View {
             copyResetTask?.cancel()
             copyResetTask = nil
         }
+        .environment(\.dsPalette, appState.settings.accentPalette)
+        .environment(\.dsBandwidthUnit, appState.settings.bandwidthUnit)
     }
 
     // MARK: - 模式 A：今日上行诊断详情悬浮面板

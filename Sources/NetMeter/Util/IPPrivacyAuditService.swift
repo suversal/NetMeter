@@ -130,7 +130,6 @@ struct WebRTCAuditReport: Equatable, Sendable {
 @MainActor
 final class IPPrivacyAuditService: ObservableObject {
     @Published var isRunningFullAudit: Bool = false
-    @Published var maskSensitiveIPs: Bool = false
 
     // 1. 双出口 IP 画像与 AI 风控评估
     @Published var directProfile: ExitIPProfile? = nil
@@ -173,6 +172,20 @@ final class IPPrivacyAuditService: ObservableObject {
 
     // 10. 带宽吞吐与 Bufferbloat 缓冲膨胀评级 (Waveform / speed.cloudflare.com，按需手动触发)
     @Published var bufferbloatReport: BufferbloatSpeedReport = BufferbloatSpeedReport()
+
+    // 11. 深度出口血统情报：PTR 真伪家宽、防送中、Google 风控态度、WARP 套娃与 BGP 上游精品线
+    @Published var deepIntelReport: ExitDeepIntelligenceReport = ExitDeepIntelligenceReport()
+    @Published var isCheckingDeepIntel: Bool = false
+
+    // 12. 现代加密协议栈 (HTTP/3 QUIC · TLS ECH · DoH)、隧道阶差、Path MTU 与常用出站端口雷达
+    @Published var protocolStackReport: ProtocolAndPortStackReport = ProtocolAndPortStackReport()
+    @Published var isCheckingProtocolStack: Bool = false
+
+    // 13. 任意 IP / 域名手动情报查询台 (对标 ping0.cc/<IP>)
+    @Published var customTargetReport: CustomTargetIPReport = CustomTargetIPReport()
+
+    // 14. 节点 A vs 节点 B 横向对比基准快照
+    @Published var pinnedBaselineNode: AuditNodeSnapshot? = nil
 
     private var activeWebRTCCollector: WebKitICECollector? = nil
 
@@ -217,6 +230,10 @@ final class IPPrivacyAuditService: ObservableObject {
         if blacklistReport.isCompleted && blacklistReport.hitCount > 0 {
             score -= min(24, blacklistReport.hitCount * 10)
         }
+        if deepIntelReport.isCompleted {
+            if deepIntelReport.isSentToCN { score -= 12 }
+            if !deepIntelReport.googleSearchClean { score -= 6 }
+        }
         let misroutedCount = splitItems.filter { $0.ruleWarning != nil }.count
         score -= min(16, misroutedCount * 4)
         return max(15, min(100, score))
@@ -229,9 +246,11 @@ final class IPPrivacyAuditService: ObservableObject {
         // 立即将各子模块置为检测中状态，让 UI 顶栏与卡片第一时间呈现实时动态反馈而非静态「待检测」
         isCheckingIPProfile = true
         isCheckingBlacklist = true
+        isCheckingDeepIntel = true
         isCheckingMultiSources = true
         isCheckingSplitMatrix = true
         isCheckingStreaming = true
+        isCheckingProtocolStack = true
         isCheckingDNSLeak = true
         isCheckingWebRTC = true
         isCheckingNAT = true
@@ -242,6 +261,7 @@ final class IPPrivacyAuditService: ObservableObject {
             // 先并发启动不依赖直连 IP 预热的探针，同时预热本机物理网卡直连公网 IP
             async let pMulti: Void = self.runMultiSourceWaterfallCheck()
             async let pStream: Void = self.runStreamingUnlockCheck()
+            async let pProto: Void = self.runProtocolAndPortStackCheck()
             await diagnostics.ensurePublicIPsReady()
 
             async let p1: Void = self.runIPAndAIRiskCheck(diagnostics: diagnostics)
@@ -249,7 +269,7 @@ final class IPPrivacyAuditService: ObservableObject {
             async let p5: Void = self.runDNSLeakCheck(diagnostics: diagnostics)
             async let p6: Void = self.runWebRTCLeakCheck(diagnostics: diagnostics)
             async let p7: Void = self.runNATAndIPv6Check(diagnostics: diagnostics)
-            _ = await (pMulti, pStream, p1, p3, p5, p6, p7)
+            _ = await (pMulti, pStream, pProto, p1, p3, p5, p6, p7)
             self.isRunningFullAudit = false
         }
     }
@@ -259,13 +279,14 @@ final class IPPrivacyAuditService: ObservableObject {
     func runIPAndAIRiskCheck(diagnostics: NetworkDiagnosticsService) async {
         isCheckingIPProfile = true
         isCheckingBlacklist = true
+        isCheckingDeepIntel = true
         if !diagnostics.directPublicIP.contains(".") {
             await diagnostics.ensurePublicIPsReady()
         }
         let hintDirectIP = diagnostics.directPublicIP
         let hintProxyIP = diagnostics.proxyPublicIP
 
-        let outcome = await Task.detached(priority: .userInitiated) { () -> (direct: ExitIPProfile?, global: ExitIPProfile?, v6: String, ai: AIRiskEvaluation) in
+        let outcome = await Task.detached(priority: .userInitiated) { () -> (direct: ExitIPProfile?, global: ExitIPProfile?, v6: String, ai: AIRiskEvaluation, cfTrace: [String: String]?) in
             // 1. 并发探测全局出口、国内直连兜底回显、IPv6、ChatGPT 与 Claude 边缘（IPv4 走 utun / 系统代理，避免被本机直连 IPv6 抢占）
             async let cf1Task = Self.fetchCloudflareTraceAsync(urlString: "https://1.1.1.1/cdn-cgi/trace", ipv6: false)
             async let cf2Task = Self.fetchCloudflareTraceAsync(urlString: "https://www.cloudflare.com/cdn-cgi/trace", ipv6: false)
@@ -333,7 +354,7 @@ final class IPPrivacyAuditService: ObservableObject {
                 gptLoc: gptLoc,
                 claudeLoc: claudeLoc
             )
-            return (directProf, globalProf, v6IP, eval)
+            return (directProf, globalProf, v6IP, eval, globalTrace)
         }.value
 
         directProfile = outcome.direct
@@ -342,8 +363,18 @@ final class IPPrivacyAuditService: ObservableObject {
         aiEvaluation = outcome.ai
         isCheckingIPProfile = false
 
-        // 紧随全局出口识别后核验原生/广播 IP (RDAP) 与 6 大全球 DNSBL 黑名单
-        await runBlacklistAndNativenessCheck()
+        // 紧随全局出口识别后并发核验 RDAP 原生/广播、6 大全球 DNSBL、PTR 真伪家宽、防送中、WARP 与 BGP 线路
+        let targetProf = globalExitProfile ?? directProfile
+        let traceSnapshot = outcome.cfTrace
+        async let blTask: Void = runBlacklistAndNativenessCheck()
+        async let deepTask = IPDeepIntelligenceEngine.evaluateExitDeepIntelligence(
+            profile: targetProf,
+            cfTrace: traceSnapshot,
+            isLocalExitMode: true
+        )
+        let (_, deepRep) = await (blTask, deepTask)
+        deepIntelReport = deepRep
+        isCheckingDeepIntel = false
     }
 
     func runBlacklistAndNativenessCheck() async {
@@ -440,10 +471,117 @@ final class IPPrivacyAuditService: ObservableObject {
         }
     }
 
-    func exportMarkdownSummary() -> String {
-        let fmtIP: (String) -> String = { [maskSensitiveIPs] raw in
+    func runProtocolAndPortStackCheck() async {
+        isCheckingProtocolStack = true
+        var pending = protocolStackReport
+        pending.portItems = IPDeepIntelligenceEngine.defaultPortItems.map {
+            var c = $0; c.isChecking = true; return c
+        }
+        protocolStackReport = pending
+
+        let rep = await IPDeepIntelligenceEngine.runProtocolAndPortStackAudit()
+        protocolStackReport = rep
+        isCheckingProtocolStack = false
+    }
+
+    func queryCustomTargetIP(_ rawInput: String) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        var initial = CustomTargetIPReport()
+        initial.queryInput = trimmed
+        initial.isQuerying = true
+        customTargetReport = initial
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let resolvedIP = await IPDeepIntelligenceEngine.resolveInputToIP(trimmed) else {
+                self.customTargetReport.isQuerying = false
+                self.customTargetReport.isCompleted = true
+                self.customTargetReport.errorMessage = "无法将「\(trimmed)」解析为合法 IPv4/IPv6 地址，请检查输入格式。"
+                return
+            }
+            self.customTargetReport.resolvedIP = resolvedIP
+
+            let prof = await Self.fetchResilientIPProfileAsync(for: resolvedIP, fallbackBili: nil)
+            async let blTask = IPAllInOneProbesEngine.evaluateBlacklistAndNativeness(
+                targetIP: resolvedIP,
+                geoCountryCode: prof?.countryCode ?? "",
+                isHosting: prof?.isHostingDatacenter ?? false,
+                isProxyFlagged: prof?.isProxyFlagged ?? false
+            )
+            async let deepTask = IPDeepIntelligenceEngine.evaluateExitDeepIntelligence(
+                profile: prof,
+                cfTrace: nil,
+                isLocalExitMode: false
+            )
+            let (blRep, deepRep) = await (blTask, deepTask)
+
+            var done = CustomTargetIPReport()
+            done.queryInput = trimmed
+            done.resolvedIP = resolvedIP
+            done.isQuerying = false
+            done.isCompleted = true
+            done.profile = prof
+            done.blacklist = blRep
+            done.deepIntel = deepRep
+            self.customTargetReport = done
+        }
+    }
+
+    func clearCustomTargetReport() {
+        customTargetReport = CustomTargetIPReport()
+    }
+
+    func buildCurrentNodeSnapshot() -> AuditNodeSnapshot? {
+        guard let prof = globalExitProfile ?? directProfile, !prof.ip.isEmpty else {
+            return nil
+        }
+        let unlocked = streamingItems.filter { $0.state == .unlocked || $0.state == .partial }.count
+        let gptOK = streamingItems.first(where: { $0.id == "ul_chatgpt" })?.state == .unlocked
+            || (!aiEvaluation.chatgptExitLoc.contains("不可达") && !["CN", "HK", "MO", "RU"].contains(String(aiEvaluation.chatgptExitLoc.prefix(2))))
+        let claudeOK = streamingItems.first(where: { $0.id == "ul_claude" })?.state == .unlocked
+            || (!aiEvaluation.claudeExitLoc.contains("不可达") && !["CN", "HK", "MO", "RU"].contains(String(aiEvaluation.claudeExitLoc.prefix(2))))
+
+        let latencies = splitItems.compactMap(\.latencyMs)
+        let avgMs: Double? = latencies.isEmpty ? nil : (latencies.reduce(0, +) / Double(latencies.count))
+        let ccTitle = prof.countryCode.isEmpty ? prof.country : prof.countryCode
+        let shortOrg = prof.asn.isEmpty ? (prof.isp.isEmpty ? prof.org : prof.isp) : prof.asn
+
+        return AuditNodeSnapshot(
+            capturedAt: Date(),
+            label: "\(prof.flagEmoji) \(ccTitle) · \(shortOrg)",
+            exitIP: prof.ip,
+            countryFlagAndCode: "\(prof.flagEmoji) \(ccTitle)",
+            healthScore: overallHealthScore,
+            riskScore: blacklistReport.isCompleted ? blacklistReport.riskScore : max(5, 100 - aiEvaluation.trustScore),
+            lineageText: deepIntelReport.isCompleted ? deepIntelReport.lineageClass.rawValue : prof.ipTypeBadge,
+            isNativeIP: blacklistReport.nativeness.isNativeIP,
+            isSentToCN: deepIntelReport.isSentToCN,
+            unlockedCount: unlocked,
+            totalStreamingCount: streamingItems.count,
+            chatgptOK: gptOK,
+            claudeOK: claudeOK,
+            quicOK: protocolStackReport.http3QuicSupported,
+            pathMTU: protocolStackReport.pathMTU,
+            avgSplitLatencyMs: avgMs
+        )
+    }
+
+    func pinCurrentNodeAsBaseline() {
+        if let snap = buildCurrentNodeSnapshot() {
+            pinnedBaselineNode = snap
+        }
+    }
+
+    func clearPinnedBaseline() {
+        pinnedBaselineNode = nil
+    }
+
+    func exportMarkdownSummary(masked: Bool = false) -> String {
+        let fmtIP: (String) -> String = { raw in
             guard !raw.isEmpty else { return "—" }
-            return maskSensitiveIPs ? Fmt.maskIP(raw, masked: true) : raw
+            return masked ? Fmt.maskIP(raw, masked: true) : raw
         }
         var lines: [String] = []
         lines.append("# NetMeter 网络出口、解锁与隐私全景体检报告")
@@ -455,6 +593,10 @@ final class IPPrivacyAuditService: ObservableObject {
         if let g = globalExitProfile {
             lines.append("- 全局/代理出口：`\(fmtIP(g.ip))` (\(g.locationDisplay) · \(g.ipTypeBadge) · \(blacklistReport.nativeness.badgeText))")
         }
+        if deepIntelReport.isCompleted {
+            lines.append("- 血统与防送中：\(deepIntelReport.lineageClass.rawValue) | Google定位：\(deepIntelReport.googleDriftLabel) | 搜索风控：\(deepIntelReport.googleRiskBadge) | WARP：\(deepIntelReport.warpMode.uppercased())")
+            lines.append("- BGP 路由与上游：\(deepIntelReport.bgpRouteSummary)")
+        }
         lines.append("- AI 风控评估：\(aiEvaluation.gradeLabel) | ChatGPT: `\(aiEvaluation.chatgptExitLoc)` | Claude: `\(aiEvaluation.claudeExitLoc)`")
         if blacklistReport.isCompleted {
             lines.append("- 黑名单与风控值：\(blacklistReport.riskLabel)（命中 \(blacklistReport.hitCount)/\(blacklistReport.nodes.count) 个 DNSBL）")
@@ -462,7 +604,11 @@ final class IPPrivacyAuditService: ObservableObject {
         let unlockedList = streamingItems.filter { $0.state == .unlocked || $0.state == .partial }
             .map { "\($0.serviceName)(\($0.regionCode.isEmpty ? $0.state.rawValue : $0.regionCode))" }
         if !unlockedList.isEmpty {
-            lines.append("- 流媒体与服务解锁：\(unlockedList.joined(separator: "、"))")
+            lines.append("- 流媒体与服务解锁 (\(unlockedList.count)/\(streamingItems.count))：\(unlockedList.joined(separator: "、"))")
+        }
+        if protocolStackReport.isCompleted {
+            let openPorts = protocolStackReport.portItems.filter(\.isOpen).map(\.protoAndPort).joined(separator: ", ")
+            lines.append("- 协议栈与通透性：HTTP/3(QUIC) \(protocolStackReport.http3QuicSupported ? "支持" : "受阻") | TLS \(protocolStackReport.tlsVersionLabel) | ECH \(protocolStackReport.echSupported ? "支持" : "未开启") | Path MTU \(protocolStackReport.mtuGradeLabel) | 开放端口: \(openPorts)")
         }
         if dnsLeakReport.isCompleted {
             lines.append("- DNS 泄露检测：\(dnsLeakReport.headline)")
@@ -705,9 +851,11 @@ final class IPPrivacyAuditService: ObservableObject {
 
     func runDNSLeakCheck(diagnostics: NetworkDiagnosticsService) async {
         isCheckingDNSLeak = true
-        let hasProxyOrTUN = !diagnostics.activeTunnels.isEmpty
+        let hasActiveTUN = !diagnostics.activeTunnels.isEmpty || diagnostics.detectedProxyModeLabel == "TUN"
+        let hasProxyOrTUN = hasActiveTUN
             || (diagnostics.detectedProxyModeLabel != nil)
             || (diagnostics.proxyPublicIP.contains(".") && diagnostics.proxyPublicIP != diagnostics.directPublicIP)
+        let localDNSServers = (diagnostics.ethernetDetail.isConnected ? diagnostics.ethernetDetail.dnsServers : diagnostics.wifiDetail.dnsServers)
 
         let report = await Task.detached(priority: .userInitiated) { () -> DNSLeakAuditReport in
             var observed: [String: DNSLeakServerItem] = [:]
@@ -717,7 +865,8 @@ final class IPPrivacyAuditService: ObservableObject {
                     group.addTask {
                         let randHex = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
                         let urlStr = "https://\(randHex).edns.ip-api.com/json"
-                        guard let res = await CurlHTTPProbe.fetch(urlStr, timeout: 12.0, mode: .v4Only, maxBytes: 4096),
+                        guard let res = await CurlHTTPProbe.fetch(urlStr, timeout: 15.5, mode: .v4Only, maxBytes: 4096),
+                              res.statusCode == 200,
                               let json = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any],
                               let dnsObj = json["dns"] as? [String: Any] else {
                             return nil
@@ -731,6 +880,7 @@ final class IPPrivacyAuditService: ObservableObject {
                         let ednsGeo = (ednsObj?["geo"] as? String) ?? ""
                         let isCN = dnsGeo.localizedCaseInsensitiveContains("China")
                             || ednsGeo.localizedCaseInsensitiveContains("China")
+                            || OfflineGeoIPDatabase.lookup(ipOrKey: dnsIP)?.flag == "🇨🇳"
 
                         return DNSLeakServerItem(
                             dnsIP: dnsIP,
@@ -754,7 +904,7 @@ final class IPPrivacyAuditService: ObservableObject {
                     isCompleted: true,
                     level: .notice,
                     headline: "未能完成权威 DNS 探针握手",
-                    detail: "可能是当前网络阻断了随机子域名 HTTPS 请求，建议稍后重试。",
+                    detail: "可能是当前网络 DNS 响应超时或阻断了随机子域名 HTTPS 请求，建议点击右上角「检测 DNS 泄露」复测。",
                     observedServers: [],
                     hasECSExposure: false
                 )
@@ -762,6 +912,11 @@ final class IPPrivacyAuditService: ObservableObject {
 
             let hasCNResolver = list.contains(where: \.isDomesticISP)
             let hasECS = list.contains { !$0.ednsSubnet.isEmpty && $0.ednsGeo.localizedCaseInsensitiveContains("China") }
+            let hasLocalDomesticDNS = localDNSServers.contains { ip in
+                ip == "114.114.114.114" || ip == "223.5.5.5" || ip == "119.29.29.29"
+                    || OfflineGeoIPDatabase.lookup(ipOrKey: ip)?.flag == "🇨🇳"
+                    || ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.")
+            }
 
             if hasProxyOrTUN && hasCNResolver {
                 return DNSLeakAuditReport(
@@ -772,12 +927,21 @@ final class IPPrivacyAuditService: ObservableObject {
                     observedServers: list,
                     hasECSExposure: hasECS
                 )
+            } else if hasProxyOrTUN && !hasActiveTUN && hasLocalDomesticDNS {
+                return DNSLeakAuditReport(
+                    isCompleted: true,
+                    level: .notice,
+                    headline: "HTTP 代理通道未泄露，但系统级 UDP 53 仍直连本地 DNS",
+                    detail: "当前仅开启了系统 HTTP/SOCKS 代理而未启用 TUN 虚拟网卡：浏览器代理流量由远端解析，但终端与原生 App 直接发起的 DNS 仍会发往本地网关/国内 DNS（\(localDNSServers.joined(separator: ", "))）。",
+                    observedServers: list,
+                    hasECSExposure: false
+                )
             } else if hasProxyOrTUN && !hasCNResolver {
                 return DNSLeakAuditReport(
                     isCompleted: true,
                     level: .normal,
-                    headline: "未发现 DNS 泄露（海外解析通道加密隔离正常）",
-                    detail: "权威服务器观测到的递归 DNS 均位于海外代理侧节点，未暴露本机真实运营商 DNS。",
+                    headline: "海外域名未发现 DNS 泄露（远端解析隔离正常）",
+                    detail: "海外随机权威子域名观测到的递归 DNS 均位于海外代理侧节点（注：若代理采用分流模式，命中 GEOIP-CN 判定的未收录域名仍可能按客户端配置先询问本地 DNS）。",
                     observedServers: list,
                     hasECSExposure: false
                 )
@@ -801,20 +965,45 @@ final class IPPrivacyAuditService: ObservableObject {
 
     func runWebRTCLeakCheck(diagnostics: NetworkDiagnosticsService) async {
         isCheckingWebRTC = true
-        let realDirectIP = diagnostics.directPublicIP
+        if !diagnostics.directPublicIP.contains(".") {
+            await diagnostics.ensurePublicIPsReady()
+        }
+        let knownDirectV4: String = {
+            if diagnostics.directPublicIP.contains(".") { return diagnostics.directPublicIP }
+            if let dp = directProfile?.ip, dp.contains(".") { return dp }
+            return ""
+        }()
         let realDirectIPv6 = diagnostics.directPublicIPv6
-        let proxyIP = diagnostics.proxyPublicIP
+        let proxyIP: String = {
+            if diagnostics.proxyPublicIP.contains(".") { return diagnostics.proxyPublicIP }
+            if let gp = globalExitProfile?.ip, gp.contains(".") { return gp }
+            return ""
+        }()
+        let globalExitCC = (globalExitProfile?.countryCode ?? "").uppercased()
         let hasProxyOrTUN = !diagnostics.activeTunnels.isEmpty
             || (diagnostics.detectedProxyModeLabel != nil)
-            || (proxyIP.contains(".") && proxyIP != realDirectIP)
+            || (proxyIP.contains(".") && !knownDirectV4.isEmpty && proxyIP != knownDirectV4)
 
-        // Engine 1: 原生 RFC-5389 UDP STUN 多节点并发探测
+        let isIPRealDomesticLeak: @Sendable (String) -> Bool = { ip in
+            guard hasProxyOrTUN, !ip.isEmpty else { return false }
+            if !knownDirectV4.isEmpty && ip == knownDirectV4 { return true }
+            if !realDirectIPv6.isEmpty && ip.lowercased() == realDirectIPv6.lowercased() { return true }
+            // 若已知全局代理出口位于海外且该 STUN 反射 IP 既不等于代理出口，又命中中国境内运营商网段（如 124.79.x.x / 240e::），铁定为真实宽带泄露
+            if !proxyIP.isEmpty && ip != proxyIP && globalExitCC != "CN" {
+                if OfflineGeoIPDatabase.lookup(ipOrKey: ip)?.flag == "🇨🇳" {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Engine 1: 原生 RFC-5389 UDP STUN 多节点并发探测（覆盖 IP 直连海外 Anycast、海外域名与活跃国内分流 STUN，自带双次重试防 Fake-IP 首包冷解析丢包）
         let stunTask = Task.detached(priority: .userInitiated) { () -> [STUNProbeNodeResult] in
             let servers: [(name: String, host: String, port: UInt16)] = [
-                ("Cloudflare STUN", "stun.cloudflare.com", 3478),
-                ("Google STUN", "stun.l.google.com", 19302),
-                ("腾讯 STUN", "stun.qq.com", 3478),
-                ("小米 STUN", "stun.miwifi.com", 3478),
+                ("Cloudflare Anycast (IP直测)", "162.159.207.0", 3478),
+                ("Google STUN (海外域名)", "stun.l.google.com", 19302),
+                ("小米 STUN (国内分流检测)", "stun.miwifi.com", 3478),
+                ("哔哩哔哩 STUN (国内分流检测)", "stun.chat.bilibili.com", 3478),
             ]
             var results: [STUNProbeNodeResult] = []
             await withTaskGroup(of: STUNProbeNodeResult.self) { group in
@@ -822,15 +1011,10 @@ final class IPPrivacyAuditService: ObservableObject {
                     group.addTask {
                         let probe = await withCheckedContinuation { (cont: CheckedContinuation<(reflexiveIP: String?, rttMs: Double?), Never>) in
                             DispatchQueue.global(qos: .userInitiated).async {
-                                cont.resume(returning: IPPrivacyAuditService.performRFC5389STUNBinding(host: srv.host, port: srv.port, timeoutMs: 1200))
+                                cont.resume(returning: IPPrivacyAuditService.performRFC5389STUNBinding(host: srv.host, port: srv.port, timeoutMs: 1350))
                             }
                         }
-                        let isLeak: Bool = {
-                            guard let ip = probe.reflexiveIP, hasProxyOrTUN else { return false }
-                            if !realDirectIP.isEmpty && ip == realDirectIP { return true }
-                            if !realDirectIPv6.isEmpty && ip == realDirectIPv6 { return true }
-                            return false
-                        }()
+                        let isLeak = probe.reflexiveIP.map(isIPRealDomesticLeak) ?? false
                         return STUNProbeNodeResult(
                             stunName: srv.name,
                             stunServer: "\(srv.host):\(srv.port)",
@@ -849,10 +1033,10 @@ final class IPPrivacyAuditService: ObservableObject {
             return results
         }
 
-        // Engine 2: 真实浏览器内核 WKWebView RTCPeerConnection ICE Candidate 提取
+        // Engine 2: 真实浏览器内核 WKWebView RTCPeerConnection ICE Candidate 提取（同步覆盖海外与国内分流 STUN）
         let collector = WebKitICECollector()
         self.activeWebRTCCollector = collector
-        let iceResult = await collector.gatherCandidates(timeoutSeconds: 2.6)
+        let iceResult = await collector.gatherCandidates(timeoutSeconds: 3.2)
         self.activeWebRTCCollector = nil
 
         let stunList = await stunTask.value
@@ -862,21 +1046,26 @@ final class IPPrivacyAuditService: ObservableObject {
             if let ip = s.reflexiveIP { leakedSet.insert(ip) }
         }
         if hasProxyOrTUN {
-            for pub in iceResult.publicIPs {
-                if (!realDirectIP.isEmpty && pub == realDirectIP) || (!realDirectIPv6.isEmpty && pub == realDirectIPv6) {
-                    leakedSet.insert(pub)
-                }
+            for pub in iceResult.publicIPs where isIPRealDomesticLeak(pub) {
+                leakedSet.insert(pub)
             }
         }
         let leakedArray = leakedSet.sorted()
 
         let report: WebRTCAuditReport
         if !leakedArray.isEmpty {
+            let overseasLeaked = stunList.filter { $0.stunServer.contains("162.159.") || $0.stunServer.contains("google") }.contains(where: \.isRealISPLeak)
+            let headlineText = overseasLeaked
+                ? "检测到 WebRTC 全局真实公网 IP 泄露"
+                : "检测到 WebRTC 分流穿透暴露真实宽带 IP"
+            let detailText = overseasLeaked
+                ? "尽管开启了代理，但海外与国内 STUN UDP 请求均直接绕过代理暴露了你的真实宽带公网 IP（\(leakedArray.joined(separator: ", "))）。建议启用 TUN 虚拟网卡 + UDP 转发，或在浏览器禁用非代理 WebRTC UDP。"
+                : "海外 STUN 已走代理或受控，但国内分流规则（DIRECT）放行了 STUN UDP 穿透，使网页只需配置混合/国内 STUN 节点即可在零权限下获取你的真实家庭宽带 IP（\(leakedArray.joined(separator: ", "))）。高风控防关联场景建议在代理规则中拦截 UDP 3478/19302 或启用浏览器 WebRTC 防护。"
             report = WebRTCAuditReport(
                 isCompleted: true,
                 level: .anomaly,
-                headline: "检测到 WebRTC / UDP 真实公网 IP 泄露",
-                detail: "尽管开启了系统代理，但 STUN UDP 穿透请求仍绕过代理直接暴露了你的真实宽带公网 IP（\(leakedArray.joined(separator: ", "))）。建议开启代理客户端的「TUN 虚拟网卡 + UDP 转发」，或在浏览器安装 WebRTC 防泄露策略。",
+                headline: headlineText,
+                detail: detailText,
                 stunResults: stunList,
                 webKitHostCandidates: iceResult.hostCandidates,
                 webKitPublicCandidates: iceResult.publicIPs,
@@ -887,8 +1076,8 @@ final class IPPrivacyAuditService: ObservableObject {
             report = WebRTCAuditReport(
                 isCompleted: true,
                 level: .normal,
-                headline: anyProxyMatched ? "未发现 WebRTC 泄露（UDP STUN 已走代理出口）" : "未发现真实宽带 IP 泄露",
-                detail: "多节点 STUN 与 WebKit RTCPeerConnection 浏览器实测均未暴露你的真实运营商公网地址，内网地址亦由 mDNS 机制保护。",
+                headline: anyProxyMatched ? "未发现 WebRTC 泄露（全部 STUN 均走代理或已阻断）" : "未发现真实宽带 IP 泄露（UDP STUN 已隔离）",
+                detail: "多节点海外/国内 STUN 与 WebKit RTCPeerConnection 浏览器实测均未暴露你的真实运营商公网地址，内网地址亦由 mDNS 机制保护。",
                 stunResults: stunList,
                 webKitHostCandidates: iceResult.hostCandidates,
                 webKitPublicCandidates: iceResult.publicIPs,
@@ -962,7 +1151,7 @@ final class IPPrivacyAuditService: ObservableObject {
     }
 
     /// 四级 HTTPS/HTTP 容灾 GeoIP 画像获取（彻底告别单一 ip-api 限流/阻断导致的「待检测」）
-    private nonisolated static func fetchResilientIPProfileAsync(for ip: String, fallbackBili: ExitIPProfile?) async -> ExitIPProfile? {
+    nonisolated static func fetchResilientIPProfileAsync(for ip: String, fallbackBili: ExitIPProfile?) async -> ExitIPProfile? {
         // Stage 1: ip-api.com（含原生 hosting / proxy / mobile 布尔标记）
         if let p = await fetchIPAPIProfileAsync(for: ip) {
             return p
@@ -1036,26 +1225,41 @@ final class IPPrivacyAuditService: ObservableObject {
     }
 
     private nonisolated static func fetchIPAPIProfileAsync(for ip: String) async -> ExitIPProfile? {
-        let targetPath = ip.isEmpty ? "" : "/\(ip)"
-        let urlStr = "http://ip-api.com/json\(targetPath)?fields=status,country,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query,timezone&lang=zh-CN"
-        guard let res = await CurlHTTPProbe.fetch(urlStr, timeout: 12.0, mode: .v4Only, maxBytes: 8192),
+        // 全量采用加密 HTTPS 接口（ipwho.is），杜绝明文 HTTP 暴露被测公网 IP
+        let targetPath = ip.isEmpty ? "" : (ip.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ip)
+        let urlStr = "https://ipwho.is/\(targetPath)"
+        guard let res = await CurlHTTPProbe.fetch(urlStr, timeout: 10.0, mode: .v4Only, maxBytes: 8192),
               let json = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any],
-              (json["status"] as? String) == "success" else {
+              (json["success"] as? Bool) != false else {
             return nil
         }
+        let conn = json["connection"] as? [String: Any]
+        let tz = json["timezone"] as? [String: Any]
+        let sec = json["security"] as? [String: Any]
+        let orgStr = (conn?["org"] as? String) ?? ""
+        let ispStr = (conn?["isp"] as? String) ?? ""
+        let asnNum = conn?["asn"]
+        let asnText: String = {
+            if let i = asnNum as? Int, i > 0 { return "AS\(i)" }
+            if let s = asnNum as? String, !s.isEmpty { return s.hasPrefix("AS") ? s : "AS\(s)" }
+            return ""
+        }()
+        let hosting = (sec?["hosting"] as? Bool) ?? isLikelyDatacenterOrg(orgStr + " " + ispStr)
+        let proxyFlag = (sec?["proxy"] as? Bool) ?? (sec?["vpn"] as? Bool) ?? false
+
         return ExitIPProfile(
-            ip: (json["query"] as? String) ?? ip,
+            ip: (json["ip"] as? String) ?? ip,
             country: (json["country"] as? String) ?? "",
-            countryCode: (json["countryCode"] as? String) ?? "",
-            region: (json["regionName"] as? String) ?? "",
+            countryCode: (json["country_code"] as? String) ?? "",
+            region: (json["region"] as? String) ?? "",
             city: (json["city"] as? String) ?? "",
-            isp: (json["isp"] as? String) ?? "",
-            org: (json["org"] as? String) ?? "",
-            asn: (json["as"] as? String) ?? "",
-            timezone: (json["timezone"] as? String) ?? "",
-            isMobile: (json["mobile"] as? Bool) ?? false,
-            isProxyFlagged: (json["proxy"] as? Bool) ?? false,
-            isHostingDatacenter: (json["hosting"] as? Bool) ?? false
+            isp: ispStr,
+            org: orgStr,
+            asn: asnText,
+            timezone: (tz?["id"] as? String) ?? "",
+            isMobile: false,
+            isProxyFlagged: proxyFlag,
+            isHostingDatacenter: hosting
         )
     }
 
@@ -1080,42 +1284,6 @@ final class IPPrivacyAuditService: ObservableObject {
             if !k.isEmpty { out[k] = v }
         }
         return out
-    }
-
-    private nonisolated static func fetchIPAPIProfileSync(for ip: String) -> ExitIPProfile? {
-        let targetPath = ip.isEmpty ? "" : "/\(ip)"
-        let urlStr = "http://ip-api.com/json\(targetPath)?fields=status,country,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query,timezone&lang=zh-CN"
-        guard let url = URL(string: urlStr) else { return nil }
-
-        let sem = DispatchSemaphore(value: 0)
-        final class Box: @unchecked Sendable { var profile: ExitIPProfile? = nil }
-        let box = Box()
-
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 5.0
-        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            defer { sem.signal() }
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["status"] as? String) == "success" else { return }
-            box.profile = ExitIPProfile(
-                ip: (json["query"] as? String) ?? ip,
-                country: (json["country"] as? String) ?? "",
-                countryCode: (json["countryCode"] as? String) ?? "",
-                region: (json["regionName"] as? String) ?? "",
-                city: (json["city"] as? String) ?? "",
-                isp: (json["isp"] as? String) ?? "",
-                org: (json["org"] as? String) ?? "",
-                asn: (json["as"] as? String) ?? "",
-                timezone: (json["timezone"] as? String) ?? "",
-                isMobile: (json["mobile"] as? Bool) ?? false,
-                isProxyFlagged: (json["proxy"] as? Bool) ?? false,
-                isHostingDatacenter: (json["hosting"] as? Bool) ?? false
-            )
-        }.resume()
-        _ = sem.wait(timeout: .now() + 5.5)
-        return box.profile
     }
 
     private nonisolated static func routeInterfaceForHost(_ host: String) -> String {
@@ -1174,60 +1342,59 @@ final class IPPrivacyAuditService: ObservableObject {
         )
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        // 20-byte STUN Binding Request Header:
-        // Type 0x0001 (2B), Length 0x0000 (2B), Magic Cookie 0x2112A442 (4B), Transaction ID (12B)
-        var req: [UInt8] = [
-            0x00, 0x01,
-            0x00, 0x00,
-            0x21, 0x12, 0xA4, 0x42
-        ]
-        let txID = (0..<12).map { _ in UInt8.random(in: 0...255) }
-        req.append(contentsOf: txID)
-
-        let t0 = DispatchTime.now().uptimeNanoseconds
-        let sent = req.withUnsafeBytes { rawBuf in
-            sendto(sock, rawBuf.baseAddress, req.count, 0, first.pointee.ai_addr, first.pointee.ai_addrlen)
-        }
-        guard sent == req.count else { return (nil, nil) }
-
-        var buf = [UInt8](repeating: 0, count: 548)
-        let n = recv(sock, &buf, buf.count, 0)
-        let t1 = DispatchTime.now().uptimeNanoseconds
-        guard n >= 20, buf[0] == 0x01, buf[1] == 0x01 else {
-            return (nil, nil)
-        }
-        // 校验 Transaction ID
-        guard Array(buf[8..<20]) == txID else { return (nil, nil) }
-
-        let rtt = Double(t1 - t0) / 1_000_000.0
-        let msgLen = Int(UInt16(buf[2]) << 8 | UInt16(buf[3]))
-        let endIdx = min(n, 20 + msgLen)
         let cookie: [UInt8] = [0x21, 0x12, 0xA4, 0x42]
+        // 双次探测防 Fake-IP 首次后台 DNS 解析尚未就绪导致的单包丢弃
+        for _ in 0..<2 {
+            var req: [UInt8] = [
+                0x00, 0x01,
+                0x00, 0x00,
+                0x21, 0x12, 0xA4, 0x42
+            ]
+            let txID = (0..<12).map { _ in UInt8.random(in: 0...255) }
+            req.append(contentsOf: txID)
 
-        var pos = 20
-        var fallbackMappedIP: String? = nil
-        while pos + 4 <= endIdx {
-            let attrType = UInt16(buf[pos]) << 8 | UInt16(buf[pos + 1])
-            let attrLen = Int(UInt16(buf[pos + 2]) << 8 | UInt16(buf[pos + 3]))
-            let valStart = pos + 4
-            guard valStart + attrLen <= endIdx else { break }
-
-            if (attrType == 0x0020 || attrType == 0x0022) && attrLen >= 8 && buf[valStart + 1] == 0x01 {
-                // XOR-MAPPED-ADDRESS (IPv4)
-                let b0 = buf[valStart + 4] ^ cookie[0]
-                let b1 = buf[valStart + 5] ^ cookie[1]
-                let b2 = buf[valStart + 6] ^ cookie[2]
-                let b3 = buf[valStart + 7] ^ cookie[3]
-                return ("\(b0).\(b1).\(b2).\(b3)", rtt)
-            } else if attrType == 0x0001 && attrLen >= 8 && buf[valStart + 1] == 0x01 {
-                // MAPPED-ADDRESS (IPv4)
-                fallbackMappedIP = "\(buf[valStart + 4]).\(buf[valStart + 5]).\(buf[valStart + 6]).\(buf[valStart + 7])"
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let sent = req.withUnsafeBytes { rawBuf in
+                sendto(sock, rawBuf.baseAddress, req.count, 0, first.pointee.ai_addr, first.pointee.ai_addrlen)
             }
-            // STUN 属性按 4 字节对齐填充
-            let paddedLen = (attrLen + 3) & ~3
-            pos = valStart + paddedLen
+            guard sent == req.count else { continue }
+
+            var buf = [UInt8](repeating: 0, count: 548)
+            let n = recv(sock, &buf, buf.count, 0)
+            let t1 = DispatchTime.now().uptimeNanoseconds
+            guard n >= 20, buf[0] == 0x01, buf[1] == 0x01, Array(buf[8..<20]) == txID else {
+                continue
+            }
+
+            let rtt = Double(t1 - t0) / 1_000_000.0
+            let msgLen = Int(UInt16(buf[2]) << 8 | UInt16(buf[3]))
+            let endIdx = min(n, 20 + msgLen)
+
+            var pos = 20
+            var fallbackMappedIP: String? = nil
+            while pos + 4 <= endIdx {
+                let attrType = UInt16(buf[pos]) << 8 | UInt16(buf[pos + 1])
+                let attrLen = Int(UInt16(buf[pos + 2]) << 8 | UInt16(buf[pos + 3]))
+                let valStart = pos + 4
+                guard valStart + attrLen <= endIdx else { break }
+
+                if (attrType == 0x0020 || attrType == 0x0022) && attrLen >= 8 && buf[valStart + 1] == 0x01 {
+                    let b0 = buf[valStart + 4] ^ cookie[0]
+                    let b1 = buf[valStart + 5] ^ cookie[1]
+                    let b2 = buf[valStart + 6] ^ cookie[2]
+                    let b3 = buf[valStart + 7] ^ cookie[3]
+                    return ("\(b0).\(b1).\(b2).\(b3)", rtt)
+                } else if attrType == 0x0001 && attrLen >= 8 && buf[valStart + 1] == 0x01 {
+                    fallbackMappedIP = "\(buf[valStart + 4]).\(buf[valStart + 5]).\(buf[valStart + 6]).\(buf[valStart + 7])"
+                }
+                let paddedLen = (attrLen + 3) & ~3
+                pos = valStart + paddedLen
+            }
+            if let hit = fallbackMappedIP {
+                return (hit, rtt)
+            }
         }
-        return (fallbackMappedIP, fallbackMappedIP != nil ? rtt : nil)
+        return (nil, nil)
     }
 }
 
@@ -1254,6 +1421,7 @@ private final class WebKitICECollector: NSObject, WKScriptMessageHandler {
         await withCheckedContinuation { cont in
             self.continuation = cont
             let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
             let uc = WKUserContentController()
             uc.add(self, name: "iceCallback")
             config.userContentController = uc
@@ -1267,8 +1435,10 @@ private final class WebKitICECollector: NSObject, WKScriptMessageHandler {
               try {
                 const pc = new RTCPeerConnection({
                   iceServers: [
-                    { urls: "stun:stun.cloudflare.com:3478" },
-                    { urls: "stun:stun.l.google.com:19302" }
+                    { urls: "stun:162.159.207.0:3478" },
+                    { urls: "stun:stun.l.google.com:19302" },
+                    { urls: "stun:stun.miwifi.com:3478" },
+                    { urls: "stun:stun.chat.bilibili.com:3478" }
                   ]
                 });
                 pc.createDataChannel("nm");
@@ -1284,7 +1454,7 @@ private final class WebKitICECollector: NSObject, WKScriptMessageHandler {
                 setTimeout(() => {
                   try { pc.close(); } catch (_) {}
                   window.webkit.messageHandlers.iceCallback.postMessage("__DONE__");
-                }, 2200);
+                }, 2800);
               } catch (err) {
                 window.webkit.messageHandlers.iceCallback.postMessage("__DONE__");
               }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// A1 本地规则洞察引擎（零联网，覆盖 7 日对比、头号上传 App、夜间上传、无人值守上传、新出现上传 App、局域网大流量）
+/// A1 本地规则洞察引擎（零联网，覆盖上下行双维 7 日对比、主要下载/上传 App、手机热点敏感守护、夜间/空闲静默流量、新增上传 App 与局域网分流说明）
 enum InsightsEngine {
     static func evaluate(
         today: TrafficBucket,
@@ -8,9 +8,13 @@ enum InsightsEngine {
         topRealApps: [AppUsageRow],
         allTodayApps: [AppUsageRow],
         prior7DaysAvgWanUp: UInt64,
+        prior7DaysAvgWanDown: UInt64 = 0,
         prior7DaysActiveDays: Int,
         prior7DaysKnownUploadApps: Set<String>,
-        todayEventsCount: Int
+        todayEventsCount: Int,
+        isHotspotActive: Bool = false,
+        sessionUpBytes: UInt64 = 0,
+        sessionDownBytes: UInt64 = 0
     ) -> DailyInsightSummary {
         var overallLevel: InsightLevel = .normal
         var items: [InsightDetailItem] = []
@@ -23,37 +27,63 @@ enum InsightsEngine {
             }
         }
 
-        // 1. 与过去 7 天日均对比
+        // 0. 手机热点上下行敏感守护（出门连热点时下载往往比上传更快耗尽流量包）
+        let hotspotTotal = sessionUpBytes &+ sessionDownBytes
+        if isHotspotActive && hotspotTotal >= 150_000_000 {
+            let hotLvl: InsightLevel = hotspotTotal >= 1_000_000_000 ? .anomaly : .notice
+            elevate(hotLvl)
+            items.append(InsightDetailItem(
+                level: hotLvl,
+                icon: "personalhotspot",
+                title: "正在使用手机热点 · 本次已消耗 \(Fmt.bytes(hotspotTotal))",
+                detail: "本次热点连接已下载 \(Fmt.bytes(sessionDownBytes))、上传 \(Fmt.bytes(sessionUpBytes))，建议留意后台系统更新、视频预加载与云盘同步。"
+            ))
+        }
+
+        // 1. 与过去 7 天上下行日均对比
         var baseRuleLevel: InsightLevel = .normal
-        var levelWord = "处于正常范围"
-        if prior7DaysActiveDays > 0 && prior7DaysAvgWanUp > 1_000_000 {
-            let ratio = Double(today.wanUp) / Double(prior7DaysAvgWanUp)
-            if ratio >= 3.0 && today.wanUp >= 500_000_000 {
+        var levelWord = "上下行处于正常范围"
+        if prior7DaysActiveDays > 0 && (prior7DaysAvgWanUp > 1_000_000 || prior7DaysAvgWanDown > 5_000_000) {
+            let upRatio = prior7DaysAvgWanUp > 1_000_000 ? (Double(today.wanUp) / Double(prior7DaysAvgWanUp)) : 1.0
+            let downRatio = prior7DaysAvgWanDown > 5_000_000 ? (Double(today.wanDown) / Double(prior7DaysAvgWanDown)) : 1.0
+
+            if upRatio >= 3.0 && today.wanUp >= 500_000_000 {
                 elevate(.anomaly)
                 baseRuleLevel = .anomaly
-                levelWord = String(format: "明显偏高（达近 7 日均值的 %.1f 倍）", ratio)
+                levelWord = String(format: "上传明显偏高（达近 7 日均值的 %.1f 倍）", upRatio)
                 items.append(InsightDetailItem(
                     level: .anomaly,
                     icon: "chart.line.uptrend.xyaxis",
-                    title: "显著高于近 7 日均值",
-                    detail: "今日已上传 \(Fmt.bytes(today.wanUp))，达近 \(prior7DaysActiveDays) 日均值（\(Fmt.bytes(prior7DaysAvgWanUp))）的 \(String(format: "%.1f", ratio)) 倍。"
+                    title: "上传显著高于近 7 日均值",
+                    detail: "今日已上传 \(Fmt.bytes(today.wanUp))，达近 \(prior7DaysActiveDays) 日均值（\(Fmt.bytes(prior7DaysAvgWanUp))）的 \(String(format: "%.1f", upRatio)) 倍。"
                 ))
-            } else if ratio >= 1.8 && today.wanUp >= 200_000_000 {
+            } else if upRatio >= 1.8 && today.wanUp >= 200_000_000 {
                 elevate(.notice)
                 baseRuleLevel = .notice
-                levelWord = String(format: "高于日常水平（近 7 日均值的 %.1f 倍）", ratio)
+                levelWord = String(format: "上传高于日常水平（近 7 日均值的 %.1f 倍）", upRatio)
                 items.append(InsightDetailItem(
                     level: .notice,
                     icon: "chart.bar.xaxis",
-                    title: "高于近 7 日均值",
+                    title: "上传高于近 7 日均值",
                     detail: "今日已上传 \(Fmt.bytes(today.wanUp))，近 \(prior7DaysActiveDays) 日均值为 \(Fmt.bytes(prior7DaysAvgWanUp))。"
                 ))
+            } else if downRatio >= 2.5 && today.wanDown >= 5_000_000_000 {
+                elevate(.notice)
+                baseRuleLevel = .notice
+                levelWord = String(format: "大体积下载较活跃（近 7 日均值的 %.1f 倍）", downRatio)
+                items.append(InsightDetailItem(
+                    level: .notice,
+                    icon: "arrow.down.circle.fill",
+                    title: "今日下载量显著高于日常",
+                    detail: "今日已下载 \(Fmt.bytes(today.wanDown))，为近 \(prior7DaysActiveDays) 日均值（\(Fmt.bytes(prior7DaysAvgWanDown))）的 \(String(format: "%.1f", downRatio)) 倍。"
+                ))
             } else {
+                let downAvgText = prior7DaysAvgWanDown > 0 ? "、下载 \(Fmt.bytes(prior7DaysAvgWanDown))" : ""
                 items.append(InsightDetailItem(
                     level: .normal,
                     icon: "checkmark.circle",
                     title: "符合近 7 日日常水平",
-                    detail: "近 \(prior7DaysActiveDays) 日平均上传 \(Fmt.bytes(prior7DaysAvgWanUp))，今日流量平稳。"
+                    detail: "近 \(prior7DaysActiveDays) 日日均上传 \(Fmt.bytes(prior7DaysAvgWanUp))\(downAvgText)，今日上下行流量平稳。"
                 ))
             }
         } else {
@@ -65,26 +95,46 @@ enum InsightsEngine {
                 elevate(.notice)
                 baseRuleLevel = .notice
                 levelWord = "上传较活跃"
+            } else if today.wanDown >= 25_000_000_000 {
+                elevate(.notice)
+                baseRuleLevel = .notice
+                levelWord = "单日大体积下载较活跃"
             }
             items.append(InsightDetailItem(
                 level: .normal,
                 icon: "calendar.badge.clock",
-                title: "正在建立 7 日基准",
-                detail: "积累数日数据后，将自动对比近 7 日平均上传水平。"
+                title: "正在建立 7 日上下行基准",
+                detail: "积累数日数据后，将自动对比近 7 日平均下载与上传水平。"
             ))
         }
 
-        // 2. 主要上传 App 及其占比
-        var topAppPhrase = ""
+        // 2A. 主要下载 App 及其占比（补齐下行洞察）
+        var topDownPhrase = ""
+        if let topDownApp = allTodayApps.max(by: { $0.wanDown < $1.wanDown }),
+           topDownApp.wanDown >= 20_000_000,
+           today.wanDown > 0 {
+            let pct = min(100, Int(round(Double(topDownApp.wanDown) / Double(today.wanDown) * 100)))
+            let proxyTag = topDownApp.isProxiedEstimate ? "（经代理）" : ""
+            topDownPhrase = "下载主要由 \(topDownApp.displayName)\(proxyTag) 产生（\(Fmt.bytes(topDownApp.wanDown))，占 \(pct)%）。"
+            items.append(InsightDetailItem(
+                level: .normal,
+                icon: "arrow.down.app.fill",
+                title: "主要下载应用：\(topDownApp.displayName)\(proxyTag)",
+                detail: "今日已下载 \(Fmt.bytes(topDownApp.wanDown))，占互联网总下载量的 \(pct)%。"
+            ))
+        }
+
+        // 2B. 主要上传 App 及其占比
+        var topUpPhrase = ""
         if let topApp = topRealApps.first, topApp.wanUp > 0, today.wanUp > 0 {
             let pct = min(100, Int(round(Double(topApp.wanUp) / Double(today.wanUp) * 100)))
             let proxyTag = topApp.isProxiedEstimate ? "（经代理）" : ""
-            topAppPhrase = "主要由 \(topApp.displayName)\(proxyTag) 产生（\(Fmt.bytes(topApp.wanUp))，占 \(pct)%）。"
+            topUpPhrase = "上传主要由 \(topApp.displayName)\(proxyTag) 产生（\(Fmt.bytes(topApp.wanUp))，占 \(pct)%）。"
             items.append(InsightDetailItem(
                 level: .normal,
                 icon: "arrow.up.forward.app",
                 title: "主要上传应用：\(topApp.displayName)\(proxyTag)",
-                detail: "已上传 \(Fmt.bytes(topApp.wanUp))，占今日公网上传的 \(pct)%。"
+                detail: "今日已上传 \(Fmt.bytes(topApp.wanUp))，占互联网总上传量的 \(pct)%。"
             ))
         }
 
@@ -113,10 +163,10 @@ enum InsightsEngine {
             }
         }
 
-        // 4. 夜间上传（00:00 - 05:59）
-        let nightWanUp = todayHourly
-            .filter { (Int($0.hourLabel.prefix(2)) ?? 12) < 6 }
-            .reduce(UInt64(0)) { $0 &+ $1.bucket.wanUp }
+        // 4. 凌晨时段静默上传与静默大额下载（00:00 - 05:59）
+        let nightHours = todayHourly.filter { (Int($0.hourLabel.prefix(2)) ?? 12) < 6 }
+        let nightWanUp = nightHours.reduce(UInt64(0)) { $0 &+ $1.bucket.wanUp }
+        let nightWanDown = nightHours.reduce(UInt64(0)) { $0 &+ $1.bucket.wanDown }
         if nightWanUp >= 200_000_000 {
             let nightLvl: InsightLevel = nightWanUp >= 10_000_000_000 ? .anomaly : .notice
             elevate(nightLvl)
@@ -125,6 +175,15 @@ enum InsightsEngine {
                 icon: "sparkles",
                 title: "凌晨时段活跃上传",
                 detail: "00:00–06:00 累计上传 \(Fmt.bytes(nightWanUp))，可在「事件」中核对是否为定时备份。"
+            ))
+        }
+        if nightWanDown >= 1_000_000_000 {
+            elevate(.notice)
+            items.append(InsightDetailItem(
+                level: .notice,
+                icon: "icloud.and.arrow.down.fill",
+                title: "凌晨时段静默大额下载",
+                detail: "00:00–06:00 累计下载 \(Fmt.bytes(nightWanDown))，常见于 macOS 系统镜像预下载、游戏更新或本地模型权重拉取。"
             ))
         }
 
@@ -152,12 +211,12 @@ enum InsightsEngine {
         var lanPhrase = ""
         let totalLan = today.lanUp &+ today.lanDown
         if totalLan >= 100_000_000 {
-            lanPhrase = "另有 \(Fmt.bytes(totalLan)) 局域网传输不计入宽带。"
+            lanPhrase = "另有 \(Fmt.bytes(totalLan)) 局域网内网传输已单独归类。"
             items.append(InsightDetailItem(
                 level: .normal,
                 icon: "wifi.router",
-                title: "局域网流量已自动排除",
-                detail: "今日内网传输共 \(Fmt.bytes(totalLan))（上传 \(Fmt.bytes(today.lanUp))），如文件共享与屏幕共享，不计入宽带账单。"
+                title: "局域网内网传输已自动分离",
+                detail: "今日内网传输共 \(Fmt.bytes(totalLan))（下载 \(Fmt.bytes(today.lanDown)) · 上传 \(Fmt.bytes(today.lanUp))），如 NAS 文件共享与隔空投送，不计入外网宽带。"
             ))
         }
 
@@ -175,14 +234,15 @@ enum InsightsEngine {
         }
         items.sort { rankOrder($0.level) < rankOrder($1.level) }
 
-        // 确保首句语气与最终三级结论状态严格一致
         let effectiveLevelWord: String
         switch overallLevel {
         case .normal:
-            effectiveLevelWord = "处于正常范围"
+            effectiveLevelWord = "上下行处于正常范围"
         case .notice:
-            if baseRuleLevel == .normal {
-                effectiveLevelWord = "流量平稳，含后台空闲上传"
+            if isHotspotActive && hotspotTotal >= 150_000_000 {
+                effectiveLevelWord = "当前处于手机热点，请留意消耗"
+            } else if baseRuleLevel == .normal {
+                effectiveLevelWord = "流量平稳，含后台静默活动"
             } else {
                 effectiveLevelWord = levelWord
             }
@@ -191,17 +251,18 @@ enum InsightsEngine {
                 if today.idleWanUp >= 500_000_000 {
                     effectiveLevelWord = "空闲时段上传偏高，建议核查"
                 } else {
-                    effectiveLevelWord = "上传量明显偏高，建议核查"
+                    effectiveLevelWord = "流量波动明显偏高，建议核查"
                 }
             } else {
                 effectiveLevelWord = levelWord
             }
         }
 
-        // 组装一句人话总结
-        let baseSentence = "今日公网上传 \(Fmt.bytes(today.wanUp))，\(effectiveLevelWord)。"
+        // 组装一句兼顾「下载 + 上传」的清晰总结
+        let baseSentence = "今日互联网下载 \(Fmt.bytes(today.wanDown))、上传 \(Fmt.bytes(today.wanUp))，\(effectiveLevelWord)。"
+        let dominantAppPhrase = today.wanDown >= today.wanUp * 2 && !topDownPhrase.isEmpty ? topDownPhrase : topUpPhrase
         let tailPart = !idlePhrase.isEmpty ? idlePhrase : lanPhrase
-        let headline = [baseSentence, topAppPhrase, tailPart]
+        let headline = [baseSentence, dominantAppPhrase, tailPart]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
 
@@ -209,6 +270,7 @@ enum InsightsEngine {
             level: overallLevel,
             headline: headline,
             avg7DayWanUp: prior7DaysAvgWanUp,
+            avg7DayWanDown: prior7DaysAvgWanDown,
             items: items
         )
     }

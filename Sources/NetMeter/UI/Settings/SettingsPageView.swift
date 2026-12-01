@@ -53,7 +53,7 @@ struct SettingsPageView: View {
             Divider()
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: DS.Space.md) {
+                VStack(alignment: .leading, spacing: DS.Space.md) {
                     if let banner = statusBannerMessage {
                         HStack(spacing: DS.Space.xs) {
                             Image(systemName: "checkmark.circle.fill")
@@ -108,10 +108,14 @@ struct SettingsPageView: View {
         .alert("确认清除所有历史流量数据？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认清除", role: .destructive) {
-                appState.collector.resetAllDataAsync {
+                appState.collector.resetAllDataAsync { ok in
                     appState.refreshAggregatedStatsAsync()
-                    statusBannerMessage = "已清空所有统计数据，从当前时刻重新开始累计。"
-                    lastExportedURL = nil
+                    if ok {
+                        statusBannerMessage = "已清空所有统计数据，从当前时刻重新开始累计。"
+                        lastExportedURL = nil
+                    } else {
+                        statusBannerMessage = "清空数据时数据库繁忙或写入失败，请稍后重试。"
+                    }
                 }
             }
         } message: {
@@ -442,9 +446,14 @@ struct SettingsPageView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("全局快捷键唤出菜单栏弹窗")
                             .font(DS.Typography.bodyMedium)
-                        Text("主窗口内支持 ⌘1…⌘7 切换页面、⌘F 筛选列表、⌘K 唤出命令面板")
+                        Text("主窗口内支持 ⌘1…⌘0 切换页面、⌘, 打开设置、⌘F 筛选列表、⌘K 唤出命令面板")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
+                        if appState.settings.globalHotKeyEnabled && GlobalHotKeyManager.shared.registrationFailed {
+                            Text("当前组合键可能与其他应用冲突，建议在右侧菜单更换为其他快捷键预设。")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(DS.Colors.statusNotice)
+                        }
                     }
                     Spacer()
                     if appState.settings.globalHotKeyEnabled {
@@ -616,14 +625,14 @@ struct SettingsPageView: View {
         let cycleRange = TimeBucket.billingCycleRange(startDay: appState.settings.billingStartDay)
         return settingsSectionCard(title: "计费周期与配额", icon: "creditcard.fill", subtitle: "与家庭宽带账单周期对齐（十进制 1 GB = 10⁹ 字节，按所选网络位置统计）") {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
-                settingRow(label: "计费周期起始日（每月 1–28 日）") {
+                settingRow(label: "计费周期起始日（每月 1–31 日，月底自动对齐）") {
                     HStack(spacing: DS.Space.xs) {
                         Picker("", selection: $appState.settings.billingStartDay) {
-                            ForEach(1...28, id: \.self) { day in
-                                Text("每月 \(day) 日").tag(day)
+                            ForEach(1...31, id: \.self) { day in
+                                Text(day >= 29 ? "每月 \(day) 日（月末对齐）" : "每月 \(day) 日").tag(day)
                             }
                         }
-                        .frame(width: 135)
+                        .frame(width: 168)
 
                         Text(verbatim: "当前周期: \(Fmt.shortDateFormatter.string(from: cycleRange.start)) – \(Fmt.shortDateFormatter.string(from: cycleRange.end.addingTimeInterval(-1)))")
                             .font(DS.Typography.secondary)
@@ -652,9 +661,19 @@ struct SettingsPageView: View {
         text: Binding<String>,
         onCommitValue: @escaping (Double?) -> Void
     ) -> some View {
-        HStack {
-            Text(verbatim: label)
-                .font(DS.Typography.body)
+        let trimmed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isInvalid = !trimmed.isEmpty && ((Double(trimmed) ?? -1) <= 0)
+
+        return HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: label)
+                    .font(DS.Typography.body)
+                if isInvalid {
+                    Text("请输入大于 0 的数字（留空表示不限制）")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(DS.Colors.statusAnomaly)
+                }
+            }
             Spacer()
             HStack(spacing: 6) {
                 TextField(placeholder, text: text)
@@ -662,10 +681,10 @@ struct SettingsPageView: View {
                     .font(DS.Typography.monoSmall)
                     .frame(width: 205)
                     .onChange(of: text.wrappedValue) { _, newStr in
-                        let trimmed = newStr.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.isEmpty {
+                        let t = newStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if t.isEmpty {
                             onCommitValue(nil)
-                        } else if let v = Double(trimmed), v > 0 {
+                        } else if let v = Double(t), v > 0 {
                             onCommitValue(v)
                         }
                     }
@@ -683,17 +702,44 @@ struct SettingsPageView: View {
     // MARK: - 4. A7 按网络位置分开统计管理
 
     private var locationsCard: some View {
-        settingsSectionCard(title: "网络环境识别与账单归属", icon: "location.fill.viewfinder", subtitle: "按路由器网关与 Wi‑Fi 名称自动区分家庭、办公或个人热点，可自由选择哪些网络计入宽带对账") {
+        settingsSectionCard(
+            title: "网络环境识别与固定宽带归类",
+            icon: "location.fill.viewfinder",
+            subtitle: "底层根据「路由器硬件网关 MAC 地址 + iPhone 172.20.10.* 热点网段」精准区分家里、公司与手机热点（无需定位权限也不会混算）"
+        ) {
             VStack(alignment: .leading, spacing: DS.Space.xs) {
-                if appState.knownLocations.isEmpty {
+                HStack(spacing: DS.Space.sm) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DS.Colors.download)
+                    Text("识别原理：每台路由器都有唯一的硬件 MAC 地址。即使 macOS 默认隐藏了 Wi‑Fi 名称 (SSID)，换到公司或咖啡厅也会按网关 MAC 自动建出新条目；您可直接把常驻路由器改名为「家里」「公司」，或开启定位权限自动读取真实 Wi‑Fi 名。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if let locPrefURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+                        Button("定位权限（读取 Wi‑Fi 名）…") {
+                            NSWorkspace.shared.open(locPrefURL)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
+                    }
+                }
+                .padding(8)
+                .background(DS.Colors.download.opacity(0.07), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                if appState.visibleLocations.isEmpty {
                     Text("正在识别当前网络环境…")
                         .font(DS.Typography.secondary)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(appState.knownLocations) { loc in
-                        let isCurrent = appState.activeLocation?.locationId == loc.locationId
+                    ForEach(appState.visibleLocations) { loc in
+                        let isCurrent = appState.activeLocation?.canonicalDisplayName == loc.canonicalDisplayName
+                        let mergedCount = appState.knownLocations.filter {
+                            !$0.isInternalGapBucket && $0.canonicalDisplayName == loc.canonicalDisplayName
+                        }.count
                         HStack(spacing: DS.Space.sm) {
-                            Image(systemName: isCurrent ? "checkmark.circle.fill" : "wifi.router")
+                            Image(systemName: isCurrent ? "checkmark.circle.fill" : (loc.includeInISP ? "wifi.router" : "personalhotspot"))
                                 .foregroundStyle(isCurrent ? DS.Colors.statusNormal : .secondary)
 
                             TextField("网络名称", text: Binding(
@@ -716,7 +762,7 @@ struct SettingsPageView: View {
                             .fixedSize()
 
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(verbatim: "\(loc.interfaceName)" + (loc.ssid.isEmpty ? "" : " · \(loc.ssid)"))
+                                Text(verbatim: "\(loc.interfaceName)" + (loc.ssid.isEmpty ? "" : " · \(loc.ssid)") + (mergedCount > 1 ? " · 已合并 \(mergedCount) 条记录" : ""))
                                     .font(DS.Typography.monoCaption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -730,12 +776,20 @@ struct SettingsPageView: View {
 
                             Spacer(minLength: 4)
 
-                            Toggle("计入宽带对账", isOn: Binding(
+                            Toggle("归为固定宽带", isOn: Binding(
                                 get: { loc.includeInISP },
                                 set: { newInclude in
                                     let currentName = locationDraftNames[loc.locationId] ?? loc.name
-                                    appState.db.updateLocation(locationId: loc.locationId, name: currentName, includeInISP: newInclude) {
-                                        appState.refreshAggregatedStatsAsync()
+                                    let siblings = appState.knownLocations.filter {
+                                        !$0.isInternalGapBucket && $0.canonicalDisplayName == loc.canonicalDisplayName
+                                    }
+                                    let targets = siblings.isEmpty ? [loc] : siblings
+                                    for item in targets {
+                                        appState.db.updateLocation(locationId: item.locationId, name: currentName, includeInISP: newInclude) {
+                                            if item.locationId == targets.last?.locationId {
+                                                appState.refreshAggregatedStatsAsync()
+                                            }
+                                        }
                                     }
                                 }
                             ))
@@ -755,9 +809,17 @@ struct SettingsPageView: View {
     private func commitLocationRename(_ loc: NetworkLocationRecord) {
         let trimmed = (locationDraftNames[loc.locationId] ?? loc.name).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        appState.db.updateLocation(locationId: loc.locationId, name: trimmed, includeInISP: loc.includeInISP) {
-            appState.refreshAggregatedStatsAsync()
-            statusBannerMessage = "已更新网络位置名称为「\(trimmed)」。"
+        let siblings = appState.knownLocations.filter {
+            !$0.isInternalGapBucket && $0.canonicalDisplayName == loc.canonicalDisplayName
+        }
+        let targets = siblings.isEmpty ? [loc] : siblings
+        for item in targets {
+            appState.db.updateLocation(locationId: item.locationId, name: trimmed, includeInISP: loc.includeInISP) {
+                if item.locationId == targets.last?.locationId {
+                    appState.refreshAggregatedStatsAsync()
+                    statusBannerMessage = "已更新网络环境名称为「\(trimmed)」。"
+                }
+            }
         }
     }
 
@@ -979,7 +1041,7 @@ struct SettingsPageView: View {
     // MARK: - 8. A6 对账报告与 CSV/JSON 数据管理
 
     private var dataAndReportCard: some View {
-        settingsSectionCard(title: "正式对账报告与数据存储", icon: "externaldrive.fill.badge.checkmark", subtitle: "支持生成标准 A4 PDF 对账报告及导出带 UTF-8 BOM 的 Excel/Numbers CSV 与 JSON") {
+        settingsSectionCard(title: "流量统计报告与数据存储", icon: "externaldrive.fill.badge.checkmark", subtitle: "支持生成标准 A4 PDF 流量报告及导出带 UTF-8 BOM 的 Excel/Numbers CSV 与 JSON") {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
                 HStack(spacing: DS.Space.xs) {
                     Button {
@@ -990,10 +1052,15 @@ struct SettingsPageView: View {
                     .buttonStyle(.borderedProminent)
 
                     Button {
-                        TrafficExporter.saveWithPanelAsync(format: .dailySummaryCSV, appState: appState) { url in
-                            if let url {
+                        TrafficExporter.saveWithPanelAsync(format: .dailySummaryCSV, appState: appState) { outcome in
+                            switch outcome {
+                            case .saved(let url):
                                 lastExportedURL = url
                                 statusBannerMessage = "已导出按日汇总 CSV：\(url.lastPathComponent)"
+                            case .failed(let err):
+                                statusBannerMessage = "导出按日汇总 CSV 失败：\(err)"
+                            case .cancelled:
+                                break
                             }
                         }
                     } label: {
@@ -1001,10 +1068,15 @@ struct SettingsPageView: View {
                     }
 
                     Button {
-                        TrafficExporter.saveWithPanelAsync(format: .appDailyDetailCSV, appState: appState) { url in
-                            if let url {
+                        TrafficExporter.saveWithPanelAsync(format: .appDailyDetailCSV, appState: appState) { outcome in
+                            switch outcome {
+                            case .saved(let url):
                                 lastExportedURL = url
                                 statusBannerMessage = "已导出应用按日明细 CSV：\(url.lastPathComponent)"
+                            case .failed(let err):
+                                statusBannerMessage = "导出应用明细 CSV 失败：\(err)"
+                            case .cancelled:
+                                break
                             }
                         }
                     } label: {
@@ -1012,10 +1084,15 @@ struct SettingsPageView: View {
                     }
 
                     Button {
-                        TrafficExporter.saveWithPanelAsync(format: .fullJSON, appState: appState) { url in
-                            if let url {
+                        TrafficExporter.saveWithPanelAsync(format: .fullJSON, appState: appState) { outcome in
+                            switch outcome {
+                            case .saved(let url):
                                 lastExportedURL = url
                                 statusBannerMessage = "已导出完整 JSON：\(url.lastPathComponent)"
+                            case .failed(let err):
+                                statusBannerMessage = "导出 JSON 失败：\(err)"
+                            case .cancelled:
+                                break
                             }
                         }
                     } label: {
@@ -1055,7 +1132,7 @@ struct SettingsPageView: View {
 
     private var aboutCard: some View {
         let sortedIfaces = appState.cumulative64.keys.sorted()
-        return settingsSectionCard(title: "关于 NetMeter 与统计口径", icon: "info.circle.fill", subtitle: "版本 3.0.0 · 原生轻量、数据仅存于本机的网络监控与宽带对账工具") {
+        return settingsSectionCard(title: "关于 NetMeter 与统计口径", icon: "info.circle.fill", subtitle: "版本 3.5.0 · 原生轻量、数据仅存于本机的全能流量监控与 AI 网络护航工具") {
             VStack(alignment: .leading, spacing: DS.Space.xs) {
                 Text("• 公网流量：访问外部互联网的真实连接流量合计；经本地代理（Clash / Mihomo / Surge 等）中转的应用流量按活跃比例归因展示，不重复计入总计。")
                     .font(DS.Typography.secondary)

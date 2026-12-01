@@ -63,15 +63,56 @@ final class InterfaceSampler: @unchecked Sendable {
 
     func sample() -> InterfaceSampleResult {
         let now = Date()
+        let dt = max(0.05, now.timeIntervalSince(lastSampleDate))
         bootTime = Counters.bootTime()
         let cur = Counters.countedInterfaces()
+
+        // 若距离上次采样超过 15s（如系统休眠苏醒或长挂起）或检测到 32 位计数回退，立即读取 64 位 netstat 核验真实增量
+        let hasCounterDrop = cur.contains { name, stat in
+            guard let prev = prevSysctl[name] else { return false }
+            return stat.ibytes < prev.ibytes || stat.obytes < prev.obytes
+        }
+        let shouldVerifyWith64Bit = (hasSampledOnce && dt > 15.0) || hasCounterDrop || (ticksSinceNetstatSync + 1 >= 60)
+        let truth64: [String: IfStat]? = shouldVerifyWith64Bit
+            ? Counters.netstat().filter { Counters.isCounted($0.key) }
+            : nil
+        if shouldVerifyWith64Bit {
+            ticksSinceNetstatSync = 0
+        } else {
+            ticksSinceNetstatSync += 1
+        }
 
         var dUp: UInt64 = 0
         var dDown: UInt64 = 0
         for (name, stat) in cur {
             let prev = prevSysctl[name] ?? stat
-            let di = Counters.delta(stat.ibytes, prev.ibytes)
-            let dout = Counters.delta(stat.obytes, prev.obytes)
+            var di = Counters.delta(stat.ibytes, prev.ibytes, dt: dt)
+            var dout = Counters.delta(stat.obytes, prev.obytes, dt: dt)
+
+            if let t = truth64?[name], let oldCum = cumulative64[name] {
+                // 若存在真实 64 位计数且采样出现跨休眠/回绕/重置争议，以 64 位单调差额为准
+                if hasCounterDrop || dt > 15.0 {
+                    let tolIn = max(UInt64(64 * 1024), oldCum.ibytes / 1000)
+                    if t.ibytes >= oldCum.ibytes {
+                        di = t.ibytes - oldCum.ibytes
+                    } else if oldCum.ibytes - t.ibytes <= tolIn {
+                        di = 0
+                    } else {
+                        // 网卡真实重置归零
+                        di = t.ibytes
+                    }
+
+                    let tolOut = max(UInt64(64 * 1024), oldCum.obytes / 1000)
+                    if t.obytes >= oldCum.obytes {
+                        dout = t.obytes - oldCum.obytes
+                    } else if oldCum.obytes - t.obytes <= tolOut {
+                        dout = 0
+                    } else {
+                        dout = t.obytes
+                    }
+                }
+            }
+
             dDown &+= di
             dUp &+= dout
             let oldCum = cumulative64[name] ?? IfStat(ibytes: 0, obytes: 0)
@@ -79,11 +120,7 @@ final class InterfaceSampler: @unchecked Sendable {
         }
         prevSysctl = cur
 
-        // 每 60 次采样（约 2 分钟）与 netstat 64 位计数单调对齐（取 max 防止出现微小回退）
-        ticksSinceNetstatSync += 1
-        if ticksSinceNetstatSync >= 60 {
-            ticksSinceNetstatSync = 0
-            let truth = Counters.netstat().filter { Counters.isCounted($0.key) }
+        if let truth = truth64, !truth.isEmpty {
             for (name, t) in truth {
                 let old = cumulative64[name] ?? IfStat(ibytes: 0, obytes: 0)
                 let tolIn = max(UInt64(64 * 1024), old.ibytes / 1000)
@@ -94,10 +131,9 @@ final class InterfaceSampler: @unchecked Sendable {
             }
         }
 
-        let dt = now.timeIntervalSince(lastSampleDate)
         var upRate = 0.0
         var downRate = 0.0
-        if hasSampledOnce && dt >= 0.15 {
+        if hasSampledOnce && dt >= 0.15 && dt <= 15.0 {
             upRate = Double(dUp) / dt
             downRate = Double(dDown) / dt
         }
@@ -113,6 +149,12 @@ final class InterfaceSampler: @unchecked Sendable {
             cumulative64: cumulative64,
             bootTime: bootTime
         )
+    }
+
+    /// 系统唤醒后立即同步 64 位网卡基线，并将唤醒期间的真实增量安全返回
+    func reconcileAfterWake() -> InterfaceSampleResult {
+        lastSampleDate = Date.distantPast
+        return sample()
     }
 
     var ifLastDictionary: [String: [UInt64]] {

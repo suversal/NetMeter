@@ -184,15 +184,17 @@ struct NetworkLocationRecord: Identifiable, Equatable, Codable, Sendable {
     var lastSeenTs: Int
 }
 
-/// 顶部位置切换器过滤模式
+/// 顶部网络环境切换器过滤模式（支持按固定宽带/手机热点/全部网络或合并后的单一场景筛选）
 enum LocationFilterSelection: Hashable, Equatable, Sendable {
-    case ispCountedOnly         // 默认：所有标记「计入运营商对账」的位置（如家里）
-    case allLocations           // 全部位置合计
-    case single(String)         // 单个特定 locationId
+    case ispCountedOnly         // 仅固定宽带（自动排除手机热点与停机补算项）
+    case hotspotOnly            // 仅手机热点（单独统计出门热点消耗）
+    case allLocations           // 全部网络合计
+    case single(String)         // 单个特定网络环境（自动合并同名历史拆分记录）
 
     var storageKey: String {
         switch self {
         case .ispCountedOnly: return "__ISP__"
+        case .hotspotOnly: return "__HOTSPOT__"
         case .allLocations: return "__ALL__"
         case .single(let id): return id
         }
@@ -201,9 +203,25 @@ enum LocationFilterSelection: Hashable, Equatable, Sendable {
     static func fromStorageKey(_ key: String) -> LocationFilterSelection {
         switch key {
         case "__ALL__": return .allLocations
+        case "__HOTSPOT__": return .hotspotOnly
         case "__ISP__", "": return .ispCountedOnly
         default: return .single(key)
         }
+    }
+}
+
+extension NetworkLocationRecord {
+    /// 统一全角/半角括号与空白，用于合并同一网络因网关 ARP/SSID 授权先后产生的同名重复记录
+    var canonicalDisplayName: String {
+        name.replacingOccurrences(of: "（", with: "(")
+            .replacingOccurrences(of: "）", with: ")")
+            .replacingOccurrences(of: " (", with: "(")
+            .replacingOccurrences(of: "(", with: " (")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isInternalGapBucket: Bool {
+        locationId == "loc_unattributed_gap" || locationId == "loc_offline"
     }
 }
 
@@ -220,6 +238,7 @@ struct DailyInsightSummary: Equatable, Sendable {
     var level: InsightLevel = .normal
     var headline: String = "正在分析今日流量…"
     var avg7DayWanUp: UInt64 = 0
+    var avg7DayWanDown: UInt64 = 0
     var items: [InsightDetailItem] = []
 }
 
@@ -320,6 +339,7 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
     case destinations = "去向"
     case events = "事件"
     case history = "历史"
+    case aiGuard = "AI 护航"
     case ipAudit = "IP 体检"
     case networkControl = "网络控制"
     case toolbox = "工具箱"
@@ -332,7 +352,7 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .overview, .connections: return .monitor
         case .apps, .destinations, .events, .history: return .analyze
-        case .ipAudit, .networkControl, .toolbox: return .control
+        case .aiGuard, .ipAudit, .networkControl, .toolbox: return .control
         case .report, .settings: return .misc
         }
     }
@@ -345,6 +365,7 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
         case .destinations: return "globe.asia.australia"
         case .events: return "bolt.horizontal.circle"
         case .history: return "chart.bar.xaxis"
+        case .aiGuard: return "brain.head.profile"
         case .ipAudit: return "shield.lefthalf.filled.badge.checkmark"
         case .networkControl: return "slider.horizontal.3"
         case .toolbox: return "wrench.and.screwdriver"
@@ -361,11 +382,12 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
         case .destinations: return "4"
         case .events: return "5"
         case .history: return "6"
-        case .ipAudit: return "7"
-        case .networkControl: return "8"
-        case .toolbox: return "9"
+        case .aiGuard: return "7"
+        case .ipAudit: return "8"
+        case .networkControl: return "9"
+        case .toolbox: return "t"
         case .report: return "0"
-        case .settings: return nil
+        case .settings: return ","
         }
     }
 }

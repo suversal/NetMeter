@@ -18,14 +18,51 @@ struct NetworkSummary: Equatable, Sendable {
 }
 
 enum NetworkInfoReader {
+    static func primaryPhysicalInterface() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "NetMeter.PrimaryIface" as CFString, nil, nil) else {
+            return nil
+        }
+        for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
+            if let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+               let iface = dict["PrimaryInterface"] as? String,
+               Counters.isCounted(iface) {
+                return iface
+            }
+        }
+        return nil
+    }
+
+    static func isWiFiInterface(_ bsdName: String, hwPorts: [String: String]? = nil) -> Bool {
+        let map = hwPorts ?? hardwarePortMap()
+        let rawPort = (map[bsdName] ?? "").replacingOccurrences(of: "\u{2011}", with: "-")
+        if rawPort.localizedCaseInsensitiveContains("wi-fi")
+            || rawPort.localizedCaseInsensitiveContains("wifi")
+            || rawPort.localizedCaseInsensitiveContains("airport")
+            || rawPort.contains("无线") {
+            return true
+        }
+        if let names = CWWiFiClient.shared().interfaceNames(), names.contains(bsdName) {
+            return true
+        }
+        if CWWiFiClient.shared().interface(withName: bsdName) != nil {
+            return true
+        }
+        return false
+    }
+
     static func current() -> NetworkSummary {
         let addrs = activeIPv4Interfaces()
         let hwPorts = hardwarePortMap()
+        let primaryIface = primaryPhysicalInterface()
 
-        // 优先找拥有非回环私有/公网 IPv4 地址的物理网卡（en0, en1...）
+        // 优先匹配系统主路由物理网卡（PrimaryInterface），其次按 en0, en1... 稳定回退
         let preferred = addrs.sorted { a, b in
-            if a.name == "en0" { return true }
-            if b.name == "en0" { return false }
+            if let p = primaryIface {
+                if a.name == p && b.name != p { return true }
+                if b.name == p && a.name != p { return false }
+            }
+            if a.name == "en0" && b.name != "en0" { return true }
+            if b.name == "en0" && a.name != "en0" { return false }
             return a.name < b.name
         }.first
 
@@ -33,10 +70,9 @@ enum NetworkInfoReader {
             return NetworkSummary(networkTitle: "未连接网络", interfaceName: "—", localIP: "—", isWiFi: false)
         }
 
-        let portType = hwPorts[active.name] ?? ""
-        let isWiFi = portType.localizedCaseInsensitiveContains("Wi-Fi")
-            || portType.localizedCaseInsensitiveContains("AirPort")
-            || CWWiFiClient.shared().interface(withName: active.name) != nil
+        let portType = (hwPorts[active.name] ?? "").replacingOccurrences(of: "\u{2011}", with: "-")
+        let isWiFi = isWiFiInterface(active.name, hwPorts: hwPorts)
+            || (active.name == "en0" && active.ip.hasPrefix("172.20.10."))
 
         var title = "以太网"
         if isWiFi {
@@ -45,7 +81,7 @@ enum NetworkInfoReader {
             } else {
                 title = "Wi-Fi"
             }
-        } else if portType.localizedCaseInsensitiveContains("Thunderbolt") {
+        } else if portType.localizedCaseInsensitiveContains("Thunderbolt") || portType.contains("雷雳") {
             title = "雷雳以太网"
         } else if active.name.hasPrefix("pdp_ip") {
             title = "蜂窝移动网络"

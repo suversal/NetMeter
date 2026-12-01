@@ -288,7 +288,7 @@ struct DestinationsPageView: View {
         .onChange(of: customStart) { _, _ in if appState.sharedTimeRange == .custom { reloadDestinations(flushFirst: false) } }
         .onChange(of: customEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadDestinations(flushFirst: false) } }
         .onChange(of: appState.dbFlushGeneration) { _, _ in
-            if appState.sharedTimeRange == .today || appState.sharedTimeRange == .last7Days {
+            if appState.sharedTimeRange != .yesterday {
                 reloadDestinations(flushFirst: false)
             }
         }
@@ -631,6 +631,17 @@ struct DestinationsPageView: View {
                                     .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
                             }
                             DSServiceBadge(name: dest.serviceName, isProxiedNode: dest.isProxiedNode)
+                            Spacer(minLength: 2)
+                            Button {
+                                appState.inspectTargetInIPAudit(cleanDestKey)
+                            } label: {
+                                Label("IP深查", systemImage: "bolt.shield")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .fixedSize()
+                            .dsTooltip("在 IP 体检中心深查该目标的真伪家宽、BGP 上游线路与黑名单信誉", id: "dest_deep_ip_audit")
                         }
                     }
 

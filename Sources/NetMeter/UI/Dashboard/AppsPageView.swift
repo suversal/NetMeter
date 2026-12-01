@@ -7,6 +7,13 @@ struct AppsPageView: View {
     @ObservedObject var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
 
+    private enum AppListMode: String, CaseIterable, Identifiable {
+        case mergedRealApps = "真实应用"
+        case proxyHierarchy = "代理层级"
+        var id: String { rawValue }
+    }
+
+    @State private var listMode: AppListMode = .mergedRealApps
     @State private var selectedCategoryFilter: AppCategory? = nil
     @State private var customStart: Date = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
     @State private var customEnd: Date = Date()
@@ -74,15 +81,19 @@ struct AppsPageView: View {
         guard !items.isEmpty else { return [] }
 
         var children: [AppUsageRow] = items.map { attr in
-            let cat = AppCategoryCatalog.classify(
-                process: attr.appProcess,
-                displayName: attr.displayName,
-                bundleId: attr.bundleId,
-                overrides: appState.settings.appCategoryOverrides
-            )
+            let isDirectSelf = (attr.appProcess == "__proxy_direct__")
+            let disp = isDirectSelf ? "代理自身直连" : attr.displayName
+            let cat: AppCategory = isDirectSelf
+                ? .proxyVPN
+                : AppCategoryCatalog.classify(
+                    process: attr.appProcess,
+                    displayName: disp,
+                    bundleId: attr.bundleId,
+                    overrides: appState.settings.appCategoryOverrides
+                )
             return AppUsageRow(
                 process: attr.appProcess,
-                displayName: attr.displayName,
+                displayName: disp,
                 bundleId: attr.bundleId,
                 path: attr.path,
                 category: cat,
@@ -92,7 +103,7 @@ struct AppsPageView: View {
                 lanDown: 0,
                 idleWanUp: attr.estIdleWanUp,
                 trendSparkline: [],
-                isProxiedEstimate: true,
+                isProxiedEstimate: !isDirectSelf,
                 parentProxyProcess: proxyProc
             )
         }
@@ -123,6 +134,32 @@ struct AppsPageView: View {
 
     private func recomputeDisplayedRows() {
         let q = appState.sharedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if listMode == .mergedRealApps {
+            proxyHasKidsSet = []
+            var list = ProxyAttributionEngine.merge(
+                rawProcs: allRows,
+                proxyAttrs: proxyAttrRows,
+                overrides: appState.settings.appCategoryOverrides
+            ).allActive
+
+            if let cat = selectedCategoryFilter {
+                list = list.filter { $0.category == cat }
+            }
+            if !q.isEmpty {
+                list = list.filter { row in
+                    row.displayName.lowercased().contains(q)
+                        || row.process.lowercased().contains(q)
+                        || row.bundleId.lowercased().contains(q)
+                        || row.memberProcesses.contains { $0.lowercased().contains(q) }
+                }
+            }
+            let sorted = list.sorted(using: sortOrder)
+            topLevelSortedRows = sorted
+            displayedRows = sorted
+            return
+        }
+
         var kidsByProxy: [String: [AppUsageRow]] = [:]
         var hasKids = Set<String>()
         for r in allRows where ProxyDetector.isProxyCore(r.process) {
@@ -245,6 +282,13 @@ struct AppsPageView: View {
         .onChange(of: appState.dashboardWindowWidth) { _, newW in
             showInspector = newW >= 1100
         }
+        .onChange(of: listMode) { _, _ in
+            recomputeDisplayedRows()
+            if selectedRowID == nil || !displayedRows.contains(where: { $0.id == selectedRowID }) {
+                selectedRowID = topLevelSortedRows.first?.id
+            }
+            reloadDetailSeries()
+        }
         .onChange(of: selectedCategoryFilter) { _, _ in recomputeDisplayedRows() }
         .onChange(of: expandedProxyProcesses) { _, _ in recomputeDisplayedRows() }
         .onChange(of: sortOrder) { _, _ in recomputeDisplayedRows() }
@@ -273,6 +317,18 @@ struct AppsPageView: View {
     }
 
     private func focusTargetProcess(_ proc: String) {
+        if listMode == .mergedRealApps {
+            let merged = ProxyAttributionEngine.merge(
+                rawProcs: allRows,
+                proxyAttrs: proxyAttrRows,
+                overrides: appState.settings.appCategoryOverrides
+            ).allActive
+            if let hit = merged.first(where: { $0.process == proc || $0.memberProcesses.contains(proc) || $0.displayName == proc }) {
+                selectedRowID = hit.id
+                if !showInspector { showInspector = true }
+                return
+            }
+        }
         if let hit = allRows.first(where: { $0.process == proc || $0.memberProcesses.contains(proc) || $0.displayName == proc }) {
             selectedRowID = hit.id
         } else if let attr = proxyAttrRows.first(where: { $0.appProcess == proc || $0.displayName == proc }) {
@@ -308,6 +364,16 @@ struct AppsPageView: View {
                         .frame(width: 18)
                 }
             )
+
+            DSSegmentedControl(
+                selection: $listMode,
+                options: AppListMode.allCases.map { DSSegmentedOption($0, $0.rawValue) },
+                height: 24,
+                fontSize: 10.5,
+                horizontalPadding: 7
+            )
+            .fixedSize()
+            .dsTooltip("切换「真实应用归并（与概览/流量报告一致）」或「代理内核树状展开」视图", id: "apps_view_mode", preferredEdge: .bottom)
 
             Text(verbatim: "\(topLevelSortedRows.count) 项")
                 .font(DS.Typography.secondary)
@@ -533,6 +599,16 @@ struct AppsPageView: View {
                         if appState.firstSeenUploadAppNames.contains(row.displayName) {
                             firstSeenBadge
                         }
+                        if listMode == .mergedRealApps && row.isProxiedEstimate {
+                            Text("含代理")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(DS.Colors.download)
+                                .lineLimit(1)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(DS.Colors.download.opacity(0.13), in: Capsule())
+                                .fixedSize()
+                        }
                     }
                     let subProc = row.memberProcesses.joined(separator: ", ")
                     if row.displayName != subProc {
@@ -566,19 +642,41 @@ struct AppsPageView: View {
                 .frame(height: 20)
                 .allowsHitTesting(false)
         } else {
-            Chart {
-                ForEach(Array(vals.enumerated()), id: \.offset) { idx, v in
-                    AreaMark(x: .value("i", idx), y: .value("v", max(0, v)))
-                        .interpolationMethod(.monotone)
-                        .foregroundStyle(DS.Colors.uploadAreaGradient)
-                    LineMark(x: .value("i", idx), y: .value("v", max(0, v)))
-                        .interpolationMethod(.monotone)
-                        .lineStyle(StrokeStyle(lineWidth: 1.4))
-                        .foregroundStyle(DS.Colors.upload)
+            let strokeColor = DS.Colors.upload
+            Canvas { ctx, size in
+                let maxVal = max(1.0, vals.max() ?? 1.0)
+                let n = vals.count
+                let w = size.width
+                let h = max(4.0, size.height - 3.0)
+                let topPad: CGFloat = 1.5
+                var pts: [CGPoint] = []
+                pts.reserveCapacity(n)
+                for (i, v) in vals.enumerated() {
+                    let x = n > 1 ? (w * CGFloat(i) / CGFloat(n - 1)) : (w * 0.5)
+                    let yNorm = CGFloat(min(1.0, max(0.0, v / maxVal)))
+                    let y = topPad + h * (1.0 - yNorm)
+                    pts.append(CGPoint(x: x, y: y))
                 }
+                guard let first = pts.first, let last = pts.last else { return }
+                var linePath = Path()
+                linePath.move(to: first)
+                for pt in pts.dropFirst() {
+                    linePath.addLine(to: pt)
+                }
+                var areaPath = linePath
+                areaPath.addLine(to: CGPoint(x: last.x, y: size.height))
+                areaPath.addLine(to: CGPoint(x: first.x, y: size.height))
+                areaPath.closeSubpath()
+                ctx.fill(
+                    areaPath,
+                    with: .linearGradient(
+                        Gradient(colors: [strokeColor.opacity(0.26), strokeColor.opacity(0.01)]),
+                        startPoint: CGPoint(x: 0, y: 0),
+                        endPoint: CGPoint(x: 0, y: size.height)
+                    )
+                )
+                ctx.stroke(linePath, with: .color(strokeColor), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
             }
-            .chartXAxis(.hidden)
-            .chartYAxis(.hidden)
             .frame(height: 20)
             .allowsHitTesting(false)
         }
@@ -757,7 +855,7 @@ struct AppsPageView: View {
                         }
                     }
 
-                    if !app.isProxyBreakdownChild {
+                    if !app.isUnattributedHistory && app.process != "__proxy_direct__" {
                         Divider()
 
                         VStack(alignment: .leading, spacing: DS.Space.xs) {
@@ -779,7 +877,8 @@ struct AppsPageView: View {
                                 ForEach(Array(detailSeries.enumerated()), id: \.offset) { idx, item in
                                     BarMark(
                                         x: .value("序号", idx),
-                                        y: .value("字节", Double(item.wanUp))
+                                        y: .value("字节", Double(item.wanUp)),
+                                        width: .fixed(3.5)
                                     )
                                     .foregroundStyle(DS.Colors.uploadGradient)
                                     .position(by: .value("类目", "公网↑"))
@@ -787,7 +886,8 @@ struct AppsPageView: View {
 
                                     BarMark(
                                         x: .value("序号", idx),
-                                        y: .value("字节", Double(item.wanDown))
+                                        y: .value("字节", Double(item.wanDown)),
+                                        width: .fixed(3.5)
                                     )
                                     .foregroundStyle(DS.Colors.downloadGradient)
                                     .position(by: .value("类目", "公网↓"))
@@ -831,6 +931,12 @@ struct AppsPageView: View {
                                             .fill(Color.clear)
                                             .contentShape(Rectangle())
                                             .onContinuousHover { phase in
+                                                if DSScrollActivityMonitor.shared.isLiveScrolling {
+                                                    if hoveredDetailIndex != nil {
+                                                        hoveredDetailIndex = nil
+                                                    }
+                                                    return
+                                                }
                                                 switch phase {
                                                 case .active(let loc):
                                                     if let plotFrame = proxy.plotFrame, !detailSeries.isEmpty {
@@ -1018,11 +1124,11 @@ struct AppsPageView: View {
     }
 
     private func reloadDetailSeries() {
-        guard let app = selectedRow, !app.isProxyBreakdownChild else {
+        guard let app = selectedRow, !app.isUnattributedHistory, app.process != "__proxy_direct__" else {
             detailSeries = []
             return
         }
-        let procs = app.memberProcesses
+        let procs = app.memberProcesses.isEmpty ? [app.process] : app.memberProcesses
         let range = activeRangeTimestamps
         let loc = appState.locationFilter
         appState.db.querySingleAppHourlyAsync(

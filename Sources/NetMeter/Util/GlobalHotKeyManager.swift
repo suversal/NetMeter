@@ -3,7 +3,7 @@ import Foundation
 
 /// A10 全局快捷键管理器（采用 macOS 原生 Carbon RegisterEventHotKey，无需辅助功能权限即可响应 ⌥⌘N）
 @MainActor
-final class GlobalHotKeyManager {
+final class GlobalHotKeyManager: ObservableObject {
     struct Preset: Identifiable, Equatable {
         var id: String { label }
         let label: String
@@ -20,6 +20,7 @@ final class GlobalHotKeyManager {
 
     static let shared = GlobalHotKeyManager()
 
+    @Published private(set) var registrationFailed: Bool = false
     var onHotKeyPressed: (() -> Void)?
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
@@ -30,7 +31,10 @@ final class GlobalHotKeyManager {
 
     func apply(enabled: Bool, keyCode: UInt32, modifiers: UInt32) {
         unregister()
-        guard enabled else { return }
+        guard enabled else {
+            registrationFailed = false
+            return
+        }
 
         let hotKeyID = EventHotKeyID(signature: OSType(0x4E4D5452), id: 1) // 'NMTR'
         var ref: EventHotKeyRef?
@@ -44,6 +48,9 @@ final class GlobalHotKeyManager {
         )
         if status == noErr {
             hotKeyRef = ref
+            registrationFailed = false
+        } else {
+            registrationFailed = true
         }
     }
 

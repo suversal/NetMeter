@@ -7,7 +7,6 @@ struct OverviewPageView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var realtimeMinutes: Int = 5
-    @State private var realtimeScope: RateScopeMode = .wanOnly
     @State private var hoveredHour: HourlyTrafficPoint?
     private let initialHoveredRatePoint: RatePoint?
     @State private var showAllInsightRules: Bool = false
@@ -276,16 +275,9 @@ struct OverviewPageView: View {
     private var kpiCardsRow: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: DS.Space.sm), count: 4), spacing: DS.Space.sm) {
             kpiSparklineCard(
-                title: "今日公网 ↑",
-                bytes: appState.todayBucket.wanUp,
-                subtitle: yesterdaySubtitle(today: appState.todayBucket.wanUp, yesterday: appState.yesterdaySamePeriodBucket.wanUp),
-                accent: DS.Colors.upload,
-                gradient: DS.Colors.uploadAreaGradient,
-                series: appState.todayHourlyPoints.map { Double($0.bucket.wanUp) }
-            )
-
-            kpiSparklineCard(
                 title: "今日公网 ↓",
+                hintText: "访问外部互联网产生的真实下载流量（已排除家庭内网 NAS / 隔空投送传输）。",
+                hintId: "ov_hint_wan_down",
                 bytes: appState.todayBucket.wanDown,
                 subtitle: yesterdaySubtitle(today: appState.todayBucket.wanDown, yesterday: appState.yesterdaySamePeriodBucket.wanDown),
                 accent: DS.Colors.download,
@@ -296,6 +288,21 @@ struct OverviewPageView: View {
             cycleUploadKpiCard
 
             idleUploadKpiCard
+
+            kpiSparklineCard(
+                title: "局域网传输 ↑↓",
+                hintText: "内网设备间（NAS、屏幕共享、AirDrop）流量免计宽带；「未归类」为停机补算差额与底层协议包头开销。",
+                hintId: "ov_hint_lan",
+                bytes: appState.todayBucket.lanUp &+ appState.todayBucket.lanDown,
+                subtitle: "内网免计费 · 未归类 ↑ \(Fmt.bytes(appState.todayBucket.unclassifiedUp))",
+                accent: DS.Colors.lan,
+                gradient: LinearGradient(
+                    colors: [DS.Colors.lan.opacity(0.28), DS.Colors.lan.opacity(0.02)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                series: appState.todayHourlyPoints.map { Double($0.bucket.lanUp &+ $0.bucket.lanDown) }
+            )
         }
     }
 
@@ -367,11 +374,15 @@ struct OverviewPageView: View {
 
         return DSCard(padding: DS.Space.md, hoverable: true) {
             VStack(alignment: .leading, spacing: DS.Space.xs) {
-                HStack {
+                HStack(spacing: 4) {
                     Text("空闲时段上传")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    DSInfoHint(
+                        text: "当键鼠无操作超过空闲阈值或 Mac 锁屏后产生的公网上传；偏高通常意味着云盘同步、P2P 保种或异常后台回传。",
+                        id: "ov_hint_idle_up"
+                    )
                     Spacer()
                     if appState.isUserIdle {
                         DSStatusBadge(level: .notice, customText: "空闲中")
@@ -408,6 +419,8 @@ struct OverviewPageView: View {
 
     private func kpiSparklineCard(
         title: String,
+        hintText: String? = nil,
+        hintId: String = "",
         bytes: UInt64,
         subtitle: String,
         accent: Color,
@@ -416,11 +429,17 @@ struct OverviewPageView: View {
     ) -> some View {
         DSCard(padding: DS.Space.md, hoverable: true) {
             VStack(alignment: .leading, spacing: DS.Space.xs) {
-                Text(verbatim: title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(height: 20, alignment: .leading)
+                HStack(spacing: 4) {
+                    Text(verbatim: title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let hintText, !hintId.isEmpty {
+                        DSInfoHint(text: hintText, id: hintId)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 20, alignment: .leading)
 
                 DSMetricBytesText(bytes: bytes, size: 22, color: accent)
 
@@ -438,21 +457,65 @@ struct OverviewPageView: View {
     }
 
     private func miniSparkline(series: [Double], accent: Color, gradient: LinearGradient) -> some View {
-        Chart {
-            ForEach(Array(series.enumerated()), id: \.offset) { idx, val in
-                AreaMark(x: .value("i", idx), y: .value("v", max(0, val)))
-                    .interpolationMethod(.monotone)
-                    .foregroundStyle(gradient)
-                LineMark(x: .value("i", idx), y: .value("v", max(0, val)))
-                    .interpolationMethod(.monotone)
-                    .lineStyle(StrokeStyle(lineWidth: 1.5))
-                    .foregroundStyle(accent)
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            guard w > 4, h > 4 else { return }
+            let vals = series.map { max(0, $0) }
+            let peak = max(1.0, vals.max() ?? 1.0)
+            let hasSignal = (vals.max() ?? 0) > 0
+            let count = vals.count
+            guard count >= 2 else {
+                let midY = h - 2
+                var baseline = Path()
+                baseline.move(to: CGPoint(x: 0, y: midY))
+                baseline.addLine(to: CGPoint(x: w, y: midY))
+                ctx.stroke(baseline, with: .color(accent.opacity(0.35)), lineWidth: 1.2)
+                return
             }
+
+            let stepX = w / CGFloat(count - 1)
+            let topPad: CGFloat = 2.0
+            let botPad: CGFloat = 1.5
+            let usableH = max(2, h - topPad - botPad)
+
+            var pts: [CGPoint] = []
+            pts.reserveCapacity(count)
+            for i in 0..<count {
+                let norm = hasSignal ? CGFloat(vals[i] / peak) : 0
+                let y = h - botPad - norm * usableH
+                pts.append(CGPoint(x: CGFloat(i) * stepX, y: y))
+            }
+
+            var linePath = Path()
+            linePath.move(to: pts[0])
+            for i in 1..<pts.count {
+                let prev = pts[i - 1]
+                let cur = pts[i]
+                let midX = (prev.x + cur.x) * 0.5
+                linePath.addCurve(
+                    to: cur,
+                    control1: CGPoint(x: midX, y: prev.y),
+                    control2: CGPoint(x: midX, y: cur.y)
+                )
+            }
+
+            var areaPath = linePath
+            areaPath.addLine(to: CGPoint(x: w, y: h))
+            areaPath.addLine(to: CGPoint(x: 0, y: h))
+            areaPath.closeSubpath()
+
+            ctx.fill(
+                areaPath,
+                with: .linearGradient(
+                    Gradient(colors: [accent.opacity(0.26), accent.opacity(0.01)]),
+                    startPoint: CGPoint(x: 0, y: 0),
+                    endPoint: CGPoint(x: 0, y: h)
+                )
+            )
+            ctx.stroke(linePath, with: .color(accent), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
         }
-        .chartYScale(domain: .automatic(includesZero: true))
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
-        .chartLegend(.hidden)
+        .allowsHitTesting(false)
     }
 
     private func yesterdaySubtitle(today: UInt64, yesterday: UInt64) -> String {
@@ -467,7 +530,7 @@ struct OverviewPageView: View {
         OverviewRealtimeTrendCard(
             live: appState.live,
             chartStyle: $appState.settings.chartStyle,
-            realtimeScope: $realtimeScope,
+            realtimeScope: $appState.settings.rateScope,
             realtimeMinutes: $realtimeMinutes,
             initialHoveredRatePoint: initialHoveredRatePoint
         )
@@ -523,7 +586,8 @@ struct OverviewPageView: View {
                             let hIndex = Int(pt.hourLabel.prefix(2)) ?? 0
                             BarMark(
                                 x: .value("小时", hIndex),
-                                y: .value("字节", Double(pt.bucket.wanUp))
+                                y: .value("字节", Double(pt.bucket.wanUp)),
+                                width: .fixed(6)
                             )
                             .foregroundStyle(DS.Colors.uploadGradient)
                             .position(by: .value("方向", "公网上传"))
@@ -531,7 +595,8 @@ struct OverviewPageView: View {
 
                             BarMark(
                                 x: .value("小时", hIndex),
-                                y: .value("字节", Double(pt.bucket.wanDown))
+                                y: .value("字节", Double(pt.bucket.wanDown)),
+                                width: .fixed(6)
                             )
                             .foregroundStyle(DS.Colors.downloadGradient)
                             .position(by: .value("方向", "公网下载"))
@@ -581,6 +646,12 @@ struct OverviewPageView: View {
                                     .fill(Color.clear)
                                     .contentShape(Rectangle())
                                     .onContinuousHover { phase in
+                                        if DSScrollActivityMonitor.shared.isLiveScrolling {
+                                            if hoveredHour != nil {
+                                                hoveredHour = nil
+                                            }
+                                            return
+                                        }
                                         switch phase {
                                         case .active(let loc):
                                             if let plotFrame = proxy.plotFrame {
@@ -823,13 +894,37 @@ struct OverviewPageView: View {
         }
     }
 
-    // MARK: - 6. 原生宽带测速 & 负载延迟检测 + 诊断信息复制
+    // MARK: - 6. 原生宽带测速 & 负载延迟检测 + 诊断信息复制（独立订阅 SpeedTestService，测速进度零连带重排）
 
     private var speedTestAndDiagnosticsCard: some View {
-        let st = appState.speedTest
+        OverviewSpeedTestAndDiagCard(
+            appState: appState,
+            speedTest: appState.speedTest,
+            copiedDiagSnapshot: $copiedDiagSnapshot
+        )
+    }
+
+    private func legendDot(title: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(verbatim: title)
+                .font(DS.Typography.secondary)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct OverviewSpeedTestAndDiagCard: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var speedTest: SpeedTestService
+    @Binding var copiedDiagSnapshot: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let st = speedTest
         let primaryBSD = appState.diagnostics.detail(for: appState.diagnostics.primaryInterfaceKind).bsdName
 
-        return DSCard(padding: DS.Space.md) {
+        DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
                 HStack(spacing: DS.Space.sm) {
                     Image(systemName: "gauge.with.dots.needle.67percent")
@@ -948,20 +1043,22 @@ struct OverviewPageView: View {
                     HStack(spacing: DS.Space.md) {
                         speedMetricBlock(
                             title: "下载带宽",
-                            value: String(format: "%.1f Mbps", res.downloadMbps),
-                            sub: "≈ \(Fmt.rate(res.downloadBytesPerSec))",
+                            value: Fmt.menuRate(res.downloadBytesPerSec),
+                            sub: String(format: "%.1f Mbps", res.downloadMbps),
                             tint: DS.Colors.download
                         )
                         Divider().frame(height: 36)
                         speedMetricBlock(
                             title: "上传带宽",
-                            value: String(format: "%.1f Mbps", res.uploadMbps),
-                            sub: "≈ \(Fmt.rate(res.uploadBytesPerSec))",
+                            value: Fmt.menuRate(res.uploadBytesPerSec),
+                            sub: String(format: "%.1f Mbps", res.uploadMbps),
                             tint: DS.Colors.upload
                         )
                         Divider().frame(height: 36)
                         speedMetricBlock(
                             title: "负载响应度",
+                            hintText: "RPM (每分钟往返响应次数) 衡量满载下载/上传时网络是否卡顿；数值越低说明路由器排队膨胀 (Bufferbloat) 越严重，视频会议与游戏易跳 Ping。",
+                            hintId: "ov_hint_rpm",
                             value: "\(res.responsivenessRPM) RPM",
                             sub: res.baseRTTMs != nil ? String(format: "空闲延迟 %.0f ms", res.baseRTTMs!) : res.interfaceName,
                             tint: res.level.color
@@ -986,11 +1083,16 @@ struct OverviewPageView: View {
         }
     }
 
-    private func speedMetricBlock(title: String, value: String, sub: String, tint: Color) -> some View {
+    private func speedMetricBlock(title: String, hintText: String? = nil, hintId: String = "", value: String, sub: String, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: title)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 3.5) {
+                Text(verbatim: title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                if let hintText, !hintId.isEmpty {
+                    DSInfoHint(text: hintText, id: hintId)
+                }
+            }
             Text(verbatim: value)
                 .font(.system(size: 17, weight: .bold, design: .rounded))
                 .monospacedDigit()
@@ -1001,15 +1103,6 @@ struct OverviewPageView: View {
                 .foregroundStyle(.tertiary)
         }
         .frame(minWidth: 118, alignment: .leading)
-    }
-
-    private func legendDot(title: String, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(verbatim: title)
-                .font(DS.Typography.secondary)
-                .foregroundStyle(.secondary)
-        }
     }
 }
 
@@ -1224,6 +1317,12 @@ private struct OverviewRealtimeTrendCard: View {
                                     .fill(Color.clear)
                                     .contentShape(Rectangle())
                                     .onContinuousHover { phase in
+                                        if DSScrollActivityMonitor.shared.isLiveScrolling {
+                                            if hoveredRatePoint != nil {
+                                                hoveredRatePoint = nil
+                                            }
+                                            return
+                                        }
                                         switch phase {
                                         case .active(let loc):
                                             if let plotFrame = proxy.plotFrame {

@@ -7,6 +7,7 @@ struct CommandPaletteView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var query: String = ""
     @State private var recentDests: [DestinationSummaryRow] = []
+    @State private var selectedIndex: Int = 0
     @FocusState private var isFocused: Bool
 
     private struct QuickActionItem: Identifiable {
@@ -21,6 +22,28 @@ struct CommandPaletteView: View {
     private var quickActions: [QuickActionItem] {
         let primaryBSD = appState.diagnostics.detail(for: appState.diagnostics.primaryInterfaceKind).bsdName
         return [
+            QuickActionItem(
+                id: "act_ai_guard",
+                title: "打开 AI 护航中心并检测五大 AI 网关 TTFB",
+                subtitle: "三跳链路透视、Claude/ChatGPT 6 维防封雷达、SIGSTOP 防漏盾与防跳 IP 规则生成",
+                icon: "brain.head.profile",
+                keywords: "ai guard claude chatgpt cursor codex 防封 护航 冻结 sigstop 时区 ttfb",
+                run: {
+                    appState.selectedDashboardSection = .aiGuard
+                    appState.refreshAIGuardNow(forceProcessRefresh: true)
+                    appState.aiGuard.runGatewayHealthProbe()
+                }
+            ),
+            QuickActionItem(
+                id: "act_vps_bench",
+                title: "VPS 买前物理直连验机与晚高峰稳定性压测",
+                subtitle: "输入候选 VPS IP，自动绑定物理网卡绕过本地 TUN 代理，实测 CN2/9929 去程路由、TCP 真丢包与黑名单评级",
+                icon: "server.rack",
+                keywords: "vps 买前 验机 晚高峰 cn2 gia 9929 cmin2 丢包 压测 直连",
+                run: {
+                    appState.selectedDashboardSection = .ipAudit
+                }
+            ),
             QuickActionItem(
                 id: "act_net_doctor",
                 title: "一键运行 7 层断网与局域网排障医生",
@@ -201,18 +224,47 @@ struct CommandPaletteView: View {
         }.prefix(8).map { $0 }
     }
 
+    private enum PaletteEntry: Identifiable {
+        case action(QuickActionItem)
+        case section(DashboardSection)
+        case app(AppUsageRow)
+        case dest(DestinationSummaryRow)
+
+        var id: String {
+            switch self {
+            case .action(let a): return "act_\(a.id)"
+            case .section(let s): return "sec_\(s.rawValue)"
+            case .app(let app): return "app_\(app.id)"
+            case .dest(let d): return "dest_\(d.id)"
+            }
+        }
+    }
+
+    private var flattenedEntries: [PaletteEntry] {
+        var list: [PaletteEntry] = []
+        list.append(contentsOf: matchedQuickActions.map(PaletteEntry.action))
+        list.append(contentsOf: matchedSections.map(PaletteEntry.section))
+        list.append(contentsOf: matchedApps.map(PaletteEntry.app))
+        list.append(contentsOf: matchedDests.map(PaletteEntry.dest))
+        return list
+    }
+
     var body: some View {
+        let entries = flattenedEntries
+        let clampedSelected = entries.isEmpty ? -1 : min(max(0, selectedIndex), entries.count - 1)
+        let selectedEntryID: String? = (clampedSelected >= 0 && clampedSelected < entries.count) ? entries[clampedSelected].id : nil
+
         VStack(spacing: 0) {
             HStack(spacing: DS.Space.xs) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(DS.Colors.download)
-                TextField("搜索应用、域名或输入命令…", text: $query)
+                TextField("搜索应用、域名或输入命令（↑↓ 选择，回车执行）…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .focused($isFocused)
                     .onSubmit {
-                        selectFirstMatch()
+                        executeEntry(at: clampedSelected, in: entries)
                     }
                 Button("ESC") {
                     dismiss()
@@ -225,140 +277,218 @@ struct CommandPaletteView: View {
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: DS.Space.md) {
-                    if !matchedQuickActions.isEmpty {
-                        VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                            sectionHeader("快捷操作")
-                            ForEach(matchedQuickActions) { act in
-                                Button {
-                                    act.run()
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: DS.Space.xs) {
-                                        Image(systemName: act.icon)
-                                            .foregroundStyle(DS.Colors.upload)
-                                            .frame(width: 20)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(verbatim: act.title)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.Space.md) {
+                        if entries.isEmpty {
+                            DSEmptyStateView(
+                                symbol: "magnifyingglass",
+                                title: "无匹配结果",
+                                message: "请尝试其他应用名、域名或功能关键字（如 DNS、测速、端口、MTR）。"
+                            )
+                        }
+
+                        if !matchedQuickActions.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                                sectionHeader("快捷操作")
+                                ForEach(matchedQuickActions) { act in
+                                    let rowID = "act_\(act.id)"
+                                    let isSel = (selectedEntryID == rowID)
+                                    Button {
+                                        act.run()
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: DS.Space.xs) {
+                                            Image(systemName: act.icon)
+                                                .foregroundStyle(DS.Colors.upload)
+                                                .frame(width: 20)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(verbatim: act.title)
+                                                    .font(DS.Typography.bodyMedium)
+                                                Text(verbatim: act.subtitle)
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "return")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(isSel ? DS.Colors.download : Color.secondary.opacity(0.45))
+                                        }
+                                        .padding(.horizontal, DS.Space.xs)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            (isSel ? DS.Colors.download.opacity(colorScheme == .dark ? 0.20 : 0.12) : DS.Colors.subtleFill(colorScheme)),
+                                            in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                                .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(rowID)
+                                }
+                            }
+                        }
+
+                        if !matchedSections.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                                sectionHeader("导航页面")
+                                ForEach(matchedSections) { sec in
+                                    let rowID = "sec_\(sec.rawValue)"
+                                    let isSel = (selectedEntryID == rowID)
+                                    Button {
+                                        appState.selectedDashboardSection = sec
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: DS.Space.xs) {
+                                            Image(systemName: sec.icon)
+                                                .foregroundStyle(DS.Colors.download)
+                                                .frame(width: 20)
+                                            Text(verbatim: sec.rawValue)
                                                 .font(DS.Typography.bodyMedium)
-                                            Text(verbatim: act.subtitle)
-                                                .font(.system(size: 10.5))
+                                            Text(verbatim: sec.group.rawValue)
+                                                .font(DS.Typography.secondary)
                                                 .foregroundStyle(.secondary)
+                                            Spacer()
+                                            if let key = sec.shortcutKey {
+                                                Text(verbatim: "⌘\(key)")
+                                                    .font(DS.Typography.monoCaption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .padding(.horizontal, DS.Space.xs)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            (isSel ? DS.Colors.download.opacity(colorScheme == .dark ? 0.20 : 0.12) : DS.Colors.subtleFill(colorScheme)),
+                                            in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                                .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(rowID)
+                                }
+                            }
+                        }
+
+                        if !matchedApps.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                                sectionHeader("今日上传应用")
+                                ForEach(matchedApps) { app in
+                                    let rowID = "app_\(app.id)"
+                                    let isSel = (selectedEntryID == rowID)
+                                    Button {
+                                        appState.sharedSearchText = app.displayName
+                                        appState.openDashboard(section: .apps, focusProcess: app.process)
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: DS.Space.xs) {
+                                            Image(nsImage: AppResolver.shared.icon(rawName: app.process, bundleId: app.bundleId, path: app.path))
+                                                .resizable()
+                                                .frame(width: 18, height: 18)
+                                            Text(verbatim: app.displayName)
+                                                .font(DS.Typography.bodyMedium)
+                                            DSCategoryBadge(category: app.category)
+                                            Spacer()
+                                            Text(verbatim: "↑ \(Fmt.bytes(app.wanUp))")
+                                                .font(DS.Typography.monoSmall)
+                                                .foregroundStyle(DS.Colors.upload)
+                                        }
+                                        .padding(.horizontal, DS.Space.xs)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            (isSel ? DS.Colors.download.opacity(colorScheme == .dark ? 0.20 : 0.12) : DS.Colors.subtleFill(colorScheme)),
+                                            in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                                .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(rowID)
+                                }
+                            }
+                        }
+
+                        if !matchedDests.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                                sectionHeader("公网域名与去向")
+                                ForEach(matchedDests) { d in
+                                    let rowID = "dest_\(d.id)"
+                                    let isSel = (selectedEntryID == rowID)
+                                    Button {
+                                        appState.sharedSearchText = d.destKey
+                                        appState.selectedDashboardSection = .destinations
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: DS.Space.xs) {
+                                            Image(systemName: "globe")
+                                                .foregroundStyle(DS.Colors.download)
+                                                .frame(width: 18)
+                                            Text(verbatim: DestinationAnalyzer.cleanDisplayKey(d.destKey))
+                                                .font(DS.Typography.monoSmall)
                                                 .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .layoutPriority(1)
+                                            DSServiceBadge(name: d.serviceName, isProxiedNode: d.isProxiedNode)
+                                            Spacer()
+                                            DSTableBytesText(bytes: d.wanUp, color: DS.Colors.upload, fontSize: 11.5)
                                         }
-                                        Spacer()
-                                        Image(systemName: "return")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.tertiary)
+                                        .padding(.horizontal, DS.Space.xs)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            (isSel ? DS.Colors.download.opacity(colorScheme == .dark ? 0.20 : 0.12) : DS.Colors.subtleFill(colorScheme)),
+                                            in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                                .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
+                                        )
                                     }
-                                    .padding(.horizontal, DS.Space.xs)
-                                    .padding(.vertical, 6)
-                                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                                    .buttonStyle(.plain)
+                                    .id(rowID)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
-
-                    if !matchedSections.isEmpty {
-                        VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                            sectionHeader("导航页面")
-                            ForEach(matchedSections) { sec in
-                                Button {
-                                    appState.selectedDashboardSection = sec
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: DS.Space.xs) {
-                                        Image(systemName: sec.icon)
-                                            .foregroundStyle(DS.Colors.download)
-                                            .frame(width: 20)
-                                        Text(verbatim: sec.rawValue)
-                                            .font(DS.Typography.bodyMedium)
-                                        Text(verbatim: sec.group.rawValue)
-                                            .font(DS.Typography.secondary)
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        if let key = sec.shortcutKey {
-                                            Text(verbatim: "⌘\(key)")
-                                                .font(DS.Typography.monoCaption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .padding(.horizontal, DS.Space.xs)
-                                    .padding(.vertical, 6)
-                                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    if !matchedApps.isEmpty {
-                        VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                            sectionHeader("今日上传应用")
-                            ForEach(matchedApps) { app in
-                                Button {
-                                    appState.sharedSearchText = app.displayName
-                                    appState.openDashboard(section: .apps, focusProcess: app.process)
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: DS.Space.xs) {
-                                        Image(nsImage: AppResolver.shared.icon(rawName: app.process, bundleId: app.bundleId, path: app.path))
-                                            .resizable()
-                                            .frame(width: 18, height: 18)
-                                        Text(verbatim: app.displayName)
-                                            .font(DS.Typography.bodyMedium)
-                                        DSCategoryBadge(category: app.category)
-                                        Spacer()
-                                        Text(verbatim: "↑ \(Fmt.bytes(app.wanUp))")
-                                            .font(DS.Typography.monoSmall)
-                                            .foregroundStyle(DS.Colors.upload)
-                                    }
-                                    .padding(.horizontal, DS.Space.xs)
-                                    .padding(.vertical, 6)
-                                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    if !matchedDests.isEmpty {
-                        VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                            sectionHeader("公网域名与去向")
-                            ForEach(matchedDests) { d in
-                                Button {
-                                    appState.sharedSearchText = d.destKey
-                                    appState.selectedDashboardSection = .destinations
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: DS.Space.xs) {
-                                        Image(systemName: "globe")
-                                            .foregroundStyle(DS.Colors.download)
-                                            .frame(width: 18)
-                                        Text(verbatim: DestinationAnalyzer.cleanDisplayKey(d.destKey))
-                                            .font(DS.Typography.monoSmall)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .layoutPriority(1)
-                                        DSServiceBadge(name: d.serviceName, isProxiedNode: d.isProxiedNode)
-                                        Spacer()
-                                        DSTableBytesText(bytes: d.wanUp, color: DS.Colors.upload, fontSize: 11.5)
-                                    }
-                                    .padding(.horizontal, DS.Space.xs)
-                                    .padding(.vertical, 6)
-                                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
+                    .padding(DS.Space.md)
+                }
+                .onChange(of: selectedEntryID) { _, newID in
+                    if let newID {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            scrollProxy.scrollTo(newID, anchor: .center)
                         }
                     }
                 }
-                .padding(DS.Space.md)
             }
         }
         .frame(width: 540, height: 450)
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onKeyPress(.downArrow) {
+            if !entries.isEmpty {
+                selectedIndex = (clampedSelected + 1) % entries.count
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(.upArrow) {
+            if !entries.isEmpty {
+                selectedIndex = (clampedSelected - 1 + entries.count) % entries.count
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
         .onAppear {
             isFocused = true
             let now = Date()
@@ -379,21 +509,20 @@ struct CommandPaletteView: View {
             .padding(.horizontal, 4)
     }
 
-    private func selectFirstMatch() {
-        if let act = matchedQuickActions.first, !trimmedQuery.isEmpty {
+    private func executeEntry(at index: Int, in entries: [PaletteEntry]) {
+        guard index >= 0 && index < entries.count else { return }
+        switch entries[index] {
+        case .action(let act):
             act.run()
-            dismiss()
-        } else if let app = matchedApps.first, !trimmedQuery.isEmpty {
+        case .section(let sec):
+            appState.selectedDashboardSection = sec
+        case .app(let app):
             appState.sharedSearchText = app.displayName
             appState.openDashboard(section: .apps, focusProcess: app.process)
-            dismiss()
-        } else if let d = matchedDests.first, !trimmedQuery.isEmpty {
+        case .dest(let d):
             appState.sharedSearchText = d.destKey
             appState.selectedDashboardSection = .destinations
-            dismiss()
-        } else if let sec = matchedSections.first {
-            appState.selectedDashboardSection = sec
-            dismiss()
         }
+        dismiss()
     }
 }

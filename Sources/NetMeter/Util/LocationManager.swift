@@ -66,8 +66,11 @@ enum LocationDetector {
             suggested = ssid.isEmpty || ssid == "Wi-Fi" ? "手机热点" : "热点 (\(ssid))"
         } else if summary.isWiFi && !ssid.isEmpty && ssid != "Wi-Fi" {
             suggested = ssid
+        } else if !gwMAC.isEmpty {
+            let shortMAC = String(gwMAC.suffix(5))
+            suggested = "\(summary.networkTitle) (网关 \(shortMAC))"
         } else {
-            suggested = "家里（\(summary.networkTitle)）"
+            suggested = "\(summary.networkTitle) 网络"
         }
 
         return DetectedNetworkLocation(
@@ -317,9 +320,20 @@ enum LocationDetector {
         return nil
     }
 
+    private static let redactedLock = NSLock()
+    private static var redactedSSIDCache: [String: TimeInterval] = [:]
+
     private static func lookupIPConfigSSID(interfaceName: String) -> String {
-        guard !interfaceName.isEmpty, interfaceName != "—",
-              let out = SafeProcessRunner.run(executable: "/usr/sbin/ipconfig", arguments: ["getsummary", interfaceName], timeout: 1.5),
+        guard !interfaceName.isEmpty, interfaceName != "—" else { return "" }
+        let now = Date().timeIntervalSince1970
+        redactedLock.lock()
+        if let lastTs = redactedSSIDCache[interfaceName], now - lastTs < 300.0 {
+            redactedLock.unlock()
+            return ""
+        }
+        redactedLock.unlock()
+
+        guard let out = SafeProcessRunner.run(executable: "/usr/sbin/ipconfig", arguments: ["getsummary", interfaceName], timeout: 1.5),
               !out.timedOut,
               let text = String(data: out.stdout, encoding: .utf8) else {
             return ""
@@ -328,7 +342,14 @@ enum LocationDetector {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("SSID : ") {
                 let val = String(trimmed.dropFirst("SSID : ".count)).trimmingCharacters(in: .whitespaces)
-                if !val.isEmpty && !val.contains("<redacted>") {
+                if val.contains("<redacted>") {
+                    // 未授予定位权限时 macOS 14.4+ 固定返回 <redacted>，缓存 5 分钟避免后台每周期无意义派生 ipconfig 子进程
+                    redactedLock.lock()
+                    redactedSSIDCache[interfaceName] = now
+                    redactedLock.unlock()
+                    return ""
+                }
+                if !val.isEmpty {
                     return val
                 }
             }

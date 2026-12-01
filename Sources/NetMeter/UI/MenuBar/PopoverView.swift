@@ -8,14 +8,12 @@ import SwiftUI
 /// + 常驻底部 iStat 快捷图标栏
 struct PopoverView: View {
     @ObservedObject var appState: AppState
-    @ObservedObject private var live: LiveRateState
     @ObservedObject private var diagnostics: NetworkDiagnosticsService
     @ObservedObject private var networkControl: NetworkControlService
     @ObservedObject var hoverCoordinator: InterfaceHoverCoordinator
     var onDismissPopover: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var chartScope: RateScopeMode = .wanOnly
     @State private var showUnclassifiedPopover = false
     @State private var hoveredRatePoint: RatePoint?
     @State private var isInsightHovered: Bool
@@ -30,6 +28,8 @@ struct PopoverView: View {
     @State private var copyResetTask: Task<Void, Never>? = nil
     @State private var showAllIPsOverlay: Bool = false
     @State private var showTopCountPicker: Bool = false
+    @State private var lowerSectionTopY: CGFloat = 236
+    @State private var topCountAnchorMaxY: CGFloat = 418
     @State private var reconcileTopDirection: ReconcileTopDirection = .upload
 
     private let networkCardFixedHeight: CGFloat = 152
@@ -56,7 +56,8 @@ struct PopoverView: View {
         let tab2TotalRaw: CGFloat = 124.0 + tab2AppsRaw
 
         let unclamped = max(tab1TotalRaw, tab2TotalRaw)
-        let screenVisibleH = NSScreen.main?.visibleFrame.height ?? 900
+        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main
+        let screenVisibleH = activeScreen?.visibleFrame.height ?? 900
         let maxSafeLowerH = max(252, floor(screenVisibleH - 344))
         let finalLower = min(unclamped, maxSafeLowerH)
 
@@ -77,39 +78,12 @@ struct PopoverView: View {
         initialInsightHovered: Bool = false
     ) {
         self.appState = appState
-        self._live = ObservedObject(wrappedValue: appState.live)
         self._diagnostics = ObservedObject(wrappedValue: appState.diagnostics)
         self._networkControl = ObservedObject(wrappedValue: appState.networkControl)
         _hoverCoordinator = ObservedObject(wrappedValue: hoverCoordinator ?? InterfaceHoverCoordinator())
         self.onDismissPopover = onDismissPopover
         _hoveredRatePoint = State(initialValue: initialHoveredPoint)
         _isInsightHovered = State(initialValue: initialInsightHovered)
-    }
-
-    private var displayedUpRate: Double {
-        chartScope == .wanOnly ? appState.wanUpRate : appState.totalUpRate
-    }
-
-    private var displayedDownRate: Double {
-        chartScope == .wanOnly ? appState.wanDownRate : appState.totalDownRate
-    }
-
-    private var last60sPoints: [RatePoint] {
-        let cutoff = Date().addingTimeInterval(-62)
-        let pts = appState.rateHistory.filter { $0.date >= cutoff }
-        return pts.isEmpty ? Array(appState.rateHistory.suffix(30)) : pts
-    }
-
-    private var peak60sRates: (up: Double, down: Double) {
-        var maxU: Double = 0
-        var maxD: Double = 0
-        for pt in last60sPoints {
-            let u = chartScope == .wanOnly ? pt.wanUpRate : pt.totalUpRate
-            let d = chartScope == .wanOnly ? pt.wanDownRate : pt.totalDownRate
-            if u > maxU { maxU = u }
-            if d > maxD { maxD = d }
-        }
-        return (max(maxU, displayedUpRate), max(maxD, displayedDownRate))
     }
 
     var body: some View {
@@ -124,7 +98,7 @@ struct PopoverView: View {
                 }
 
                 if appState.isHotspotActive && appState.settings.hotspotGuardEnabled {
-                    hotspotSessionGuardBanner
+                    PopoverHotspotGuardBanner(appState: appState, live: appState.live)
                 }
 
                 if !appState.nettopAvailable {
@@ -132,7 +106,11 @@ struct PopoverView: View {
                 }
 
                 insightSentenceStrip
-                realtimePanel
+                PopoverRealtimePanelView(
+                    appState: appState,
+                    live: appState.live,
+                    hoveredRatePoint: $hoveredRatePoint
+                )
                 middleTabSwitcher
 
                 ZStack(alignment: .top) {
@@ -143,6 +121,14 @@ struct PopoverView: View {
                     }
                 }
                 .frame(height: metrics.lowerHeight, alignment: .top)
+                .background(
+                    GeometryReader { geo in
+                        let minY = geo.frame(in: .named("popoverTooltipSpace")).minY
+                        Color.clear
+                            .onAppear { if minY > 0 { lowerSectionTopY = minY } }
+                            .onChange(of: minY) { _, v in if v > 0 && abs(lowerSectionTopY - v) > 0.5 { lowerSectionTopY = v } }
+                    }
+                )
 
                 popoverQuickControlBar
                 footerQuickActionBar
@@ -175,7 +161,7 @@ struct PopoverView: View {
 
                 if showAllIPsOverlay && !isInsightHovered {
                     GeometryReader { geo in
-                        let topOffset: CGFloat = appState.nettopAvailable ? 136 : 169
+                        let topOffset: CGFloat = max(116, min(lowerSectionTopY - 6, geo.size.height - 190))
                         let maxCardH = max(160, geo.size.height - topOffset - DS.Space.sm)
 
                         ZStack(alignment: .topLeading) {
@@ -201,15 +187,7 @@ struct PopoverView: View {
 
                 if showTopCountPicker && !isInsightHovered {
                     GeometryReader { geo in
-                        let cardTopOffset: CGFloat = {
-                            let hotspotExtra: CGFloat = (appState.isHotspotActive && appState.settings.hotspotGuardEnabled) ? 33 : 0
-                            let upperBase: CGFloat = (appState.nettopAvailable ? 266 : 299) + hotspotExtra
-                            if appState.settings.popoverSelectedTab == .liveNetwork {
-                                return upperBase + networkCardFixedHeight + 6 + 30
-                            } else {
-                                return upperBase + 124 + 30
-                            }
-                        }()
+                        let cardTopOffset: CGFloat = min(max(200, topCountAnchorMaxY + 4), geo.size.height - 46)
 
                         ZStack(alignment: .topTrailing) {
                             Color.black.opacity(0.001)
@@ -240,6 +218,8 @@ struct PopoverView: View {
             showTopCountPicker = false
             hoverCoordinator.dismissImmediately()
         }
+        .environment(\.dsPalette, appState.settings.accentPalette)
+        .environment(\.dsBandwidthUnit, appState.settings.bandwidthUnit)
     }
 
     // MARK: - 1. 轻量单行头部（左侧当前网络悬停亦可唤出同源侧边网络详情）
@@ -316,62 +296,6 @@ struct PopoverView: View {
         .frame(height: 24)
     }
 
-    private var hotspotSessionGuardBanner: some View {
-        let hog = appState.hotspotHogCandidate
-        let tint: Color = hog != nil ? DS.Colors.statusAnomaly : DS.Colors.statusNotice
-
-        return HStack(spacing: 6) {
-            Image(systemName: "personalhotspot")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(tint)
-
-            if let hog {
-                Text(verbatim: "热点高流量：\(hog.displayName) \(Fmt.menuRate(hog.totalRate))")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Button {
-                    _ = appState.quitProcessGracefully(hog)
-                } label: {
-                    Text("退出")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2)
-                        .background(DS.Colors.statusAnomaly, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            } else {
-                Text(verbatim: "个人热点 ↑\(Fmt.bytes(appState.sessionUpBytes)) · ↓\(Fmt.bytes(appState.sessionDownBytes))")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary.opacity(0.88))
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Button {
-                    appState.resetCurrentSessionMeter()
-                } label: {
-                    Text("清零")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .dsTooltip("清零本次热点流量统计", id: "pop_hotspot_reset")
-            }
-        }
-        .padding(.horizontal, DS.Space.xs + 2)
-        .frame(height: 26)
-        .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                .strokeBorder(tint.opacity(0.34), lineWidth: 0.8)
-        )
-    }
-
     private var degradedBanner: some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -428,274 +352,30 @@ struct PopoverView: View {
         }
     }
 
-    // MARK: - 3. 实时面板（大字速率 + 60s 居中镜像频谱/面积曲线 + 窗口峰值速率行）
-
-    private var realtimePanel: some View {
-        let peaks = peak60sRates
-        let isMirrored = appState.settings.chartStyle == .centeredBars
-
-        return DSCard(padding: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text("实时速率")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-
-                    Spacer()
-
-                    Button {
-                        appState.settings.chartStyle = isMirrored ? .smoothArea : .centeredBars
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: isMirrored ? "chart.bar.xaxis" : "waveform.path.ecg")
-                                .font(.system(size: 9.5, weight: .semibold))
-                            Text(isMirrored ? "频谱" : "曲线")
-                                .font(.system(size: 9.5, weight: .medium))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .dsTooltip("切换图表样式", id: "pop_chart_style")
-
-                    HStack(spacing: 2) {
-                        scopePill(title: "公网", mode: .wanOnly)
-                        scopePill(title: "全部", mode: .totalInterface)
-                    }
-                    .padding(2)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-                }
-                .frame(height: 20)
-
-                HStack(spacing: DS.Space.sm) {
-                    rateHeroBlock(
-                        label: "上传",
-                        arrow: "arrow.up.circle.fill",
-                        rate: displayedUpRate,
-                        gradient: DS.Colors.uploadGradient,
-                        accent: DS.Colors.upload
-                    )
-                    Divider().frame(height: 30)
-                    rateHeroBlock(
-                        label: "下载",
-                        arrow: "arrow.down.circle.fill",
-                        rate: displayedDownRate,
-                        gradient: DS.Colors.downloadGradient,
-                        accent: DS.Colors.download
-                    )
-                }
-
-                if isMirrored {
-                    DSCenteredMirroredRateChart(
-                        points: last60sPoints,
-                        windowSeconds: 60,
-                        scope: chartScope,
-                        slotCount: 72,
-                        axisSide: .none,
-                        showBottomTimeAxis: false,
-                        externalHoveredPoint: hoveredRatePoint
-                    )
-                    .frame(height: 62)
-                } else {
-                    smoothArea60sChart
-                        .frame(height: 62)
-                }
-
-                // 60s 窗口峰值速率单行展示
-                HStack {
-                    Text(verbatim: "峰值上传 \(Fmt.menuRate(peaks.up))")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .foregroundStyle(DS.Colors.upload.opacity(0.9))
-                    Spacer(minLength: 4)
-                    Text(verbatim: "峰值下载 \(Fmt.menuRate(peaks.down))")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .foregroundStyle(DS.Colors.download.opacity(0.9))
-                }
-                .frame(height: 13)
-            }
-        }
-    }
-
-    private var smoothArea60sChart: some View {
-        let endDate = last60sPoints.last?.date ?? Date()
-        let startDate = endDate.addingTimeInterval(-60)
-
-        return Chart {
-            ForEach(last60sPoints) { pt in
-                let downVal = max(0, chartScope == .wanOnly ? pt.wanDownRate : pt.totalDownRate)
-                let upVal = max(0, chartScope == .wanOnly ? pt.wanUpRate : pt.totalUpRate)
-
-                AreaMark(x: .value("时间", pt.date), y: .value("速率", downVal), series: .value("方向", "下载"))
-                    .interpolationMethod(.monotone)
-                    .foregroundStyle(DS.Colors.downloadAreaGradient)
-
-                LineMark(x: .value("时间", pt.date), y: .value("速率", downVal), series: .value("方向", "下载"))
-                    .interpolationMethod(.monotone)
-                    .lineStyle(StrokeStyle(lineWidth: 1.5))
-                    .foregroundStyle(DS.Colors.download)
-
-                AreaMark(x: .value("时间", pt.date), y: .value("速率", upVal), series: .value("方向", "上传"))
-                    .interpolationMethod(.monotone)
-                    .foregroundStyle(DS.Colors.uploadAreaGradient)
-
-                LineMark(x: .value("时间", pt.date), y: .value("速率", upVal), series: .value("方向", "上传"))
-                    .interpolationMethod(.monotone)
-                    .lineStyle(StrokeStyle(lineWidth: 1.5))
-                    .foregroundStyle(DS.Colors.upload)
-            }
-
-            if let hp = hoveredRatePoint {
-                RuleMark(x: .value("悬停", hp.date))
-                    .foregroundStyle(Color.secondary.opacity(0.45))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            }
-        }
-        .chartXScale(domain: startDate...endDate)
-        .chartYScale(domain: .automatic(includesZero: true))
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
-        .chartLegend(.hidden)
-        .chartOverlay { proxy in
-            GeometryReader { geo in
-                ZStack(alignment: .topLeading) {
-                    Rectangle()
-                        .fill(Color.clear)
-                        .contentShape(Rectangle())
-                        .onContinuousHover { phase in
-                            switch phase {
-                            case .active(let loc):
-                                if let plotFrame = proxy.plotFrame {
-                                    let plotRect = geo[plotFrame]
-                                    let x = loc.x - plotRect.origin.x
-                                    if x >= -4 && x <= plotRect.width + 4,
-                                       let date: Date = proxy.value(atX: min(max(0, x), plotRect.width)) {
-                                        hoveredRatePoint = last60sPoints.min(by: {
-                                            abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
-                                        })
-                                    } else {
-                                        hoveredRatePoint = nil
-                                    }
-                                }
-                            case .ended:
-                                hoveredRatePoint = nil
-                            }
-                        }
-
-                    if let hp = hoveredRatePoint, let plotFrame = proxy.plotFrame {
-                        let plotRect = geo[plotFrame]
-                        let hUp = chartScope == .wanOnly ? hp.wanUpRate : hp.totalUpRate
-                        let hDown = chartScope == .wanOnly ? hp.wanDownRate : hp.totalDownRate
-                        let anchorX = proxy.position(forX: hp.date) ?? (plotRect.width / 2)
-                        DSPlotFloatingTooltip(
-                            plotRect: plotRect,
-                            anchorX: anchorX,
-                            chipWidth: DSChartTooltipChip.Style.regular.totalWidth,
-                            chipHeight: DSChartTooltipChip.Style.regular.height
-                        ) {
-                            DSChartTooltipChip(
-                                title: Fmt.timeHMSFormatter.string(from: hp.date),
-                                uploadText: Fmt.menuRate(hUp),
-                                downloadText: Fmt.menuRate(hDown),
-                                style: .regular
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func scopePill(title: String, mode: RateScopeMode) -> some View {
-        let selected = chartScope == mode
-        return Button {
-            chartScope = mode
-        } label: {
-            Text(verbatim: title)
-                .font(.system(size: 10, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? Color.primary : Color.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .background(selected ? DS.Colors.cardSurface(colorScheme) : Color.clear, in: Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func rateHeroBlock(
-        label: String,
-        arrow: String,
-        rate: Double,
-        gradient: LinearGradient,
-        accent: Color
-    ) -> some View {
-        let secondaryRateText = appState.settings.bandwidthUnit == .bytesPerSec
-            ? Fmt.mbps(rate)
-            : Fmt.rate(rate, useBits: false)
-
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: arrow)
-                    .font(.system(size: 10))
-                    .foregroundStyle(gradient)
-                Text(verbatim: label)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 2)
-                Text(verbatim: secondaryRateText)
-                    .font(.system(size: 9, design: .monospaced))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(.tertiary)
-            }
-            .frame(height: 13)
-            DSMetricRateText(bytesPerSec: rate, size: 17.5, color: accent)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - 4. 中部胶囊双标签切换器（固定等高 26pt）
+    // MARK: - 4. 中部统一分段双标签切换器（固定等高 26pt）
 
     private var middleTabSwitcher: some View {
-        HStack(spacing: 4) {
-            ForEach(PopoverTabSelection.allCases) { tab in
-                let selected = appState.settings.popoverSelectedTab == tab
-                Button {
+        DSSegmentedControl(
+            selection: Binding(
+                get: { appState.settings.popoverSelectedTab },
+                set: { newTab in
                     showTopCountPicker = false
                     hoverCoordinator.dismissImmediately()
-                    appState.settings.popoverSelectedTab = tab
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: tab == .liveNetwork ? "antenna.radiowaves.left.and.right" : "checkmark.shield")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(verbatim: tab.title)
-                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                    }
-                    .foregroundStyle(selected ? Color.primary : Color.secondary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 22)
-                    .background(
-                        selected ? DS.Colors.cardSurface(colorScheme) : Color.clear,
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(selected ? DS.Colors.cardBorder(colorScheme) : Color.clear, lineWidth: 1)
-                    )
+                    appState.settings.popoverSelectedTab = newTab
                 }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(2)
-        .frame(height: 26)
-        .background(Color.primary.opacity(0.065), in: Capsule())
+            ),
+            options: PopoverTabSelection.allCases.map { tab in
+                DSSegmentedOption(
+                    tab,
+                    tab.title,
+                    icon: tab == .liveNetwork ? "antenna.radiowaves.left.and.right" : "checkmark.shield"
+                )
+            },
+            height: 26,
+            fontSize: 11,
+            horizontalPadding: 28
+        )
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - 5A. 页签 ①「网络与实时」（动态适配 Top N 行数且与页签 ② 严格等高零跳动）
@@ -715,6 +395,7 @@ struct PopoverView: View {
         let hw = appState.diagnostics.hardwareStatus
         let masked = appState.settings.maskPublicIPs
         let pingMs = appState.diagnostics.latestPingMs
+        let isPingReady = (pingMs != nil || appState.diagnostics.pingTimedOut)
         let pingLevel: InsightLevel = {
             guard let ms = pingMs else { return appState.diagnostics.pingTimedOut ? .anomaly : .normal }
             if ms < 50 { return .normal }
@@ -844,7 +525,13 @@ struct PopoverView: View {
                 // 实时 PING 延迟 + 抖动丢包监测行（悬停唤出侧边四段式链路健康 & 原生测速面板）
                 let isPingHovered = (hoverCoordinator.activeAnchor == .pingRow)
                 HStack(spacing: 4) {
-                    DSStatusDot(level: pingLevel, size: 6.5)
+                    if isPingReady {
+                        DSStatusDot(level: pingLevel, size: 6.5)
+                    } else {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.42))
+                            .frame(width: 6.5, height: 6.5)
+                    }
                     Button {
                         cyclePingPreset()
                     } label: {
@@ -883,7 +570,7 @@ struct PopoverView: View {
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
-                        .foregroundStyle(pingLevel.color)
+                        .foregroundStyle(isPingReady ? pingLevel.color : Color.secondary)
                         .frame(minWidth: 40, alignment: .trailing)
 
                     pingSparkBars(history: appState.diagnostics.pingHistoryMs)
@@ -1250,44 +937,13 @@ struct PopoverView: View {
         let sortMode = appState.settings.popoverProcessSort
         let topCount = appState.settings.clampedPopoverTopCount
 
-        let rowsList = VStack(spacing: 2.5) {
-            ForEach(0..<topCount, id: \.self) { slot in
-                if sortMode == .liveRate {
-                    if slot < appState.liveTopProcesses.count {
-                        let item = appState.liveTopProcesses[slot]
-                        let isIdleStandby = item.totalRate < 0.5
-                        compactDualMetricProcessRow(
-                            rawProcess: item.process,
-                            displayName: item.displayName,
-                            bundleId: item.bundleId,
-                            path: item.path,
-                            isProxied: item.isProxied,
-                            upText: "↑\(Fmt.menuRate(item.upRate))",
-                            downText: "↓\(Fmt.menuRate(item.downRate))",
-                            isStandbyZero: isIdleStandby
-                        )
-                    } else {
-                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "当前无活跃网络传输" : nil)
-                    }
-                } else {
-                    if slot < appState.topWanUploadApps.count {
-                        let app = appState.topWanUploadApps[slot]
-                        compactDualMetricProcessRow(
-                            rawProcess: app.process,
-                            displayName: app.displayName,
-                            bundleId: app.bundleId,
-                            path: app.path,
-                            isProxied: app.isProxiedEstimate,
-                            upText: "↑\(Fmt.bytes(app.wanUp))",
-                            downText: "↓\(Fmt.bytes(app.wanDown))",
-                            isStandbyZero: false
-                        )
-                    } else {
-                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "今日暂无公网流量记录" : nil)
-                    }
-                }
-            }
-        }
+        let rowsList = PopoverLiveProcessRowsList(
+            appState: appState,
+            live: appState.live,
+            sortMode: sortMode,
+            topCount: topCount,
+            onDismissPopover: onDismissPopover
+        )
 
         return DSCard(padding: 8) {
             VStack(alignment: .leading, spacing: 4) {
@@ -1296,24 +952,13 @@ struct PopoverView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 2) {
-                        ForEach(PopoverProcessSortMode.allCases) { m in
-                            let sel = sortMode == m
-                            Button {
-                                appState.settings.popoverProcessSort = m
-                            } label: {
-                                Text(verbatim: m.title)
-                                    .font(.system(size: 9.5, weight: sel ? .semibold : .regular))
-                                    .foregroundStyle(sel ? Color.primary : Color.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(sel ? DS.Colors.cardSurface(colorScheme) : Color.clear, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(1.5)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
+                    DSSegmentedControl(
+                        selection: $appState.settings.popoverProcessSort,
+                        options: PopoverProcessSortMode.allCases.map { DSSegmentedOption($0, $0.title) },
+                        height: 20,
+                        fontSize: 9.5,
+                        horizontalPadding: 6
+                    )
 
                     Spacer(minLength: 4)
 
@@ -1339,90 +984,6 @@ struct PopoverView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-    }
-
-    private func compactDualMetricProcessRow(
-        rawProcess: String,
-        displayName: String,
-        bundleId: String,
-        path: String,
-        isProxied: Bool,
-        upText: String,
-        downText: String,
-        isStandbyZero: Bool
-    ) -> some View {
-        Button {
-            onDismissPopover()
-            appState.openDashboard(section: .apps, focusProcess: rawProcess)
-        } label: {
-            HStack(spacing: 5) {
-                Image(nsImage: AppResolver.shared.icon(rawName: rawProcess, bundleId: bundleId, path: path))
-                    .resizable()
-                    .frame(width: 15, height: 15)
-
-                Text(verbatim: displayName)
-                    .font(.system(size: 10.5, weight: isStandbyZero ? .regular : .medium))
-                    .foregroundStyle(isStandbyZero ? Color.primary.opacity(0.82) : Color.primary)
-                    .lineLimit(1)
-
-                if appState.firstSeenUploadAppNames.contains(displayName) {
-                    Text("新活跃")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(DS.Colors.statusNotice)
-                        .padding(.horizontal, 3.5)
-                        .padding(.vertical, 0.5)
-                        .background(DS.Colors.statusNotice.opacity(0.14), in: Capsule())
-                        .fixedSize()
-                }
-
-                if isProxied {
-                    Text("代理")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(DS.Colors.download)
-                        .padding(.horizontal, 3.5)
-                        .padding(.vertical, 0.5)
-                        .background(DS.Colors.download.opacity(0.13), in: Capsule())
-                        .fixedSize()
-                }
-
-                Spacer(minLength: 2)
-
-                Text(verbatim: upText)
-                    .font(.system(size: 9.5, weight: isStandbyZero ? .regular : .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .foregroundStyle(isStandbyZero ? Color.secondary.opacity(0.68) : DS.Colors.upload)
-                    .frame(width: 62, alignment: .trailing)
-
-                Text(verbatim: downText)
-                    .font(.system(size: 9.5, weight: isStandbyZero ? .regular : .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .foregroundStyle(isStandbyZero ? Color.secondary.opacity(0.68) : DS.Colors.download)
-                    .frame(width: 62, alignment: .trailing)
-            }
-            .frame(height: 18)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func emptyProcessPlaceholderRow(slot: Int, emptyHint: String?) -> some View {
-        HStack {
-            if let emptyHint {
-                Text(verbatim: emptyHint)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            } else {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.primary.opacity(0.035))
-                    .frame(width: 56, height: 5)
-            }
-            Spacer()
-        }
-        .frame(height: 18)
     }
 
     // MARK: - 5B. 页签 ②「流量对账」（动态适配 Top N 行数且与页签 ① 严格等高零跳动）
@@ -1646,25 +1207,13 @@ struct PopoverView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 2) {
-                        ForEach(ReconcileTopDirection.allCases) { dir in
-                            let sel = (reconcileTopDirection == dir)
-                            let dirTint = (dir == .upload) ? DS.Colors.upload : DS.Colors.download
-                            Button {
-                                reconcileTopDirection = dir
-                            } label: {
-                                Text(verbatim: dir.rawValue)
-                                    .font(.system(size: 9.5, weight: sel ? .semibold : .regular))
-                                    .foregroundStyle(sel ? dirTint : Color.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(sel ? DS.Colors.cardSurface(colorScheme) : Color.clear, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(1.5)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
+                    DSSegmentedControl(
+                        selection: $reconcileTopDirection,
+                        options: ReconcileTopDirection.allCases.map { DSSegmentedOption($0, $0.rawValue) },
+                        height: 20,
+                        fontSize: 9.5,
+                        horizontalPadding: 6
+                    )
 
                     Spacer(minLength: 4)
 
@@ -1719,6 +1268,14 @@ struct PopoverView: View {
             )
         }
         .buttonStyle(.plain)
+        .background(
+            GeometryReader { geo in
+                let maxY = geo.frame(in: .named("popoverTooltipSpace")).maxY
+                Color.clear
+                    .onAppear { if maxY > 0 { topCountAnchorMaxY = maxY } }
+                    .onChange(of: maxY) { _, v in if v > 0 && abs(topCountAnchorMaxY - v) > 0.5 { topCountAnchorMaxY = v } }
+            }
+        )
         .dsTooltip("点击调整 Top 排行显示数量", id: tooltipId)
     }
 
@@ -1972,7 +1529,7 @@ struct PopoverView: View {
     // MARK: - 6. 常驻底部 iStat 快捷图标栏（固定高度 24pt）
 
     private var footerQuickActionBar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             Text(verbatim: "始于 \(Fmt.shortStartTimeFormatter.string(from: appState.sinceDate))")
                 .font(.system(size: 9.5, design: .monospaced))
                 .monospacedDigit()
@@ -1991,66 +1548,76 @@ struct PopoverView: View {
             }
 
             PopoverIconActionButton(
-                id: "pop_ft_netpref",
-                symbol: "network",
-                tooltip: "系统网络设置"
+                id: "pop_ft_report",
+                symbol: "doc.richtext",
+                tooltip: "生成 A4 流量报告"
             ) {
                 onDismissPopover()
-                NetworkDiagnosticsService.openSystemNetworkSettings()
-            }
-
-            PopoverIconActionButton(
-                id: "pop_ft_terminal",
-                symbol: "apple.terminal",
-                tooltip: "打开终端"
-            ) {
-                onDismissPopover()
-                NetworkDiagnosticsService.openTerminalApp()
-            }
-
-            PopoverIconActionButton(
-                id: "pop_ft_ports",
-                symbol: "server.rack",
-                tooltip: "监听端口"
-            ) {
-                onDismissPopover()
-                appState.connectionsViewMode = .listeningPorts
-                appState.openDashboard(section: .connections)
-            }
-
-            PopoverIconActionButton(
-                id: "pop_ft_diagsnap",
-                symbol: copiedFieldTag == "ft_snap" ? "checkmark.circle.fill" : "doc.on.clipboard",
-                tooltip: copiedFieldTag == "ft_snap" ? "已复制诊断信息" : "复制网络诊断信息",
-                baseTint: copiedFieldTag == "ft_snap" ? DS.Colors.statusNormal : .secondary
-            ) {
-                _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
-                copiedFieldTag = "ft_snap"
-                copyResetTask?.cancel()
-                copyResetTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_400_000_000)
-                    guard !Task.isCancelled else { return }
-                    copiedFieldTag = nil
-                }
+                appState.openDashboard(section: .report)
             }
 
             PopoverIconActionButton(
                 id: "pop_ft_refresh",
                 symbol: "arrow.clockwise",
-                tooltip: "刷新网络信息",
+                tooltip: "刷新公网出口与硬件状态",
                 baseTint: appState.diagnostics.isRefreshingIPs ? DS.Colors.download : .secondary
             ) {
                 appState.diagnostics.refreshNetworkAndIPs(force: true)
             }
 
-            PopoverIconActionButton(
-                id: "pop_ft_report",
-                symbol: "doc.richtext",
-                tooltip: "对账报告"
-            ) {
-                onDismissPopover()
-                appState.openDashboard(section: .report)
+            Menu {
+                Button {
+                    _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
+                    copiedFieldTag = "ft_snap"
+                    copyResetTask?.cancel()
+                    copyResetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        guard !Task.isCancelled else { return }
+                        copiedFieldTag = nil
+                    }
+                } label: {
+                    Label("复制网络诊断快照", systemImage: "doc.on.clipboard")
+                }
+
+                Button {
+                    onDismissPopover()
+                    appState.connectionsViewMode = .listeningPorts
+                    appState.openDashboard(section: .connections)
+                } label: {
+                    Label("查看本机监听端口", systemImage: "server.rack")
+                }
+
+                Divider()
+
+                Button {
+                    onDismissPopover()
+                    NetworkDiagnosticsService.openSystemNetworkSettings()
+                } label: {
+                    Label("打开系统网络设置…", systemImage: "network")
+                }
+
+                Button {
+                    onDismissPopover()
+                    NetworkDiagnosticsService.openTerminalApp()
+                } label: {
+                    Label("打开终端 (Terminal)…", systemImage: "apple.terminal")
+                }
+            } label: {
+                Image(systemName: copiedFieldTag == "ft_snap" ? "checkmark.circle.fill" : "ellipsis.circle")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(copiedFieldTag == "ft_snap" ? DS.Colors.statusNormal : .secondary)
+                    .frame(width: 24, height: 22)
+                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("更多网络快捷工具")
+            .dsTooltip(copiedFieldTag == "ft_snap" ? "已复制网络诊断快照" : "更多快捷工具", id: "pop_ft_more")
+
+            Divider()
+                .frame(height: 12)
+                .opacity(0.45)
 
             PopoverIconActionButton(
                 id: "pop_ft_quit",
@@ -2062,6 +1629,477 @@ struct PopoverView: View {
             }
         }
         .frame(height: 24)
+    }
+}
+
+// MARK: - 独立订阅 LiveRateState 的高频局部子组件（隔离每 1~2s 采样更新，防止 2000 行主弹窗整体重算）
+
+private struct PopoverHotspotGuardBanner: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var live: LiveRateState
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var confirmingQuitProcess: String? = nil
+
+    var body: some View {
+        let hog = appState.hotspotHogCandidate
+        let tint: Color = hog != nil ? DS.Colors.statusAnomaly : DS.Colors.statusNotice
+
+        HStack(spacing: 6) {
+            Image(systemName: "personalhotspot")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(tint)
+
+            if let hog {
+                let isConfirming = (confirmingQuitProcess == hog.process)
+                Text(verbatim: "热点高流量：\(hog.displayName) \(Fmt.menuRate(hog.totalRate))")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if isConfirming {
+                    Button {
+                        confirmingQuitProcess = nil
+                        _ = appState.quitProcessGracefully(hog)
+                    } label: {
+                        Text("确认退出")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(DS.Colors.statusAnomaly, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        confirmingQuitProcess = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        confirmingQuitProcess = hog.process
+                    } label: {
+                        Text("退出")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(DS.Colors.statusAnomaly, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                Text(verbatim: "个人热点 ↑\(Fmt.bytes(live.sessionUpBytes)) · ↓\(Fmt.bytes(live.sessionDownBytes))")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    appState.resetCurrentSessionMeter()
+                } label: {
+                    Text("清零")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .dsTooltip("清零本次热点流量统计", id: "pop_hotspot_reset")
+            }
+        }
+        .padding(.horizontal, DS.Space.xs + 2)
+        .frame(height: 26)
+        .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                .strokeBorder(tint.opacity(0.34), lineWidth: 0.8)
+        )
+    }
+}
+
+private struct PopoverRealtimePanelView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var live: LiveRateState
+    @Binding var hoveredRatePoint: RatePoint?
+
+    private var chartScope: RateScopeMode {
+        appState.settings.rateScope
+    }
+
+    private var displayedUpRate: Double {
+        chartScope == .wanOnly ? live.wanUpRate : live.totalUpRate
+    }
+
+    private var displayedDownRate: Double {
+        chartScope == .wanOnly ? live.wanDownRate : live.totalDownRate
+    }
+
+    private var last60sPoints: [RatePoint] {
+        let cutoff = Date().addingTimeInterval(-62)
+        let pts = live.rateHistory.filter { $0.date >= cutoff }
+        return pts.isEmpty ? Array(live.rateHistory.suffix(30)) : pts
+    }
+
+    private var peak60sRates: (up: Double, down: Double) {
+        var maxU: Double = 0
+        var maxD: Double = 0
+        for pt in last60sPoints {
+            let u = chartScope == .wanOnly ? pt.wanUpRate : pt.totalUpRate
+            let d = chartScope == .wanOnly ? pt.wanDownRate : pt.totalDownRate
+            if u > maxU { maxU = u }
+            if d > maxD { maxD = d }
+        }
+        return (max(maxU, displayedUpRate), max(maxD, displayedDownRate))
+    }
+
+    var body: some View {
+        let peaks = peak60sRates
+        let isMirrored = appState.settings.chartStyle == .centeredBars
+
+        DSCard(padding: 10) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("实时速率")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    DSSegmentedControl(
+                        selection: $appState.settings.chartStyle,
+                        options: [
+                            DSSegmentedOption(.centeredBars, "频谱", icon: "chart.bar.xaxis"),
+                            DSSegmentedOption(.smoothArea, "曲线", icon: "waveform.path.ecg"),
+                        ],
+                        height: 20,
+                        fontSize: 9.5,
+                        horizontalPadding: 6
+                    )
+
+                    DSSegmentedControl(
+                        selection: $appState.settings.rateScope,
+                        options: [
+                            DSSegmentedOption(.wanOnly, "公网"),
+                            DSSegmentedOption(.totalInterface, "全部"),
+                        ],
+                        height: 20,
+                        fontSize: 9.5,
+                        horizontalPadding: 7
+                    )
+                }
+                .frame(height: 20)
+
+                HStack(spacing: DS.Space.sm) {
+                    rateHeroBlock(
+                        label: "上传",
+                        arrow: "arrow.up.circle.fill",
+                        rate: displayedUpRate,
+                        gradient: DS.Colors.uploadGradient,
+                        accent: DS.Colors.upload
+                    )
+                    Divider().frame(height: 30)
+                    rateHeroBlock(
+                        label: "下载",
+                        arrow: "arrow.down.circle.fill",
+                        rate: displayedDownRate,
+                        gradient: DS.Colors.downloadGradient,
+                        accent: DS.Colors.download
+                    )
+                }
+
+                if isMirrored {
+                    DSCenteredMirroredRateChart(
+                        points: last60sPoints,
+                        windowSeconds: 60,
+                        scope: chartScope,
+                        slotCount: 72,
+                        axisSide: .none,
+                        showBottomTimeAxis: false,
+                        externalHoveredPoint: hoveredRatePoint
+                    )
+                    .frame(height: 62)
+                } else {
+                    smoothArea60sChart
+                        .frame(height: 62)
+                }
+
+                HStack {
+                    Text(verbatim: "峰值上传 \(Fmt.menuRate(peaks.up))")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .foregroundStyle(DS.Colors.upload.opacity(0.9))
+                    Spacer(minLength: 4)
+                    Text(verbatim: "峰值下载 \(Fmt.menuRate(peaks.down))")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .foregroundStyle(DS.Colors.download.opacity(0.9))
+                }
+                .frame(height: 13)
+            }
+        }
+    }
+
+    private var smoothArea60sChart: some View {
+        let endDate = last60sPoints.last?.date ?? Date()
+        let startDate = endDate.addingTimeInterval(-60)
+
+        return Chart {
+            ForEach(last60sPoints) { pt in
+                let downVal = max(0, chartScope == .wanOnly ? pt.wanDownRate : pt.totalDownRate)
+                let upVal = max(0, chartScope == .wanOnly ? pt.wanUpRate : pt.totalUpRate)
+
+                AreaMark(x: .value("时间", pt.date), y: .value("速率", downVal), series: .value("方向", "下载"))
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(DS.Colors.downloadAreaGradient)
+
+                LineMark(x: .value("时间", pt.date), y: .value("速率", downVal), series: .value("方向", "下载"))
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    .foregroundStyle(DS.Colors.download)
+
+                AreaMark(x: .value("时间", pt.date), y: .value("速率", upVal), series: .value("方向", "上传"))
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(DS.Colors.uploadAreaGradient)
+
+                LineMark(x: .value("时间", pt.date), y: .value("速率", upVal), series: .value("方向", "上传"))
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    .foregroundStyle(DS.Colors.upload)
+            }
+
+            if let hp = hoveredRatePoint {
+                RuleMark(x: .value("悬停", hp.date))
+                    .foregroundStyle(Color.secondary.opacity(0.45))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            }
+        }
+        .chartXScale(domain: startDate...endDate)
+        .chartYScale(domain: .automatic(includesZero: true))
+        .chartXAxis(.hidden)
+        .chartYAxis(.hidden)
+        .chartLegend(.hidden)
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                ZStack(alignment: .topLeading) {
+                    Rectangle()
+                        .fill(Color.clear)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let loc):
+                                if let plotFrame = proxy.plotFrame {
+                                    let plotRect = geo[plotFrame]
+                                    let x = loc.x - plotRect.origin.x
+                                    if x >= -4 && x <= plotRect.width + 4,
+                                       let date: Date = proxy.value(atX: min(max(0, x), plotRect.width)) {
+                                        hoveredRatePoint = last60sPoints.min(by: {
+                                            abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
+                                        })
+                                    } else {
+                                        hoveredRatePoint = nil
+                                    }
+                                }
+                            case .ended:
+                                hoveredRatePoint = nil
+                            }
+                        }
+
+                    if let hp = hoveredRatePoint, let plotFrame = proxy.plotFrame {
+                        let plotRect = geo[plotFrame]
+                        let hUp = chartScope == .wanOnly ? hp.wanUpRate : hp.totalUpRate
+                        let hDown = chartScope == .wanOnly ? hp.wanDownRate : hp.totalDownRate
+                        let anchorX = proxy.position(forX: hp.date) ?? (plotRect.width / 2)
+                        DSPlotFloatingTooltip(
+                            plotRect: plotRect,
+                            anchorX: anchorX,
+                            chipWidth: DSChartTooltipChip.Style.regular.totalWidth,
+                            chipHeight: DSChartTooltipChip.Style.regular.height
+                        ) {
+                            DSChartTooltipChip(
+                                title: Fmt.timeHMSFormatter.string(from: hp.date),
+                                uploadText: Fmt.menuRate(hUp),
+                                downloadText: Fmt.menuRate(hDown),
+                                style: .regular
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func rateHeroBlock(
+        label: String,
+        arrow: String,
+        rate: Double,
+        gradient: LinearGradient,
+        accent: Color
+    ) -> some View {
+        let secondaryRateText = appState.settings.bandwidthUnit == .bytesPerSec
+            ? Fmt.mbps(rate)
+            : Fmt.rate(rate, useBits: false)
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: arrow)
+                    .font(.system(size: 10))
+                    .foregroundStyle(gradient)
+                Text(verbatim: label)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 2)
+                Text(verbatim: secondaryRateText)
+                    .font(.system(size: 9, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(height: 13)
+            DSMetricRateText(bytesPerSec: rate, size: 17.5, color: accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct PopoverLiveProcessRowsList: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var live: LiveRateState
+    let sortMode: PopoverProcessSortMode
+    let topCount: Int
+    let onDismissPopover: () -> Void
+
+    var body: some View {
+        VStack(spacing: 2.5) {
+            ForEach(0..<topCount, id: \.self) { slot in
+                if sortMode == .liveRate {
+                    if slot < live.liveTopProcesses.count {
+                        let item = live.liveTopProcesses[slot]
+                        let isIdleStandby = item.totalRate < 0.5
+                        compactDualMetricProcessRow(
+                            rawProcess: item.process,
+                            displayName: item.displayName,
+                            bundleId: item.bundleId,
+                            path: item.path,
+                            isProxied: item.isProxied,
+                            upText: "↑\(Fmt.menuRate(item.upRate))",
+                            downText: "↓\(Fmt.menuRate(item.downRate))",
+                            isStandbyZero: isIdleStandby
+                        )
+                    } else {
+                        emptyProcessPlaceholderRow(emptyHint: slot == 0 ? "当前无活跃网络传输" : nil)
+                    }
+                } else {
+                    if slot < appState.topWanUploadApps.count {
+                        let app = appState.topWanUploadApps[slot]
+                        compactDualMetricProcessRow(
+                            rawProcess: app.process,
+                            displayName: app.displayName,
+                            bundleId: app.bundleId,
+                            path: app.path,
+                            isProxied: app.isProxiedEstimate,
+                            upText: "↑\(Fmt.bytes(app.wanUp))",
+                            downText: "↓\(Fmt.bytes(app.wanDown))",
+                            isStandbyZero: false
+                        )
+                    } else {
+                        emptyProcessPlaceholderRow(emptyHint: slot == 0 ? "今日暂无公网流量记录" : nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private func compactDualMetricProcessRow(
+        rawProcess: String,
+        displayName: String,
+        bundleId: String,
+        path: String,
+        isProxied: Bool,
+        upText: String,
+        downText: String,
+        isStandbyZero: Bool
+    ) -> some View {
+        Button {
+            onDismissPopover()
+            appState.openDashboard(section: .apps, focusProcess: rawProcess)
+        } label: {
+            HStack(spacing: 5) {
+                Image(nsImage: AppResolver.shared.icon(rawName: rawProcess, bundleId: bundleId, path: path))
+                    .resizable()
+                    .frame(width: 15, height: 15)
+
+                Text(verbatim: displayName)
+                    .font(.system(size: 10.5, weight: isStandbyZero ? .regular : .medium))
+                    .foregroundStyle(isStandbyZero ? Color.primary.opacity(0.82) : Color.primary)
+                    .lineLimit(1)
+
+                if appState.firstSeenUploadAppNames.contains(displayName) {
+                    Text("新活跃")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(DS.Colors.statusNotice)
+                        .padding(.horizontal, 3.5)
+                        .padding(.vertical, 0.5)
+                        .background(DS.Colors.statusNotice.opacity(0.14), in: Capsule())
+                        .fixedSize()
+                }
+
+                if isProxied {
+                    Text("代理")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(DS.Colors.download)
+                        .padding(.horizontal, 3.5)
+                        .padding(.vertical, 0.5)
+                        .background(DS.Colors.download.opacity(0.13), in: Capsule())
+                        .fixedSize()
+                }
+
+                Spacer(minLength: 2)
+
+                Text(verbatim: upText)
+                    .font(.system(size: 9.5, weight: isStandbyZero ? .regular : .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(isStandbyZero ? Color.secondary.opacity(0.68) : DS.Colors.upload)
+                    .frame(width: 62, alignment: .trailing)
+
+                Text(verbatim: downText)
+                    .font(.system(size: 9.5, weight: isStandbyZero ? .regular : .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(isStandbyZero ? Color.secondary.opacity(0.68) : DS.Colors.download)
+                    .frame(width: 62, alignment: .trailing)
+            }
+            .frame(height: 18)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func emptyProcessPlaceholderRow(emptyHint: String?) -> some View {
+        HStack {
+            if let emptyHint {
+                Text(verbatim: emptyHint)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            } else {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.primary.opacity(0.035))
+                    .frame(width: 56, height: 5)
+            }
+            Spacer()
+        }
+        .frame(height: 18)
     }
 }
 
@@ -2117,6 +2155,7 @@ private struct PopoverIconActionButton: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(tooltip)
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.10)) {
                 isHovered = hovering

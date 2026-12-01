@@ -76,7 +76,7 @@ enum PopoverTabSelection: String, Codable, CaseIterable, Identifiable, Sendable 
     var title: String {
         switch self {
         case .liveNetwork: return "实时监控"
-        case .reconcile: return "流量对账"
+        case .reconcile: return "流量统计"
         }
     }
 }
@@ -153,9 +153,9 @@ enum FlowRefreshMode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 struct AppSettingsData: Codable, Equatable, Sendable {
-    // 通用
+    // 通用（默认锚定「仅公网流量」，与宽带对账核心定位及弹窗/概览保持全局一致）
     var menuBarMode: MenuBarDisplayMode = .dualLine
-    var rateScope: RateScopeMode = .totalInterface
+    var rateScope: RateScopeMode = .wanOnly
     var interfaceSampleSeconds: Int = 2
     var flowRefreshMode: FlowRefreshMode = .adaptive
     var reverseDNSEnabled: Bool = true
@@ -234,7 +234,7 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         menuBarMode = (try? c.decodeIfPresent(MenuBarDisplayMode.self, forKey: .menuBarMode)) ?? .dualLine
-        rateScope = (try? c.decodeIfPresent(RateScopeMode.self, forKey: .rateScope)) ?? .totalInterface
+        rateScope = (try? c.decodeIfPresent(RateScopeMode.self, forKey: .rateScope)) ?? .wanOnly
         interfaceSampleSeconds = (try? c.decodeIfPresent(Int.self, forKey: .interfaceSampleSeconds)) ?? 2
         flowRefreshMode = (try? c.decodeIfPresent(FlowRefreshMode.self, forKey: .flowRefreshMode)) ?? .adaptive
         reverseDNSEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .reverseDNSEnabled)) ?? true

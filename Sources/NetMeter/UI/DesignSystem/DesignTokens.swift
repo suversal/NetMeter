@@ -1,10 +1,59 @@
 import AppKit
 import SwiftUI
+import os
 
-/// B2 统一视觉设计系统 Token（所有页面必须引用 DS.*，支持「经典橙蓝」与「iStat 霓虹粉蓝」双主题实时联动）
+private struct DSPaletteEnvironmentKey: EnvironmentKey {
+    static let defaultValue: AccentPalette = .classicOrangeBlue
+}
+
+private struct DSBandwidthUnitEnvironmentKey: EnvironmentKey {
+    static let defaultValue: BandwidthUnitFormat = .bytesPerSec
+}
+
+extension EnvironmentValues {
+    var dsPalette: AccentPalette {
+        get { self[DSPaletteEnvironmentKey.self] }
+        set { self[DSPaletteEnvironmentKey.self] = newValue }
+    }
+
+    var dsBandwidthUnit: BandwidthUnitFormat {
+        get { self[DSBandwidthUnitEnvironmentKey.self] }
+        set { self[DSBandwidthUnitEnvironmentKey.self] = newValue }
+    }
+}
+
+/// B2 统一视觉设计系统 Token（所有页面必须引用 DS.*，支持「经典橙蓝」与「iStat 霓虹粉蓝」双主题实时联动 + 无障碍减弱动态效果）
 enum DS {
-    /// 当前激活的主题配色（由 AppState 启动与设置变更时实时同步）
-    nonisolated(unsafe) static var activePalette: AccentPalette = .classicOrangeBlue
+    private static let paletteLock = OSAllocatedUnfairLock(initialState: AccentPalette.classicOrangeBlue)
+
+    /// 当前激活的主题配色（线程安全原子锁存储，配合 SwiftUI Environment 实现全界面零延迟重绘）
+    static var activePalette: AccentPalette {
+        get { paletteLock.withLock { $0 } }
+        set { paletteLock.withLock { $0 = newValue } }
+    }
+
+    /// 统一语义动效层（自动遵循 macOS「减弱动态效果」无障碍偏好）
+    enum Motion {
+        static var shouldReduceMotion: Bool {
+            NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        }
+
+        static var snappySpring: Animation? {
+            shouldReduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.86)
+        }
+
+        static var panelTransition: Animation? {
+            shouldReduceMotion ? nil : .easeOut(duration: 0.18)
+        }
+
+        static var hoverMicro: Animation? {
+            shouldReduceMotion ? nil : .easeOut(duration: 0.12)
+        }
+
+        static var metricTick: Animation? {
+            (shouldReduceMotion || !NSApp.isActive) ? nil : .easeOut(duration: 0.20)
+        }
+    }
 
     /// 8pt 基准间距网格（4 / 8 / 12 / 16 / 24 / 32）
     enum Space {
@@ -119,7 +168,13 @@ enum DS {
             LinearGradient(colors: [uploadBright, uploadDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
 
+        /// 高对比度主操作按钮填充渐变（确保白色文字对比度 ≥ 4.8:1，满足 WCAG AA 商业可读标准）
         static var downloadGradient: LinearGradient {
+            LinearGradient(colors: [download, downloadDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+
+        /// 图表柱体/面积专用亮色渐变
+        static var downloadChartGradient: LinearGradient {
             LinearGradient(colors: [downloadDeep, downloadBright], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
 
@@ -290,8 +345,8 @@ enum MetricTextSplitter {
         splitFormatted(Fmt.bytes(bytes))
     }
 
-    static func splitRate(_ bytesPerSec: Double) -> (number: String, unit: String) {
-        splitFormatted(Fmt.rate(bytesPerSec, useBits: Fmt.activeBandwidthUnit == .bitsPerSec))
+    static func splitRate(_ bytesPerSec: Double, unit: BandwidthUnitFormat = Fmt.activeBandwidthUnit) -> (number: String, unit: String) {
+        splitFormatted(Fmt.rate(bytesPerSec, useBits: unit == .bitsPerSec))
     }
 
     static func splitFormatted(_ str: String) -> (number: String, unit: String) {
@@ -309,9 +364,11 @@ struct DSMetricBytesText: View {
     var size: CGFloat = 24
     var color: Color = .primary
     var prefix: String = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let sp = MetricTextSplitter.splitBytes(bytes)
+        let allowAnim = !reduceMotion && !DS.Motion.shouldReduceMotion && NSApp.isActive
         HStack(alignment: .firstTextBaseline, spacing: 3) {
             if !prefix.isEmpty {
                 Text(verbatim: prefix)
@@ -322,8 +379,8 @@ struct DSMetricBytesText: View {
                 .font(DS.Typography.metricNumber(size: size))
                 .monospacedDigit()
                 .foregroundStyle(color)
-                .contentTransition(.numericText())
-                .animation(NSApp.isActive ? .easeOut(duration: 0.22) : nil, value: sp.number)
+                .contentTransition(allowAnim ? .numericText() : .identity)
+                .animation(allowAnim ? .easeOut(duration: 0.20) : nil, value: sp.number)
             if !sp.unit.isEmpty {
                 Text(verbatim: sp.unit)
                     .font(DS.Typography.metricUnit(size: size))
@@ -341,9 +398,10 @@ struct DSMetricRateText: View {
     let bytesPerSec: Double
     var size: CGFloat = 22
     var color: Color = .primary
+    @Environment(\.dsBandwidthUnit) private var envUnit
 
     var body: some View {
-        let sp = MetricTextSplitter.splitRate(bytesPerSec)
+        let sp = MetricTextSplitter.splitRate(bytesPerSec, unit: envUnit)
         HStack(alignment: .firstTextBaseline, spacing: 3) {
             Text(verbatim: sp.number)
                 .font(DS.Typography.metricNumber(size: size))
@@ -401,6 +459,7 @@ struct DSTableRateText: View {
     var fontSize: CGFloat = 11.5
     var weight: Font.Weight = .semibold
     var mutedWhenZero: Bool = true
+    @Environment(\.dsBandwidthUnit) private var envUnit
 
     var body: some View {
         if mutedWhenZero && bytesPerSec < 1.0 {
@@ -409,7 +468,7 @@ struct DSTableRateText: View {
                 .foregroundStyle(.quaternary)
                 .lineLimit(1)
         } else {
-            let sp = MetricTextSplitter.splitFormatted(Fmt.menuRate(bytesPerSec))
+            let sp = MetricTextSplitter.splitFormatted(Fmt.menuRate(bytesPerSec, unit: envUnit))
             HStack(alignment: .firstTextBaseline, spacing: 2.5) {
                 Text(verbatim: sp.number)
                     .font(.system(size: fontSize, weight: weight, design: .rounded))

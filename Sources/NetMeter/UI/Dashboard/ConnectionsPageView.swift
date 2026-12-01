@@ -108,14 +108,22 @@ struct ConnectionsPageView: View {
     }
 
     var body: some View {
+        let curApps = availableApps
+        let curConnections = appState.connectionsViewMode == .activeSockets ? filteredConnections : []
+        let curListening = appState.connectionsViewMode == .listeningPorts ? filteredListeningPorts : []
+
         VStack(spacing: 0) {
-            filterHeader
+            filterHeader(
+                curApps: curApps,
+                filteredConnectionCount: curConnections.count,
+                filteredListeningCount: curListening.count
+            )
             Divider()
 
             if appState.connectionsViewMode == .activeSockets {
-                activeSocketsBody
+                activeSocketsBody(curConnections)
             } else {
-                listeningPortsBody
+                listeningPortsBody(curListening)
             }
         }
         .onAppear {
@@ -164,12 +172,16 @@ struct ConnectionsPageView: View {
 
     // MARK: - 顶部统一切换与筛选栏
 
-    private var selectedAppDisplayLabel: String {
+    private func selectedAppDisplayLabel(_ curApps: [(proc: String, name: String)]) -> String {
         if selectedAppProcess == "__ALL__" { return "全部应用" }
-        return availableApps.first(where: { $0.proc == selectedAppProcess })?.name ?? selectedAppProcess
+        return curApps.first(where: { $0.proc == selectedAppProcess })?.name ?? selectedAppProcess
     }
 
-    private var filterHeader: some View {
+    private func filterHeader(
+        curApps: [(proc: String, name: String)],
+        filteredConnectionCount: Int,
+        filteredListeningCount: Int
+    ) -> some View {
         HStack(spacing: DS.Space.xs + 2) {
             DSSegmentedControl(
                 selection: $appState.connectionsViewMode,
@@ -194,9 +206,9 @@ struct ConnectionsPageView: View {
                             Text("全部应用")
                         }
                     }
-                    if !availableApps.isEmpty {
+                    if !curApps.isEmpty {
                         Divider()
-                        ForEach(availableApps, id: \.proc) { item in
+                        ForEach(curApps, id: \.proc) { item in
                             Button {
                                 selectedAppProcess = item.proc
                             } label: {
@@ -213,7 +225,7 @@ struct ConnectionsPageView: View {
                         Image(systemName: "app.badge")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
-                        Text(verbatim: selectedAppDisplayLabel)
+                        Text(verbatim: selectedAppDisplayLabel(curApps))
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
                             .frame(maxWidth: 112, alignment: .leading)
@@ -232,7 +244,7 @@ struct ConnectionsPageView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize(horizontal: true, vertical: false)
 
-                Text(verbatim: "\(filteredConnections.count) 条")
+                Text(verbatim: "\(filteredConnectionCount) 条")
                     .font(DS.Typography.secondary)
                     .monospacedDigit()
                     .lineLimit(1)
@@ -281,7 +293,7 @@ struct ConnectionsPageView: View {
 
                 let exposedCount = listeningPorts.filter(\.isExposedToLAN).count
                 HStack(spacing: 6) {
-                    Text(verbatim: "\(filteredListeningPorts.count) 个端口")
+                    Text(verbatim: "\(filteredListeningCount) 个端口")
                         .font(DS.Typography.secondary)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -331,8 +343,8 @@ struct ConnectionsPageView: View {
     // MARK: - 视图 A：实时活跃连接表格（带国旗/地区标签）
 
     @ViewBuilder
-    private var activeSocketsBody: some View {
-        if filteredConnections.isEmpty {
+    private func activeSocketsBody(_ items: [ActiveConnection]) -> some View {
+        if items.isEmpty {
             DSEmptyStateView(
                 symbol: "point.3.connected.trianglepath.dotted",
                 title: "暂无匹配的实时连接",
@@ -348,7 +360,7 @@ struct ConnectionsPageView: View {
             )
             .frame(maxHeight: .infinity)
         } else {
-            Table(filteredConnections) {
+            Table(items) {
                 TableColumn("应用") { conn in
                     HStack(spacing: DS.Space.xs) {
                         Image(nsImage: AppResolver.shared.icon(rawName: conn.process, bundleId: conn.bundleId, path: conn.path))
@@ -458,7 +470,7 @@ struct ConnectionsPageView: View {
     // MARK: - 视图 B：本机监听端口管家（LISTEN Port Monitor）
 
     @ViewBuilder
-    private var listeningPortsBody: some View {
+    private func listeningPortsBody(_ items: [ListeningPortItem]) -> some View {
         if isScanningPorts && listeningPorts.isEmpty {
             VStack(spacing: DS.Space.sm) {
                 ForEach(0..<6, id: \.self) { _ in
@@ -467,7 +479,7 @@ struct ConnectionsPageView: View {
             }
             .padding(DS.Space.lg)
             .frame(maxHeight: .infinity, alignment: .top)
-        } else if filteredListeningPorts.isEmpty {
+        } else if items.isEmpty {
             DSEmptyStateView(
                 symbol: "server.rack",
                 title: "没有匹配的 TCP 监听端口",
@@ -482,7 +494,7 @@ struct ConnectionsPageView: View {
             )
             .frame(maxHeight: .infinity)
         } else {
-            Table(filteredListeningPorts) {
+            Table(items) {
                 TableColumn("监听端口") { item in
                     HStack(spacing: 6) {
                         Text(verbatim: ":\(item.port)")
@@ -662,6 +674,29 @@ struct ConnectionsPageView: View {
                         .font(DS.Typography.monoCaption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                }
+            }
+            .contextMenu {
+                if !conn.isLAN {
+                    Button {
+                        appState.inspectTargetInIPAudit(conn.remoteAddress)
+                    } label: {
+                        Label("在 IP 体检中心深查 \(conn.remoteAddress)", systemImage: "bolt.shield")
+                    }
+                }
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(conn.remoteAddress, forType: .string)
+                } label: {
+                    Label("复制远端 IP 地址", systemImage: "doc.on.doc")
+                }
+                if let ptr {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(ptr, forType: .string)
+                    } label: {
+                        Label("复制反向域名 (\(ptr))", systemImage: "link")
+                    }
                 }
             }
         }

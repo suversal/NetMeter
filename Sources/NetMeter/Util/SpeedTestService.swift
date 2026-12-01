@@ -64,24 +64,89 @@ final class SpeedTestService: ObservableObject {
         self.runningProcess = proc
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let outRead = outPipe.fileHandleForReading
+            let errRead = errPipe.fileHandleForReading
             do {
                 try proc.run()
             } catch {
+                try? outRead.close()
+                try? errRead.close()
+                try? outPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
                 DispatchQueue.main.async {
                     self?.finishWithError("无法启动系统测速服务")
                 }
                 return
             }
 
-            let stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let stderrData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let pid = proc.processIdentifier
+            if pid > 0 { _ = setpgid(pid, pid) }
+
+            final class PipeBuffer: @unchecked Sendable {
+                var stdout = Data()
+                var stderr = Data()
+                var timedOut = false
+                let lock = NSLock()
+            }
+            let buf = PipeBuffer()
+
+            // 25s 硬超时看门狗，防止门户网络或死代理导致 networkQuality 永久挂起
+            let watchdog = DispatchWorkItem {
+                buf.lock.lock()
+                buf.timedOut = true
+                buf.lock.unlock()
+                if pid > 0 { _ = kill(-pid, SIGTERM) }
+                if proc.isRunning { proc.terminate() }
+                usleep(200_000)
+                if pid > 0 {
+                    _ = kill(-pid, SIGKILL)
+                    _ = kill(pid, SIGKILL)
+                }
+                try? outRead.close()
+                try? errRead.close()
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25.0, execute: watchdog)
+
+            // 并发读取 stdout 与 stderr，彻底消除双管道满缓冲死锁
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let d = (try? outRead.readToEnd()) ?? Data()
+                buf.lock.lock()
+                buf.stdout = d
+                buf.lock.unlock()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let d = (try? errRead.readToEnd()) ?? Data()
+                buf.lock.lock()
+                buf.stderr = d
+                buf.lock.unlock()
+                group.leave()
+            }
+
+            group.wait()
             proc.waitUntilExit()
+            watchdog.cancel()
+            try? outRead.close()
+            try? errRead.close()
+
+            buf.lock.lock()
+            let stdoutData = buf.stdout
+            let stderrData = buf.stderr
+            let didTimeout = buf.timedOut
+            buf.lock.unlock()
 
             let exitCode = proc.terminationStatus
             let reason = proc.terminationReason
 
             DispatchQueue.main.async {
                 guard let self else { return }
+                if didTimeout {
+                    self.finishWithError("测速连接超时（>25 秒），请检查当前网络连通性或代理状态")
+                    return
+                }
                 // 若用户主动取消，静默复位
                 if reason == .uncaughtSignal || !self.isRunning {
                     self.cleanupState()

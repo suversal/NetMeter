@@ -22,6 +22,7 @@ struct FlowSampleOutput: Sendable {
     let now: Date
     let dt: TimeInterval
     let nettopAvailable: Bool
+    var discoveredProxyPorts: [Int] = []
     var wanUpDelta: UInt64
     var wanDownDelta: UInt64
     var lanUpDelta: UInt64
@@ -32,8 +33,131 @@ struct FlowSampleOutput: Sendable {
     let activeConnections: [ActiveConnection]
 }
 
+/// 常驻流式 nettop 帧缓冲器：有活跃流量时保持单一 `nettop -l 0 -s 2` 管道长连接（零 2s fork/exec 风暴），静默期自动休眠归零
+private final class StreamingNettopSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var pipe: Pipe?
+    private var partialLine: String = ""
+    private var currentFrameLines: [String] = []
+    private var latestCompletedFrame: (ts: TimeInterval, text: String)?
+    private var streamUnsupported: Bool = false
+
+    func stop() {
+        lock.lock()
+        let proc = process
+        let p = pipe
+        process = nil
+        pipe = nil
+        partialLine = ""
+        currentFrameLines.removeAll(keepingCapacity: false)
+        latestCompletedFrame = nil
+        lock.unlock()
+
+        p?.fileHandleForReading.readabilityHandler = nil
+        try? p?.fileHandleForReading.close()
+        if let proc, proc.isRunning {
+            let pid = proc.processIdentifier
+            proc.terminate()
+            if pid > 0 { _ = kill(pid, SIGKILL) }
+        }
+    }
+
+    func fetchFreshFrameText(maxAgeSeconds: TimeInterval = 7.5) -> String? {
+        lock.lock()
+        if streamUnsupported {
+            lock.unlock()
+            return nil
+        }
+        let running = process?.isRunning == true
+        let cached = latestCompletedFrame
+        lock.unlock()
+
+        if !running {
+            startStream()
+        }
+        if let cached, (Date().timeIntervalSince1970 - cached.ts) <= maxAgeSeconds {
+            return cached.text
+        }
+        return nil
+    }
+
+    private func startStream() {
+        lock.lock()
+        if process?.isRunning == true || streamUnsupported {
+            lock.unlock()
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+        p.arguments = ["-l", "0", "-s", "2", "-x", "-n", "-J", "interface,state,bytes_in,bytes_out"]
+        let outPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+
+        do {
+            try p.run()
+        } catch {
+            streamUnsupported = true
+            lock.unlock()
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            return
+        }
+
+        process = p
+        pipe = outPipe
+        partialLine = ""
+        currentFrameLines.removeAll(keepingCapacity: true)
+        lock.unlock()
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard let self else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                self.lock.lock()
+                if self.latestCompletedFrame == nil {
+                    // 沙箱或受限环境下 nettop 立即退出，标记回退避免反复重启
+                    self.streamUnsupported = true
+                }
+                self.process = nil
+                self.pipe = nil
+                self.lock.unlock()
+                return
+            }
+            guard let chunk = String(data: data, encoding: .utf8) else { return }
+            self.consumeChunk(chunk)
+        }
+    }
+
+    private func consumeChunk(_ chunk: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let combined = partialLine + chunk
+        var lines = combined.components(separatedBy: "\n")
+        partialLine = lines.popLast() ?? ""
+
+        for rawLine in lines {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+            guard !line.isEmpty else { continue }
+            if line.contains("interface,state,bytes_in,bytes_out") {
+                if currentFrameLines.count >= 1 {
+                    latestCompletedFrame = (Date().timeIntervalSince1970, currentFrameLines.joined(separator: "\n"))
+                }
+                currentFrameLines.removeAll(keepingCapacity: true)
+                currentFrameLines.append(line)
+            } else if !currentFrameLines.isEmpty {
+                currentFrameLines.append(line)
+            }
+        }
+    }
+}
+
 /// 逐连接 nettop 采样器（采集物理网卡连接、经代理客户端连接及 A4 公网远端去向增量）
 final class FlowSampler: @unchecked Sendable {
+    private let streamSession = StreamingNettopSession()
     private struct ConnSnapshot {
         let procToken: String
         let rawName: String
@@ -60,6 +184,14 @@ final class FlowSampler: @unchecked Sendable {
 
     var currentProxyPorts: [Int] {
         discoveredProxyPorts.compactMap { Int($0) }.sorted()
+    }
+
+    deinit {
+        streamSession.stop()
+    }
+
+    func suspendStreaming() {
+        streamSession.stop()
     }
 
     func establishInitialBaseline(customRules: [CIDRRule]) {
@@ -89,12 +221,22 @@ final class FlowSampler: @unchecked Sendable {
         let nowTs = now.timeIntervalSince1970
         let dt = max(0.2, now.timeIntervalSince(lastSampleTime))
 
-        guard let out = SafeProcessRunner.run(
-            executable: "/usr/bin/nettop",
-            arguments: ["-L", "1", "-x", "-n", "-J", "interface,state,bytes_in,bytes_out"],
-            timeout: 8.0
-        ), !out.timedOut, out.status == 0,
-        let text = String(data: out.stdout, encoding: .utf8) else {
+        // 优先从常驻流式管道内存快照读取最新完整帧（0 次 fork/exec 开销）；首帧就绪前自动单次采集兜底
+        let rawText: String? = {
+            if let streamed = streamSession.fetchFreshFrameText() {
+                return streamed
+            }
+            guard let out = SafeProcessRunner.run(
+                executable: "/usr/bin/nettop",
+                arguments: ["-L", "1", "-x", "-n", "-J", "interface,state,bytes_in,bytes_out"],
+                timeout: 6.0
+            ), !out.timedOut, out.status == 0 else {
+                return nil
+            }
+            return String(data: out.stdout, encoding: .utf8)
+        }()
+
+        guard let text = rawText else {
             nettopAvailable = false
             lastSampleTime = now
             return FlowSampleOutput(
@@ -142,6 +284,7 @@ final class FlowSampler: @unchecked Sendable {
 
         var physicalMap: [String: ConnSnapshot] = [:]
         var rawCandidateProxyFlows: [ConnSnapshot] = []
+        var hasActiveProxyCore = false
         var curProcToken = ""
         var curRawName = ""
         var curPid: Int32? = nil
@@ -193,8 +336,11 @@ final class FlowSampler: @unchecked Sendable {
                 let iface = String(ifaceSub)
 
                 if Counters.isCounted(iface) {
+                    if ProxyDetector.isProxyCore(curRawName) {
+                        hasActiveProxyCore = true
+                    }
                     let firstCol = String(firstSub)
-                    let key = "\(curProcToken)|\(firstCol)"
+                    let key = "\(curProcToken)|\(iface)|\(firstCol)"
                     if var existing = physicalMap[key] {
                         existing.bytesIn &+= bIn
                         existing.bytesOut &+= bOut
@@ -211,8 +357,10 @@ final class FlowSampler: @unchecked Sendable {
                             bytesOut: bOut
                         )
                     }
-                } else if ProxyDetector.isProxyCore(curRawName), ifaceSub == "lo0" || ifaceSub.isEmpty {
-                    if discoveredProxyPorts.count < 32,
+                } else if ProxyDetector.isProxyCore(curRawName), ifaceSub == "lo0" || ifaceSub.isEmpty || ifaceSub.hasPrefix("utun") {
+                    hasActiveProxyCore = true
+                    if (ifaceSub == "lo0" || ifaceSub.isEmpty),
+                       discoveredProxyPorts.count < 32,
                        stateSub.lowercased().hasPrefix("listen"),
                        let parsed = LANClassifier.parseFlow(String(firstSub)),
                        !parsed.localPort.isEmpty, parsed.localPort != "*",
@@ -323,7 +471,7 @@ final class FlowSampler: @unchecked Sendable {
                 let connUpRate = isBaselineEstablished ? (Double(dOut) / dt) : 0
                 let connDownRate = isBaselineEstablished ? (Double(dIn) / dt) : 0
                 activeList.append(ActiveConnection(
-                    id: "\(key)|\(snap.iface)",
+                    id: key,
                     process: snap.rawName,
                     pid: snap.pid,
                     displayName: resolved.displayName,
@@ -346,34 +494,38 @@ final class FlowSampler: @unchecked Sendable {
         }
 
         var proxyFlowMap: [String: (snap: ConnSnapshot, remoteIP: String)] = [:]
-        for snap in rawCandidateProxyFlows {
-            guard let parsed = LANClassifier.parseFlow(snap.flow), !parsed.isWildcard else { continue }
-            var isProxyClient = false
-            var realPublicHint = ""
-            if snap.iface.hasPrefix("utun") {
-                let lowerAddr = parsed.remoteAddress.lowercased()
-                let isFakeIPv6 = lowerAddr.hasPrefix("fdfe:dcba:") || lowerAddr.hasPrefix("2001:2:") || lowerAddr.hasPrefix("fc00:")
-                let isFakeIPv4 = parsed.remoteAddress.hasPrefix("198.18.") || parsed.remoteAddress.hasPrefix("198.19.")
-                if isFakeIPv6 || !LANClassifier.isLAN(parsed: parsed, customRules: customRules) {
-                    isProxyClient = true
-                    if !isFakeIPv4 && !isFakeIPv6 {
-                        realPublicHint = parsed.remoteAddress
+        if hasActiveProxyCore {
+            for snap in rawCandidateProxyFlows {
+                guard let parsed = LANClassifier.parseFlow(snap.flow), !parsed.isWildcard else { continue }
+                // 排除 Tailscale / ZeroTier 等点对点虚拟组网地址（100.64.0.0/10, fd7a:115c:a1e0::/48），防止将其误判为 Clash 代理客户端流量
+                if LANClassifier.isOverlayOrCGNAT(parsed.remoteAddress, isV6: parsed.isIPv6) {
+                    continue
+                }
+                var isProxyClient = false
+                var realPublicHint = ""
+                if snap.iface.hasPrefix("utun") {
+                    let isFake = LANClassifier.isFakeIP(parsed.remoteAddress, isV6: parsed.isIPv6)
+                    if isFake || !LANClassifier.isLAN(parsed: parsed, customRules: customRules) {
+                        isProxyClient = true
+                        if !isFake {
+                            realPublicHint = parsed.remoteAddress
+                        }
+                    }
+                } else if snap.iface == "lo0" {
+                    if discoveredProxyPorts.contains(parsed.remotePort) && !discoveredProxyPorts.contains(parsed.localPort) {
+                        isProxyClient = true
                     }
                 }
-            } else if snap.iface == "lo0" {
-                if discoveredProxyPorts.contains(parsed.remotePort) && !discoveredProxyPorts.contains(parsed.localPort) {
-                    isProxyClient = true
-                }
-            }
-            guard isProxyClient else { continue }
+                guard isProxyClient else { continue }
 
-            let pKey = "\(snap.procToken)|\(snap.iface)|\(snap.flow)"
-            if var ex = proxyFlowMap[pKey] {
-                ex.snap.bytesIn &+= snap.bytesIn
-                ex.snap.bytesOut &+= snap.bytesOut
-                proxyFlowMap[pKey] = ex
-            } else {
-                proxyFlowMap[pKey] = (snap, realPublicHint)
+                let pKey = "\(snap.procToken)|\(snap.iface)|\(snap.flow)"
+                if var ex = proxyFlowMap[pKey] {
+                    ex.snap.bytesIn &+= snap.bytesIn
+                    ex.snap.bytesOut &+= snap.bytesOut
+                    proxyFlowMap[pKey] = ex
+                } else {
+                    proxyFlowMap[pKey] = (snap, realPublicHint)
+                }
             }
         }
 
@@ -447,6 +599,7 @@ final class FlowSampler: @unchecked Sendable {
             now: now,
             dt: dt,
             nettopAvailable: true,
+            discoveredProxyPorts: currentProxyPorts,
             wanUpDelta: wanUpTotal,
             wanDownDelta: wanDownTotal,
             lanUpDelta: lanUpTotal,

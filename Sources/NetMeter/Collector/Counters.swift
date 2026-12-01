@@ -6,15 +6,20 @@ struct IfStat: Equatable, Sendable {
     var obytes: UInt64
 }
 
-/// 带超时保护的子进程执行器（防止管道满死锁、僵尸进程或挂起；超时强制 SIGTERM + SIGKILL）
+/// 带超时保护与进程组清理的子进程执行器（防止管道满死锁、孙进程残留持有管道或挂起）
 enum SafeProcessRunner {
-    struct Output {
+    struct Output: Sendable {
         let status: Int32
         let timedOut: Bool
         let stdout: Data
     }
 
-    static func run(executable: String, arguments: [String], timeout: TimeInterval = 8.0) -> Output? {
+    static func run(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval = 8.0,
+        maxStdoutBytes: Int = 16 * 1024 * 1024
+    ) -> Output? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
@@ -23,6 +28,7 @@ enum SafeProcessRunner {
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
 
+        // 放入独立进程组（通过进程自身 pid 信号与管道强制关闭兜底，避免 /bin/sh 孙进程锁死 read）
         do {
             try p.run()
         } catch {
@@ -32,36 +38,62 @@ enum SafeProcessRunner {
         }
 
         let pid = p.processIdentifier
-        final class TimeoutFlag: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value = false
-            func mark() { lock.lock(); value = true; lock.unlock() }
-            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        if pid > 0 {
+            _ = setpgid(pid, pid)
         }
-        let flag = TimeoutFlag()
+
+        final class TimeoutState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var timedOut = false
+            func mark() { lock.lock(); timedOut = true; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return timedOut }
+        }
+        let state = TimeoutState()
+        let readHandle = pipe.fileHandleForReading
 
         let watchdog = DispatchWorkItem {
-            flag.mark()
+            state.mark()
+            if pid > 0 {
+                _ = kill(-pid, SIGTERM)
+            }
             if p.isRunning {
                 p.terminate()
-                usleep(200_000)
-                if p.isRunning && pid > 0 {
-                    kill(pid, SIGKILL)
-                }
             }
+            usleep(150_000)
+            if pid > 0 {
+                _ = kill(-pid, SIGKILL)
+                _ = kill(pid, SIGKILL)
+            }
+            // 关闭读端以唤醒可能被残留孙进程阻塞的阻塞读循环
+            try? readHandle.close()
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        var buffer = Data()
+        let chunkSize = 65_536
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try readHandle.read(upToCount: chunkSize)
+            } catch {
+                break
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            if buffer.count < maxStdoutBytes {
+                let remain = maxStdoutBytes - buffer.count
+                buffer.append(chunk.prefix(remain))
+            }
+        }
+
         p.waitUntilExit()
         watchdog.cancel()
-        try? pipe.fileHandleForReading.close()
+        try? readHandle.close()
 
-        return Output(status: p.terminationStatus, timedOut: flag.get(), stdout: data)
+        return Output(status: p.terminationStatus, timedOut: state.get(), stdout: buffer)
     }
 }
 
-/// 读取内核物理网卡计数器（完整保留 PRD 第 1 节已验证逻辑）
+/// 读取内核物理网卡计数器（支持 32 位真回绕与网卡拔插重置甄别）
 enum Counters {
     private static let rtmIfInfo2: Int32 = 0x12   // RTM_IFINFO2
     private static let netRtIfList2: Int32 = 6    // NET_RT_IFLIST2
@@ -107,12 +139,21 @@ enum Counters {
         interfaces().filter { isCounted($0.key) }
     }
 
-    /// 新版 macOS 对普通 App 返回的 sysctl 计数器在 32 位（4GB）回绕并按 1KB 取整，
-    /// 采用回绕感知算法计算增量（采样间隔 ≤ 2 秒）。
-    static func delta(_ cur: UInt64, _ prev: UInt64) -> UInt64 {
+    /// 新版 macOS 对普通 App 返回的 sysctl 计数器在 32 位（4 GiB）回绕并按 1 KB 取整。
+    /// 区分「真实 32 位溢出回绕」与「USB 网卡拔插 / 驱动重置归零」：
+    /// 仅当回绕跨越量不超过物理链路合理上限（默认按 5 Gbps * dt，下限 256 MiB）且前值接近 4 GiB 高位时才视为回绕，否则按重置处理。
+    static func delta(_ cur: UInt64, _ prev: UInt64, dt: TimeInterval = 2.0) -> UInt64 {
         if cur >= prev { return cur - prev }
         let wrap: UInt64 = 1 << 32
-        if prev < wrap && cur < wrap { return cur + wrap - prev }
+        if prev < wrap && cur < wrap {
+            let wrapCandidate = cur &+ wrap - prev
+            let clampedDt = min(max(dt, 0.5), 15.0)
+            let maxPlausibleBytes = max(UInt64(256 * 1024 * 1024), UInt64(clampedDt * 625_000_000.0))
+            // 真回绕前值必然处于 32 位高半区（≥ 2 GiB）且单周期增量在物理带宽上限内
+            if prev >= (wrap / 2) && wrapCandidate <= maxPlausibleBytes {
+                return wrapCandidate
+            }
+        }
         return cur
     }
 

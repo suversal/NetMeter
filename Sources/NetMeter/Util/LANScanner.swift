@@ -65,21 +65,18 @@ enum LANScanner {
         localIP: String,
         completion: @escaping @MainActor @Sendable ([LANDeviceItem]) -> Void
     ) {
-        let collector = BonjourNameCollector()
         DispatchQueue.main.async {
+            let collector = BonjourNameCollector()
             collector.startBrowse()
-        }
-
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.5) {
-            var bonjourNames: [String: String] = [:]
-            DispatchQueue.main.sync {
-                bonjourNames = collector.ipToName
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                let bonjourNames = collector.ipToName
                 collector.stopAll()
-            }
-
-            let devices = parseARPTable(localIP: localIP, bonjourMap: bonjourNames)
-            DispatchQueue.main.async {
-                completion(devices)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let devices = parseARPTable(localIP: localIP, bonjourMap: bonjourNames)
+                    DispatchQueue.main.async {
+                        completion(devices)
+                    }
+                }
             }
         }
     }

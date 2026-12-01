@@ -50,6 +50,7 @@ enum ScreenCaptureHelper {
                 SectionSpec(key: "destinations", section: .destinations, settleMs: 450),
                 SectionSpec(key: "events", section: .events, settleMs: 450),
                 SectionSpec(key: "history", section: .history, settleMs: 500),
+                SectionSpec(key: "ai_guard", section: .aiGuard, settleMs: 400),
                 SectionSpec(key: "ip_audit", section: .ipAudit, settleMs: 400),
                 SectionSpec(key: "network_control", section: .networkControl, settleMs: 450),
                 SectionSpec(key: "toolbox", section: .toolbox, settleMs: 450),
@@ -168,7 +169,7 @@ enum ScreenCaptureHelper {
                     Divider().frame(height: 18)
                     VStack(alignment: .trailing, spacing: 0) {
                         Text(verbatim: "↑ \(liveUp)").font(.system(size: 9, weight: .semibold, design: .monospaced)).foregroundStyle(DS.Colors.statusAnomaly)
-                        Text(verbatim: "↓ \(liveDown)").font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(DS.Colors.statusAnomaly)
+                        Text(verbatim: "↓ \(liveDown)").font(.system(size: 9, weight: .medium, design: .monospaced))
                     }
                 }
                 .padding(.horizontal, DS.Space.md)
@@ -184,11 +185,12 @@ enum ScreenCaptureHelper {
             // 5. 导出正式双页 A4 对账报告 PDF 并栅格化第 1 页与第 2 页 PNG
             let now = Date()
             let cyc = TimeBucket.billingCycleRange(now: now, startDay: appState.settings.billingStartDay)
+            let clampedEndTs = max(Int(cyc.start.timeIntervalSince1970) + 86400, min(TimeBucket.endOfDay(now), Int(cyc.end.timeIntervalSince1970)))
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 PDFReportGenerator.buildPayloadAsync(
                     appState: appState,
                     startTs: Int(cyc.start.timeIntervalSince1970),
-                    endTs: Int(cyc.end.timeIntervalSince1970),
+                    endTs: clampedEndTs,
                     rangeLabel: "\(Fmt.dayKeyFormatter.string(from: cyc.start)) 至 \(Fmt.dayKeyFormatter.string(from: now)) (本周期)"
                 ) { payload in
                     let data = PDFReportGenerator.renderPDFData(payload: payload)

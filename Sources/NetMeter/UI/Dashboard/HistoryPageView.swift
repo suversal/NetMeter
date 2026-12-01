@@ -20,11 +20,20 @@ struct HistoryPageView: View {
     @State private var heatmapCells: [HeatmapCell]
     @State private var hoveredRow: PeriodTrafficRow?
     @State private var hoveredHeatCell: HeatmapCell?
+    @State private var heatmapGridWidth: CGFloat = 600
     @State private var drilldownSnapshot: Database.TimeMachineDrilldownSnapshot? = nil
     @State private var isLoadingDrilldown: Bool = false
-    @State private var sortOrder: [KeyPathComparator<PeriodTrafficRow>] = [
-        .init(\.key, order: .reverse)
-    ]
+    enum HistorySortField {
+        case period
+        case wanUp
+        case wanDown
+        case idleWanUp
+        case unclassifiedUp
+        case totalUp
+    }
+
+    @State private var sortField: HistorySortField = .period
+    @State private var sortAscending: Bool = false
 
     init(
         appState: AppState,
@@ -47,7 +56,24 @@ struct HistoryPageView: View {
         let visible = rows.filter { r in
             r.startTs >= sinceStartTs || r.bucket.totalUp > 0 || r.bucket.totalDown > 0
         }
-        return visible.sorted(using: sortOrder)
+        return visible.sorted { a, b in
+            let cmp: Bool
+            switch sortField {
+            case .period:
+                cmp = a.key < b.key
+            case .wanUp:
+                cmp = a.bucket.wanUp != b.bucket.wanUp ? (a.bucket.wanUp < b.bucket.wanUp) : (a.key < b.key)
+            case .wanDown:
+                cmp = a.bucket.wanDown != b.bucket.wanDown ? (a.bucket.wanDown < b.bucket.wanDown) : (a.key < b.key)
+            case .idleWanUp:
+                cmp = a.bucket.idleWanUp != b.bucket.idleWanUp ? (a.bucket.idleWanUp < b.bucket.idleWanUp) : (a.key < b.key)
+            case .unclassifiedUp:
+                cmp = a.bucket.unclassifiedUp != b.bucket.unclassifiedUp ? (a.bucket.unclassifiedUp < b.bucket.unclassifiedUp) : (a.key < b.key)
+            case .totalUp:
+                cmp = a.bucket.totalUp != b.bucket.totalUp ? (a.bucket.totalUp < b.bucket.totalUp) : (a.key < b.key)
+            }
+            return sortAscending ? cmp : !cmp
+        }
     }
 
     private var totalBucket: TrafficBucket {
@@ -306,6 +332,12 @@ struct HistoryPageView: View {
                                 .fill(Color.clear)
                                 .contentShape(Rectangle())
                                 .onContinuousHover { phase in
+                                    if DSScrollActivityMonitor.shared.isLiveScrolling {
+                                        if hoveredRow != nil {
+                                            hoveredRow = nil
+                                        }
+                                        return
+                                    }
                                     switch phase {
                                     case .active(let loc):
                                         if let plotFrame = proxy.plotFrame {
@@ -397,39 +429,104 @@ struct HistoryPageView: View {
                         }
                     }
 
-                    ForEach(0..<7, id: \.self) { w in
-                        HStack(spacing: 3) {
-                            Text(verbatim: Self.weekdayLabels[w])
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, alignment: .leading)
+                    HStack(alignment: .top, spacing: 3) {
+                        VStack(spacing: 3) {
+                            ForEach(0..<7, id: \.self) { w in
+                                Text(verbatim: Self.weekdayLabels[w])
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 32, height: 16, alignment: .leading)
+                            }
+                        }
 
-                            ForEach(0..<24, id: \.self) { h in
+                        Canvas { ctx, size in
+                            let cols = 24
+                            let rowsCount = 7
+                            let gap: CGFloat = 3
+                            let cellW = max(2, (size.width - CGFloat(cols - 1) * gap) / CGFloat(cols))
+                            let cellH: CGFloat = 16
+                            let minFloor = 65_536.0
+                            let den = max(0.3, log10(max(2.0, Double(maxCell) / minFloor + 1.0)))
+                            let emptyColor = DS.Colors.subtleFill(colorScheme)
+                            let baseUpload = DS.Colors.upload
+
+                            for w in 0..<rowsCount {
+                                let y = CGFloat(w) * (cellH + gap)
+                                for h in 0..<cols {
+                                    let idx = w * 24 + h
+                                    let bytes = idx < heatmapCells.count ? heatmapCells[idx].wanUpBytes : 0
+                                    let x = CGFloat(h) * (cellW + gap)
+                                    let rect = CGRect(x: x, y: y, width: cellW, height: cellH)
+                                    let path = Path(roundedRect: rect, cornerRadius: 3)
+
+                                    if bytes == 0 {
+                                        ctx.fill(path, with: .color(emptyColor))
+                                    } else {
+                                        let num = log10(max(1.0, Double(bytes) / minFloor + 1.0))
+                                        let logNorm = min(1.0, max(0.08, num / den))
+                                        ctx.fill(path, with: .color(baseUpload.opacity(0.20 + 0.75 * logNorm)))
+                                    }
+
+                                    if let hc = hoveredHeatCell, hc.weekday == w && hc.hour == h {
+                                        ctx.stroke(
+                                            Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 2.5),
+                                            with: .color(Color.primary.opacity(0.55)),
+                                            lineWidth: 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 7 * 16 + 6 * 3)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            if DSScrollActivityMonitor.shared.isLiveScrolling {
+                                if hoveredHeatCell != nil {
+                                    hoveredHeatCell = nil
+                                }
+                                return
+                            }
+                            switch phase {
+                            case .active(let loc):
+                                let gridW = max(1, heatmapGridWidth)
+                                guard loc.x >= 0, loc.x <= gridW, loc.y >= 0, loc.y < 133 else {
+                                    if hoveredHeatCell != nil { hoveredHeatCell = nil }
+                                    return
+                                }
+                                let h = min(23, max(0, Int((loc.x / gridW) * 24.0)))
+                                let w = min(6, max(0, Int(loc.y / 19.0)))
                                 let idx = w * 24 + h
-                                let cell = idx < heatmapCells.count ? heatmapCells[idx] : HeatmapCell(weekday: w, hour: h, wanUpBytes: 0)
-                                let ratio = cell.wanUpBytes > 0 ? (Double(cell.wanUpBytes) / Double(maxCell)) : 0
-                                let fillColor: Color = cell.wanUpBytes == 0
-                                    ? DS.Colors.subtleFill(colorScheme)
-                                    : DS.Colors.upload.opacity(0.18 + 0.82 * pow(ratio, 0.65))
-
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .fill(fillColor)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 16)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                            .strokeBorder(hoveredHeatCell?.id == cell.id ? Color.primary.opacity(0.55) : Color.clear, lineWidth: 1)
-                                    )
-                                    .onHover { inside in
-                                        if inside {
-                                            hoveredHeatCell = cell
-                                        } else if hoveredHeatCell?.id == cell.id {
-                                            hoveredHeatCell = nil
+                                let nextCell = idx < heatmapCells.count
+                                    ? heatmapCells[idx]
+                                    : HeatmapCell(weekday: w, hour: h, wanUpBytes: 0)
+                                if hoveredHeatCell?.id != nextCell.id {
+                                    hoveredHeatCell = nextCell
+                                }
+                            case .ended:
+                                if hoveredHeatCell != nil {
+                                    hoveredHeatCell = nil
+                                }
+                            }
+                        }
+                        .background(
+                            GeometryReader { gridGeo in
+                                Color.clear
+                                    .onAppear {
+                                        if gridGeo.size.width > 10 {
+                                            heatmapGridWidth = gridGeo.size.width
                                         }
                                     }
-                                    .onTapGesture {
-                                        triggerHeatmapCellDrilldown(cell)
+                                    .onChange(of: gridGeo.size.width) { _, newW in
+                                        if newW > 10 && abs(heatmapGridWidth - newW) > 0.5 {
+                                            heatmapGridWidth = newW
+                                        }
                                     }
+                            }
+                        )
+                        .onTapGesture {
+                            if let cell = hoveredHeatCell {
+                                triggerHeatmapCellDrilldown(cell)
                             }
                         }
                     }
@@ -475,56 +572,117 @@ struct HistoryPageView: View {
     }
 
     private var tableCard: some View {
-        let dynamicHeight = CGFloat(min(14, max(4, sortedTableRows.count))) * 34 + 34
+        let displayRows = sortedTableRows
         return DSCard(padding: 0) {
-            Table(sortedTableRows, sortOrder: $sortOrder) {
-                TableColumn(granularity == .daily ? "日期" : "月份", value: \.key) { r in
-                    Text(verbatim: r.key)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                }
-                .width(min: 86, ideal: 102, max: 140)
-
-                TableColumn("公网 ↑", value: \.bucket.wanUp) { r in
-                    DSTableBytesText(bytes: r.bucket.wanUp, color: DS.Colors.upload)
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    historySortHeaderButton(title: granularity == .daily ? "日期" : "月份", field: .period, alignLeading: true)
+                        .frame(width: 108, alignment: .leading)
+                    historySortHeaderButton(title: "公网 ↑", field: .wanUp)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    historySortHeaderButton(title: "公网 ↓", field: .wanDown)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    historySortHeaderButton(title: "空闲 ↑", field: .idleWanUp)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    Text("局域网")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    HStack(spacing: 2) {
+                        historySortHeaderButton(title: "未归类 ↑", field: .unclassifiedUp)
+                        DSInfoHint(
+                            text: "物理网卡总上传减去公网与内网上传的差值，包含软件未运行期间网卡累计差额、TCP ACK 确认包与二/三层协议帧头。",
+                            id: "hist_hint_unclass"
+                        )
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    historySortHeaderButton(title: "接口总上传", field: .totalUp)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .width(min: 70, ideal: 88, max: 145)
+                .padding(.horizontal, DS.Space.md)
+                .frame(height: 34)
+                .background(DS.Colors.subtleFill(colorScheme))
 
-                TableColumn("公网 ↓", value: \.bucket.wanDown) { r in
-                    DSTableBytesText(bytes: r.bucket.wanDown, color: DS.Colors.download, weight: .medium)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 70, ideal: 88, max: 145)
+                Divider()
 
-                TableColumn("空闲 ↑", value: \.bucket.idleWanUp) { r in
-                    DSTableBytesText(bytes: r.bucket.idleWanUp, color: DS.Colors.statusNotice, weight: .medium)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 68, ideal: 84, max: 135)
+                if displayRows.isEmpty {
+                    Text("所选周期暂无历史流量记录")
+                        .font(DS.Typography.secondary)
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                } else {
+                    ForEach(Array(displayRows.enumerated()), id: \.element.id) { idx, r in
+                        if idx > 0 {
+                            Divider().opacity(0.35)
+                        }
+                        Button {
+                            triggerPeriodDrilldown(r)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(verbatim: r.key)
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 108, alignment: .leading)
 
-                TableColumn("局域网") { r in
-                    DSTableBytesText(bytes: r.bucket.lanUp &+ r.bucket.lanDown, color: DS.Colors.lan, weight: .medium)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 72, ideal: 90, max: 145)
+                                DSTableBytesText(bytes: r.bucket.wanUp, color: DS.Colors.upload)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
 
-                TableColumn("未归类 ↑", value: \.bucket.unclassifiedUp) { r in
-                    DSTableBytesText(bytes: r.bucket.unclassifiedUp, color: .secondary, weight: .regular)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 68, ideal: 84, max: 135)
+                                DSTableBytesText(bytes: r.bucket.wanDown, color: DS.Colors.download, weight: .medium)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
 
-                TableColumn("接口总上传", value: \.bucket.totalUp) { r in
-                    DSTableBytesText(bytes: r.bucket.totalUp, color: .primary, weight: .medium)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                DSTableBytesText(bytes: r.bucket.idleWanUp, color: DS.Colors.statusNotice, weight: .medium)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+
+                                DSTableBytesText(bytes: r.bucket.lanUp &+ r.bucket.lanDown, color: DS.Colors.lan, weight: .medium)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+
+                                DSTableBytesText(bytes: r.bucket.unclassifiedUp, color: .secondary, weight: .regular)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+
+                                DSTableBytesText(bytes: r.bucket.totalUp, color: .primary, weight: .medium)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                            .padding(.horizontal, DS.Space.md)
+                            .frame(height: 34)
+                            .background(idx % 2 == 1 ? DS.Colors.subtleFill(colorScheme).opacity(0.38) : Color.clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .width(min: 76, ideal: 94, max: 155)
             }
-            .environment(\.defaultMinListRowHeight, 34)
-            .frame(height: dynamicHeight)
             .clipShape(RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
         }
+    }
+
+    private func historySortHeaderButton(title: String, field: HistorySortField, alignLeading: Bool = false) -> some View {
+        let isActive = (sortField == field)
+        return Button {
+            if sortField == field {
+                sortAscending.toggle()
+            } else {
+                sortField = field
+                sortAscending = false
+            }
+        } label: {
+            HStack(spacing: 3) {
+                if !alignLeading { Spacer(minLength: 0) }
+                Text(verbatim: title)
+                    .font(.system(size: 11, weight: isActive ? .bold : .semibold))
+                    .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                if isActive {
+                    Image(systemName: sortAscending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(DS.Colors.download)
+                }
+                if alignLeading { Spacer(minLength: 0) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func reloadHistory(flushFirst: Bool) {

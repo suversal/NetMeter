@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 struct LiveProcessRateItem: Identifiable, Equatable, Sendable {
     var id: String { displayName }
@@ -49,6 +50,8 @@ final class TrafficCollector: @unchecked Sendable {
 
     private var interfaceTimer: DispatchSourceTimer?
     private var flushTimer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var lastActiveTrafficAt: Date = Date()
 
     private var settings: AppSettingsData
     private var customRules: [CIDRRule] = []
@@ -88,9 +91,12 @@ final class TrafficCollector: @unchecked Sendable {
 
     private var cachedConnections: [ActiveConnection] = []
     private var cachedLiveProxyRates: [LiveProcessRateItem] = []
+    private var cachedDiscoveredProxyPorts: [Int] = ProxyDetector.defaultProxyPorts.compactMap(Int.init).sorted()
+    private var cachedNettopAvailable: Bool = true
     private var cachedNetwork: NetworkSummary = .placeholder
     private var lastNetworkCheckAt: Date = .distantPast
     private var lastPruneAt: Date = Date()
+    private var resetGeneration: UInt64 = 0
 
     var onSnapshot: (@Sendable (CollectorLiveSnapshot, Bool) -> Void)?
 
@@ -129,13 +135,30 @@ final class TrafficCollector: @unchecked Sendable {
 
             if gap.gapUp > 0 || gap.gapDown > 0 {
                 let now = Date()
-                let minKey = Database.MinuteLocKey(ts: TimeBucket.startOfMinute(now), locationId: self.currentLocation.locationId)
-                let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(now), locationId: self.currentLocation.locationId)
+                // 仅当同一次开机且未发生网络切换时续算至原位置；跨网络停机差额单列至「停机期间未归属续算」（默认不混入宽带或热点对账）
+                let gapLocationId: String
+                if let lastLoc = baseline.lastLocationId, lastLoc == self.currentLocation.locationId {
+                    gapLocationId = lastLoc
+                } else {
+                    let gapDet = DetectedNetworkLocation(
+                        locationId: "loc_unattributed_gap",
+                        suggestedName: "停机期间网卡续算",
+                        ssid: "",
+                        gatewayIP: "",
+                        gatewayMAC: "",
+                        interfaceName: self.currentLocation.interfaceName,
+                        isHotspotLikely: true
+                    )
+                    _ = self.db.registerOrTouchLocation(gapDet)
+                    gapLocationId = "loc_unattributed_gap"
+                }
+                let minKey = Database.MinuteLocKey(ts: TimeBucket.startOfMinute(now), locationId: gapLocationId)
+                let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(now), locationId: gapLocationId)
                 let b = TrafficBucket(totalUp: gap.gapUp, totalDown: gap.gapDown)
                 self.pendingMinutes[minKey, default: TrafficBucket()].add(b)
                 self.pendingHours[hrKey, default: TrafficBucket()].add(b)
             }
-            self.flushLocked()
+            _ = self.flushLocked()
 
             let now = Date()
             for i in stride(from: 30, through: 1, by: -1) {
@@ -153,8 +176,25 @@ final class TrafficCollector: @unchecked Sendable {
             }
 
             self.scheduleTimersLocked()
+            self.setupPathMonitorLocked()
             self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: false, didFlush: true)
         }
+    }
+
+    private func setupPathMonitorLocked() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            guard let self else { return }
+            self.cachedNetwork = NetworkInfoReader.current()
+            let det = LocationDetector.detectCurrent()
+            if det.locationId != "loc_offline" {
+                self.currentLocation = self.db.registerOrTouchLocation(det)
+            }
+            self.lastNetworkCheckAt = Date()
+        }
+        monitor.start(queue: queue)
+        pathMonitor = monitor
     }
 
     func updateSettings(_ newSettings: AppSettingsData) {
@@ -169,7 +209,7 @@ final class TrafficCollector: @unchecked Sendable {
         }
     }
 
-    func flushPendingAsync(completion: (@MainActor @Sendable () -> Void)? = nil) {
+    func flushPendingAsync(finalizeEvents: Bool = false, completion: (@MainActor @Sendable () -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else {
                 if let completion { DispatchQueue.main.async { completion() } }
@@ -177,10 +217,31 @@ final class TrafficCollector: @unchecked Sendable {
             }
             let ifRes = self.interfaceSampler.sample()
             self.recordInterfaceDeltaLocked(ifRes)
-            self.flushLocked()
+            if finalizeEvents {
+                self.eventDetector.finalizeIfNeeded(db: self.db)
+                self.latestOngoingEvent = nil
+            }
+            _ = self.flushLocked()
             if let completion {
                 DispatchQueue.main.async { completion() }
             }
+        }
+    }
+
+    func handleSystemDidWake() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.cachedNetwork = NetworkInfoReader.current()
+            let det = LocationDetector.detectCurrent()
+            if det.locationId != "loc_offline" {
+                self.currentLocation = self.db.registerOrTouchLocation(det)
+            }
+            self.lastNetworkCheckAt = Date()
+            let wakeRes = self.interfaceSampler.reconcileAfterWake()
+            self.recordInterfaceDeltaLocked(wakeRes)
+            _ = self.flushLocked()
+            let idle = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
+            self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: idle, didFlush: true)
         }
     }
 
@@ -189,30 +250,35 @@ final class TrafficCollector: @unchecked Sendable {
             let ifRes = self.interfaceSampler.sample()
             self.recordInterfaceDeltaLocked(ifRes)
             self.eventDetector.finalizeIfNeeded(db: self.db)
-            self.flushLocked()
+            self.latestOngoingEvent = nil
+            _ = self.flushLocked()
         }
     }
 
-    func resetAllDataAsync(completion: (@MainActor @Sendable () -> Void)? = nil) {
+    func resetAllDataAsync(completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.resetGeneration &+= 1
             self.pendingMinutes.removeAll()
             self.pendingHours.removeAll()
             self.pendingProcHours.removeAll()
             self.pendingProxyAttrHours.removeAll()
             self.pendingDestHours.removeAll()
             self.recentProxyClientSlices.removeAll()
+            self.cachedConnections.removeAll()
+            self.cachedLiveProxyRates.removeAll()
+            self.eventDetector.reset()
             self.latestOngoingEvent = nil
             self.windowIfUpBudget = 0
             self.windowIfDownBudget = 0
             self.sinceDate = Date()
-            self.db.resetAllTrafficData(
+            let ok = self.db.resetAllTrafficData(
                 currentBootTime: self.interfaceSampler.bootTime,
                 currentIfLast: self.interfaceSampler.ifLastDictionary
             )
-            self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: false, didFlush: true)
+            self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: false, didFlush: ok)
             if let completion {
-                DispatchQueue.main.async { completion() }
+                DispatchQueue.main.async { completion(ok) }
             }
         }
     }
@@ -239,7 +305,7 @@ final class TrafficCollector: @unchecked Sendable {
         t2.setEventHandler { [weak self] in
             autoreleasepool {
                 guard let self else { return }
-                self.flushLocked()
+                let didCommit = self.flushLocked()
                 if Date().timeIntervalSince(self.lastPruneAt) > 3600 {
                     self.lastPruneAt = Date()
                     self.db.pruneOldRecords()
@@ -249,7 +315,7 @@ final class TrafficCollector: @unchecked Sendable {
                     totalUpRate: self.rateRing.last?.totalUpRate ?? 0,
                     totalDownRate: self.rateRing.last?.totalDownRate ?? 0,
                     isIdle: idle,
-                    didFlush: true
+                    didFlush: didCommit
                 )
             }
         }
@@ -281,6 +347,8 @@ final class TrafficCollector: @unchecked Sendable {
             let rulesSnap = customRules
             let curTotalUpRate = ifRes.totalUpRate
             let curTotalDownRate = ifRes.totalDownRate
+            let sampleGen = resetGeneration
+            let sampleLocationId = currentLocation.locationId
 
             // 在独立 flowQueue 异步执行 nettop 采样，使物理网卡 1~2s 定时器保持严格匀速、零队列阻塞
             flowQueue.async { [weak self] in
@@ -292,7 +360,16 @@ final class TrafficCollector: @unchecked Sendable {
                 )
                 self.queue.async { [weak self] in
                     guard let self else { return }
+                    // 若在途采样期间用户触发了清空统计，立即丢弃旧代际样本，杜绝旧数据复活
+                    guard self.resetGeneration == sampleGen else {
+                        self.isFlowSampling = false
+                        return
+                    }
                     var flowRes = rawFlow
+                    self.cachedNettopAvailable = flowRes.nettopAvailable
+                    if !flowRes.discoveredProxyPorts.isEmpty {
+                        self.cachedDiscoveredProxyPorts = flowRes.discoveredProxyPorts
+                    }
                     let totalBudgetUp = snapBudgetUp &+ self.windowIfUpBudget
                     let totalBudgetDown = snapBudgetDown &+ self.windowIfDownBudget
                     self.clampFlowToInterfaceBudget(&flowRes, budgetUp: totalBudgetUp, budgetDown: totalBudgetDown)
@@ -311,13 +388,17 @@ final class TrafficCollector: @unchecked Sendable {
                         )
                     }
                     let idleNow = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
-                    let (eventApps, eventDests) = self.recordFlowDeltaLocked(flowRes, isIdle: idleNow)
+                    let (eventApps, eventDests) = self.recordFlowDeltaLocked(
+                        flowRes,
+                        locationId: sampleLocationId,
+                        isIdle: idleNow
+                    )
 
                     let effectiveWanRate = min(self.latestWanUpRate, max(curTotalUpRate, self.latestWanUpRate))
                     let prevOngoing = self.latestOngoingEvent
                     self.latestOngoingEvent = self.eventDetector.processSample(
                         now: flowRes.now,
-                        locationId: self.currentLocation.locationId,
+                        locationId: sampleLocationId,
                         wanUpRateBps: effectiveWanRate,
                         wanUpDeltaBytes: flowRes.wanUpDelta,
                         isIdle: idleNow,
@@ -329,14 +410,26 @@ final class TrafficCollector: @unchecked Sendable {
                     )
                     self.isFlowSampling = false
                     if (prevOngoing == nil && self.latestOngoingEvent != nil) || (prevOngoing != nil && self.latestOngoingEvent == nil) {
-                        self.flushLocked()
-                        self.emitSnapshotLocked(totalUpRate: curTotalUpRate, totalDownRate: curTotalDownRate, isIdle: idleNow, didFlush: true)
+                        let didCommit = self.flushLocked()
+                        self.emitSnapshotLocked(totalUpRate: curTotalUpRate, totalDownRate: curTotalDownRate, isIdle: idleNow, didFlush: didCommit)
                     }
                 }
             }
         }
 
-        if ifRes.now.timeIntervalSince(lastNetworkCheckAt) >= 20.0 {
+        let activeBytesNow = ifRes.deltaUp &+ ifRes.deltaDown
+        if activeBytesNow >= 2_048 {
+            lastActiveTrafficAt = ifRes.now
+        } else if ifRes.now.timeIntervalSince(lastActiveTrafficAt) >= 30.0 {
+            // 连续 30 秒无有效流量时自动休眠常驻 nettop 流进程，保持纯空载 0% 额外 CPU
+            flowQueue.async { [flowSampler] in
+                flowSampler.suspendStreaming()
+            }
+            lastActiveTrafficAt = ifRes.now
+        }
+
+        // 已由 NWPathMonitor 毫秒级驱动切网事件，低频 180s 兜底校验即可，消除每 20s 轮询开销
+        if ifRes.now.timeIntervalSince(lastNetworkCheckAt) >= 180.0 {
             cachedNetwork = NetworkInfoReader.current()
             let det = LocationDetector.detectCurrent()
             if det.locationId != "loc_offline" {
@@ -431,6 +524,7 @@ final class TrafficCollector: @unchecked Sendable {
 
     private func recordFlowDeltaLocked(
         _ res: FlowSampleOutput,
+        locationId: String,
         isIdle: Bool
     ) -> (eventApps: [UploadEventAppSlice], eventDests: [UploadEventDestSlice]) {
         cachedConnections = res.activeConnections
@@ -454,11 +548,13 @@ final class TrafficCollector: @unchecked Sendable {
         let hasDelta = res.wanUpDelta > 0 || res.wanDownDelta > 0 || res.lanUpDelta > 0 || res.lanDownDelta > 0
         guard hasDelta else { return ([], []) }
 
-        let locId = currentLocation.locationId
+        let locId = locationId
         let minKey = Database.MinuteLocKey(ts: TimeBucket.startOfMinute(res.now), locationId: locId)
         let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(res.now), locationId: locId)
         let idleWanUp = isIdle ? res.wanUpDelta : 0
 
+        // 严禁在此处抬高 totalUp / totalDown：物理网卡增量只由 recordInterfaceDeltaLocked 写入，
+        // 避免跨 30s 落盘或整点边界把已落盘的网卡字节二次累加造成总账膨胀
         let b = TrafficBucket(
             wanUp: res.wanUpDelta,
             wanDown: res.wanDownDelta,
@@ -470,17 +566,6 @@ final class TrafficCollector: @unchecked Sendable {
         )
         pendingMinutes[minKey, default: TrafficBucket()].add(b)
         pendingHours[hrKey, default: TrafficBucket()].add(b)
-
-        if var curMin = pendingMinutes[minKey] {
-            if curMin.totalUp < curMin.wanUp &+ curMin.lanUp { curMin.totalUp = curMin.wanUp &+ curMin.lanUp }
-            if curMin.totalDown < curMin.wanDown &+ curMin.lanDown { curMin.totalDown = curMin.wanDown &+ curMin.lanDown }
-            pendingMinutes[minKey] = curMin
-        }
-        if var curHr = pendingHours[hrKey] {
-            if curHr.totalUp < curHr.wanUp &+ curHr.lanUp { curHr.totalUp = curHr.wanUp &+ curHr.lanUp }
-            if curHr.totalDown < curHr.wanDown &+ curHr.lanDown { curHr.totalDown = curHr.wanDown &+ curHr.lanDown }
-            pendingHours[hrKey] = curHr
-        }
 
         var eventApps: [UploadEventAppSlice] = []
         var procMap = pendingProcHours[hrKey] ?? [:]
@@ -530,7 +615,8 @@ final class TrafficCollector: @unchecked Sendable {
         var eventDests: [UploadEventDestSlice] = []
 
         for d in res.wanDestinationDeltas where (d.wanUp > 0 || d.wanDown > 0) {
-            let ptr = ReverseDNSResolver.shared.cachedHostname(for: d.remoteIP, enabled: settings.reverseDNSEnabled)
+            let isFakeTarget = LANClassifier.isFakeIP(d.remoteIP)
+            let ptr = isFakeTarget ? nil : ReverseDNSResolver.shared.cachedHostname(for: d.remoteIP, enabled: settings.reverseDNSEnabled)
             let norm = DestinationAnalyzer.normalizeDestination(remoteIP: d.remoteIP, ptrHost: ptr)
 
             if d.isProxyCore {
@@ -734,21 +820,27 @@ final class TrafficCollector: @unchecked Sendable {
         return eventSlices
     }
 
-    private func flushLocked() {
-        db.flushBatch(
+    @discardableResult
+    private func flushLocked() -> Bool {
+        let committed = db.flushBatch(
             minutes: pendingMinutes,
             hours: pendingHours,
             procHours: pendingProcHours,
             proxyAttrHours: pendingProxyAttrHours,
             destHours: pendingDestHours,
             bootTime: interfaceSampler.bootTime,
-            ifLast: interfaceSampler.ifLastDictionary
+            ifLast: interfaceSampler.ifLastDictionary,
+            lastLocationId: currentLocation.locationId
         )
-        pendingMinutes.removeAll(keepingCapacity: true)
-        pendingHours.removeAll(keepingCapacity: true)
-        pendingProcHours.removeAll(keepingCapacity: true)
-        pendingProxyAttrHours.removeAll(keepingCapacity: true)
-        pendingDestHours.removeAll(keepingCapacity: true)
+        // 仅当 SQLite 事务完整提交成功时才清空待落盘内存字典；锁冲突或磁盘异常时完整保留批次等待下次重试
+        if committed {
+            pendingMinutes.removeAll(keepingCapacity: true)
+            pendingHours.removeAll(keepingCapacity: true)
+            pendingProcHours.removeAll(keepingCapacity: true)
+            pendingProxyAttrHours.removeAll(keepingCapacity: true)
+            pendingDestHours.removeAll(keepingCapacity: true)
+        }
+        return committed
     }
 
     private func emitSnapshotLocked(totalUpRate: Double, totalDownRate: Double, isIdle: Bool, didFlush: Bool) {
@@ -816,8 +908,8 @@ final class TrafficCollector: @unchecked Sendable {
             ongoingEvent: latestOngoingEvent,
             activeConnections: cachedConnections,
             liveProxiedClientRates: cachedLiveProxyRates,
-            discoveredProxyPorts: flowSampler.currentProxyPorts,
-            nettopAvailable: flowSampler.nettopAvailable,
+            discoveredProxyPorts: cachedDiscoveredProxyPorts,
+            nettopAvailable: cachedNettopAvailable,
             networkSummary: cachedNetwork,
             cumulative64: interfaceSampler.cumulative64,
             bootTime: interfaceSampler.bootTime,

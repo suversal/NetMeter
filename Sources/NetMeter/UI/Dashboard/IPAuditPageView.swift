@@ -10,8 +10,10 @@ struct IPAuditPageView: View {
 
     enum AuditSectionFilter: String, CaseIterable, Identifiable {
         case all = "全部"
+        case vpsBench = "VPS 验机"
         case ipPurity = "纯净黑名单"
         case unlock = "流媒体解锁"
+        case protocolPorts = "协议与端口"
         case splitAndMulti = "多源分流"
         case privacyLeaks = "泄露检测"
         case natAndIPv6 = "NAT/IPv6"
@@ -22,7 +24,9 @@ struct IPAuditPageView: View {
 
     @State private var selectedFilter: AuditSectionFilter = .all
     @State private var hasTriggeredInitialRun: Bool = false
-    @State private var copiedReportToast: Bool = false
+    @State private var shareFeedbackToast: String? = nil
+    @State private var showCustomLookupBar: Bool = false
+    @State private var customTargetInput: String = ""
 
     init(appState: AppState) {
         self.appState = appState
@@ -34,7 +38,7 @@ struct IPAuditPageView: View {
     }
 
     private func maskIfNeeded(_ raw: String) -> String {
-        guard audit.maskSensitiveIPs else { return raw }
+        guard appState.settings.maskPublicIPs else { return raw }
         return Fmt.maskIP(raw, masked: true)
     }
 
@@ -44,14 +48,44 @@ struct IPAuditPageView: View {
             Divider()
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: DS.Space.md) {
-                    heroScoreOverviewCard
+                VStack(alignment: .leading, spacing: DS.Space.md) {
+                    if showCustomLookupBar || !audit.customTargetReport.queryInput.isEmpty {
+                        CustomTargetIntelligenceCard(
+                            audit: audit,
+                            maskPublicIPs: appState.settings.maskPublicIPs,
+                            targetInput: $customTargetInput
+                        )
+                    }
+
+                    if let nodeA = audit.pinnedBaselineNode {
+                        NodeComparisonBannerCard(
+                            nodeA: nodeA,
+                            nodeB: audit.buildCurrentNodeSnapshot(),
+                            maskPublicIPs: appState.settings.maskPublicIPs,
+                            onClear: { audit.clearPinnedBaseline() }
+                        )
+                    }
+
+                    if selectedFilter != .vpsBench {
+                        heroScoreOverviewCard
+                    }
+
+                    if shouldShow(.vpsBench) {
+                        VPSPrePurchaseBenchmarkCard(
+                            bench: appState.vpsBenchmark,
+                            preferredPhysicalBSD: appState.networkSummary.interfaceName,
+                            maskPublicIPs: appState.settings.maskPublicIPs
+                        )
+                    }
 
                     if shouldShow(.ipPurity) {
                         ipPurityAndBlacklistCard
                     }
                     if shouldShow(.unlock) {
                         streamingAndAIUnlockCard
+                    }
+                    if shouldShow(.protocolPorts) {
+                        ProtocolAndPortStackCard(audit: audit)
                     }
                     if shouldShow(.splitAndMulti) {
                         multiSourceWaterfallCard
@@ -72,11 +106,26 @@ struct IPAuditPageView: View {
             }
         }
         .onAppear {
-            let isAutomatedCapture = CommandLine.arguments.contains("--render-v4-screens")
-                || CommandLine.arguments.contains("--verify-hover-layout")
-            if !hasTriggeredInitialRun && !isAutomatedCapture && audit.globalExitProfile == nil {
-                hasTriggeredInitialRun = true
-                audit.runFullAudit(diagnostics: appState.diagnostics)
+            if !audit.customTargetReport.queryInput.isEmpty {
+                customTargetInput = audit.customTargetReport.queryInput
+                showCustomLookupBar = true
+            }
+        }
+        .onChange(of: audit.customTargetReport.queryInput) { _, newVal in
+            if !newVal.isEmpty {
+                customTargetInput = newVal
+                showCustomLookupBar = true
+            }
+        }
+        // 默认静默保护隐私与热点流量：进入页面仅展示上次缓存结果或待检提示，由用户点击「一键全面体检」或命令面板显式触发扫描
+    }
+
+    private func showTransientShareToast(_ msg: String) {
+        shareFeedbackToast = msg
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if shareFeedbackToast == msg {
+                shareFeedbackToast = nil
             }
         }
     }
@@ -84,7 +133,10 @@ struct IPAuditPageView: View {
     // MARK: - Top Control Subbar
 
     private var topSubbar: some View {
-        HStack(spacing: 6) {
+        let hasAnyExitIP = (audit.globalExitProfile?.ip.isEmpty == false) || (audit.directProfile?.ip.isEmpty == false)
+        let isPinned = audit.pinnedBaselineNode != nil
+
+        return HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(AuditSectionFilter.allCases) { item in
@@ -97,46 +149,119 @@ struct IPAuditPageView: View {
                     }
                 }
                 .padding(.vertical, 2)
+                .padding(.trailing, 14)
             }
+            .mask(
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 16)
+                }
+            )
 
-            Spacer(minLength: 4)
+            Divider().frame(height: 15)
 
             Button {
-                let md = audit.exportMarkdownSummary()
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(md, forType: .string)
-                copiedReportToast = true
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    copiedReportToast = false
+                showCustomLookupBar.toggle()
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("查任意IP")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(showCustomLookupBar ? DS.Colors.download : .secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(
+                    (showCustomLookupBar ? DS.Colors.download.opacity(0.14) : DS.Colors.subtleFill(colorScheme)),
+                    in: Capsule()
+                )
+                .overlay(Capsule().strokeBorder(showCustomLookupBar ? DS.Colors.download.opacity(0.35) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .dsTooltip("输入任意 VPS IP 或域名，独立深查真伪家宽、BGP 线路与黑名单", id: "ipaudit_lookup_toggle", preferredEdge: .bottom)
+
+            Button {
+                if isPinned {
+                    audit.clearPinnedBaseline()
+                } else {
+                    audit.pinCurrentNodeAsBaseline()
+                }
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: isPinned ? "pin.slash.fill" : "pin.fill")
+                        .font(.system(size: 10, weight: .medium))
+                    Text(isPinned ? "对比中" : "节点对比")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(isPinned ? DS.Colors.upload : .secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(
+                    (isPinned ? DS.Colors.upload.opacity(0.14) : DS.Colors.subtleFill(colorScheme)),
+                    in: Capsule()
+                )
+                .overlay(Capsule().strokeBorder(isPinned ? DS.Colors.upload.opacity(0.35) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasAnyExitIP && !isPinned)
+            .fixedSize()
+            .dsTooltip(isPinned ? "点击取消当前钉住的基准节点 A" : "钉住当前节点体检成绩，切换另一个代理节点后复测即可横向 PK", id: "ipaudit_pin_compare", preferredEdge: .bottom)
+
+            Menu {
+                Button {
+                    if IPAuditShareExporter.copyShareCardImageToPasteboard(audit: audit, maskIPs: appState.settings.maskPublicIPs) {
+                        showTransientShareToast("已复制图卡")
+                    }
+                } label: {
+                    Label("复制高清分享卡片图 (PNG)", systemImage: "photo.on.rectangle")
+                }
+
+                Button {
+                    IPAuditShareExporter.saveShareCardImageInteractive(audit: audit, maskIPs: appState.settings.maskPublicIPs)
+                } label: {
+                    Label("保存分享卡片图到文件…", systemImage: "square.and.arrow.down")
+                }
+
+                Divider()
+
+                Button {
+                    let md = audit.exportMarkdownSummary(masked: appState.settings.maskPublicIPs)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(md, forType: .string)
+                    showTransientShareToast("已复制报告")
+                } label: {
+                    Label("复制 Markdown 文本报告", systemImage: "doc.on.doc")
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: copiedReportToast ? "checkmark.circle.fill" : "doc.on.doc")
+                    Image(systemName: shareFeedbackToast != nil ? "checkmark.circle.fill" : "square.and.arrow.up")
                         .font(.system(size: 10.5, weight: .medium))
-                    Text(copiedReportToast ? "已复制" : "复制报告")
+                    Text(verbatim: shareFeedbackToast ?? "分享报告")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(copiedReportToast ? DS.Colors.statusNormal : .secondary)
+                .foregroundStyle(shareFeedbackToast != nil ? DS.Colors.statusNormal : .secondary)
                 .padding(.horizontal, 8.5)
                 .frame(height: 26)
                 .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
                 .overlay(Capsule().strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
             }
-            .buttonStyle(.plain)
+            .menuStyle(.borderlessButton)
             .fixedSize()
-            .dsTooltip("复制 Markdown 格式全景体检报告（自动遵循 IP 打码状态）", id: "ipaudit_copy_md", preferredEdge: .bottom)
+            .dsTooltip("导出极客风高清分享长图 (PNG) 或复制 Markdown 报告（遵循打码开关）", id: "ipaudit_share_menu", preferredEdge: .bottom)
 
             Button {
-                audit.maskSensitiveIPs.toggle()
+                appState.settings.maskPublicIPs.toggle()
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: audit.maskSensitiveIPs ? "eye.slash.fill" : "eye")
+                    Image(systemName: appState.settings.maskPublicIPs ? "eye.slash.fill" : "eye")
                         .font(.system(size: 10.5, weight: .medium))
-                    Text(audit.maskSensitiveIPs ? "已打码" : "IP 打码")
+                    Text(appState.settings.maskPublicIPs ? "已打码" : "IP 打码")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(audit.maskSensitiveIPs ? DS.Colors.download : .secondary)
+                .foregroundStyle(appState.settings.maskPublicIPs ? DS.Colors.download : .secondary)
                 .padding(.horizontal, 8.5)
                 .frame(height: 26)
                 .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
@@ -177,15 +302,18 @@ struct IPAuditPageView: View {
     private var heroScoreOverviewCard: some View {
         let reachableCount = audit.splitItems.filter(\.reachable).count
         let warningCount = audit.splitItems.filter { $0.ruleWarning != nil }.count
+        let splitTested = audit.splitItems.contains { $0.latencyMs != nil || $0.exitBadge != "—" || $0.statusCode > 0 }
         let unlockedCount = audit.streamingItems.filter { $0.state == .unlocked || $0.state == .partial }.count
         let streamingTested = audit.streamingItems.contains { $0.state != .pending }
-        let hasScanned = audit.aiEvaluation.isEvaluated || audit.dnsLeakReport.isCompleted || audit.webrtcReport.isCompleted || reachableCount > 0
+        let hasScanned = audit.aiEvaluation.isEvaluated || audit.dnsLeakReport.isCompleted || audit.webrtcReport.isCompleted || splitTested
         let score = audit.overallHealthScore
         let ringTint: Color = !hasScanned ? DS.Colors.download : (score >= 85 ? DS.Colors.statusNormal : (score >= 65 ? DS.Colors.statusNotice : DS.Colors.statusAnomaly))
 
+        let leakTested = audit.dnsLeakReport.isCompleted || audit.webrtcReport.isCompleted
         let leakClean = audit.dnsLeakReport.isCompleted && audit.webrtcReport.isCompleted
             && audit.dnsLeakReport.level != .anomaly && audit.webrtcReport.level != .anomaly
         let leakAnyAnomaly = audit.dnsLeakReport.level == .anomaly || audit.webrtcReport.level == .anomaly
+        let natV6Tested = audit.natReport.isCompleted || audit.ipv6Report.isCompleted
 
         return DSCard(padding: DS.Space.md) {
             HStack(spacing: DS.Space.md) {
@@ -210,68 +338,99 @@ struct IPAuditPageView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Text("All-in-One 出口纯净度、流媒体解锁、分流与隐私体检")
+                        Text("All-in-One 出口纯净度、防送中、解锁、协议栈与隐私体检")
                             .font(.system(size: 14.5, weight: .bold))
                             .lineLimit(1)
                         if !hasScanned && !audit.isRunningFullAudit {
-                            Text("点击右上角「一键全面体检」秒级扫描 8 大维度")
+                            Text("点击右上角「一键全面体检」秒级扫描全站 9 大维度")
                                 .font(DS.Typography.secondary)
                                 .foregroundStyle(DS.Colors.download)
                                 .lineLimit(1)
                         }
                     }
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            heroMiniPill(
-                                title: "纯净与黑名单",
-                                value: !audit.blacklistReport.isCompleted
-                                    ? (audit.isCheckingBlacklist || audit.isCheckingIPProfile ? "检测中…" : "待检测")
-                                    : (audit.blacklistReport.hitCount == 0 ? "0/\(audit.blacklistReport.nodes.count) 零拉黑" : "命中 \(audit.blacklistReport.hitCount) 项"),
-                                level: !audit.blacklistReport.isCompleted ? .notice : audit.blacklistReport.level,
-                                isScanning: !audit.blacklistReport.isCompleted && (audit.isCheckingBlacklist || audit.isCheckingIPProfile)
-                            )
-                            heroMiniPill(
-                                title: "流媒体/AI解锁",
-                                value: !streamingTested
-                                    ? (audit.isCheckingStreaming ? "检测中…" : "待检测")
-                                    : "\(unlockedCount)/\(audit.streamingItems.count) 解锁",
-                                level: !streamingTested ? .notice : (unlockedCount >= 6 ? .normal : .notice),
-                                isScanning: !streamingTested && audit.isCheckingStreaming
-                            )
-                            heroMiniPill(
-                                title: "分流矩阵",
-                                value: reachableCount == 0 && !audit.isCheckingSplitMatrix
-                                    ? "待检测"
-                                    : (reachableCount == 0 && audit.isCheckingSplitMatrix ? "检测中…" : "\(reachableCount)/\(audit.splitItems.count) 可达" + (warningCount > 0 ? " · \(warningCount)提示" : "")),
-                                level: reachableCount == 0 ? .notice : (warningCount > 0 ? .notice : .normal),
-                                isScanning: reachableCount == 0 && audit.isCheckingSplitMatrix
-                            )
-                            heroMiniPill(
-                                title: "防泄露",
-                                value: !(audit.dnsLeakReport.isCompleted || audit.webrtcReport.isCompleted)
-                                    ? (audit.isCheckingDNSLeak || audit.isCheckingWebRTC ? "检测中…" : "待检测")
-                                    : (leakAnyAnomaly ? "发现泄露" : (leakClean ? "双通道安全" : "部分完成")),
-                                level: leakAnyAnomaly ? .anomaly : (leakClean ? .normal : .notice),
-                                isScanning: !(audit.dnsLeakReport.isCompleted || audit.webrtcReport.isCompleted) && (audit.isCheckingDNSLeak || audit.isCheckingWebRTC)
-                            )
-                            heroMiniPill(
-                                title: "NAT / IPv6",
-                                value: !audit.natReport.isCompleted && !audit.ipv6Report.isCompleted
-                                    ? (audit.isCheckingNAT || audit.isCheckingIPv6 ? "检测中…" : "待检测")
-                                    : "\(shortNATLabel(audit.natReport.natTypeTitle)) · v6 \(audit.ipv6Report.scoreOutOfTen)/10",
-                                level: !audit.natReport.isCompleted ? .notice : audit.natReport.level,
-                                isScanning: !audit.natReport.isCompleted && (audit.isCheckingNAT || audit.isCheckingIPv6)
-                            )
-                            heroMiniPill(
-                                title: "缓冲膨胀",
-                                value: audit.bufferbloatReport.isRunning
-                                    ? "测速中…"
-                                    : (audit.bufferbloatReport.isCompleted ? "\(audit.bufferbloatReport.grade) 级" : "按需手动"),
-                                level: audit.bufferbloatReport.isCompleted ? audit.bufferbloatReport.level : .normal,
-                                isScanning: audit.bufferbloatReport.isRunning
-                            )
-                        }
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 6, alignment: .leading),
+                            GridItem(.flexible(), spacing: 6, alignment: .leading),
+                            GridItem(.flexible(), spacing: 6, alignment: .leading),
+                            GridItem(.flexible(), spacing: 6, alignment: .leading),
+                        ],
+                        alignment: .leading,
+                        spacing: 5
+                    ) {
+                        heroMiniPill(
+                            title: "黑名单",
+                            value: !audit.blacklistReport.isCompleted
+                                ? (audit.isCheckingBlacklist || audit.isCheckingIPProfile ? "检测中…" : "待检测")
+                                : (audit.blacklistReport.hitCount == 0 ? "0/\(audit.blacklistReport.nodes.count) 零拉黑" : "命中 \(audit.blacklistReport.hitCount) 项"),
+                            level: audit.blacklistReport.level,
+                            isScanning: !audit.blacklistReport.isCompleted && (audit.isCheckingBlacklist || audit.isCheckingIPProfile),
+                            isUntested: !audit.blacklistReport.isCompleted
+                        )
+                        heroMiniPill(
+                            title: "送中/血统",
+                            value: !audit.deepIntelReport.isCompleted
+                                ? (audit.isCheckingDeepIntel ? "检测中…" : "待检测")
+                                : (audit.deepIntelReport.isSentToCN ? "已送中预警" : (audit.deepIntelReport.lineageClass == .residentialISP ? "真家宽未送中" : "未送中")),
+                            level: audit.deepIntelReport.googleDriftLevel,
+                            isScanning: !audit.deepIntelReport.isCompleted && audit.isCheckingDeepIntel,
+                            isUntested: !audit.deepIntelReport.isCompleted
+                        )
+                        heroMiniPill(
+                            title: "解锁矩阵",
+                            value: !streamingTested
+                                ? (audit.isCheckingStreaming ? "检测中…" : "待检测")
+                                : "\(unlockedCount)/\(audit.streamingItems.count) 解锁",
+                            level: unlockedCount >= 8 ? .normal : .notice,
+                            isScanning: !streamingTested && audit.isCheckingStreaming,
+                            isUntested: !streamingTested
+                        )
+                        heroMiniPill(
+                            title: "协议/端口",
+                            value: !audit.protocolStackReport.isCompleted
+                                ? (audit.isCheckingProtocolStack ? "检测中…" : "待检测")
+                                : "\(audit.protocolStackReport.http3QuicSupported ? "H3✓" : "H2") · \(audit.protocolStackReport.portItems.filter(\.isOpen).count)/\(audit.protocolStackReport.portItems.count)口通",
+                            level: audit.protocolStackReport.http3QuicSupported ? .normal : .notice,
+                            isScanning: !audit.protocolStackReport.isCompleted && audit.isCheckingProtocolStack,
+                            isUntested: !audit.protocolStackReport.isCompleted
+                        )
+                        heroMiniPill(
+                            title: "分流矩阵",
+                            value: !splitTested
+                                ? (audit.isCheckingSplitMatrix ? "检测中…" : "待检测")
+                                : (reachableCount == 0 ? "全部失败 (0/\(audit.splitItems.count))" : "\(reachableCount)/\(audit.splitItems.count) 可达" + (warningCount > 0 ? " · \(warningCount)提示" : "")),
+                            level: reachableCount == 0 ? .anomaly : (warningCount > 0 ? .notice : .normal),
+                            isScanning: !splitTested && audit.isCheckingSplitMatrix,
+                            isUntested: !splitTested
+                        )
+                        heroMiniPill(
+                            title: "防泄露",
+                            value: !leakTested
+                                ? (audit.isCheckingDNSLeak || audit.isCheckingWebRTC ? "检测中…" : "待检测")
+                                : (leakAnyAnomaly ? "发现泄露" : (leakClean ? "双通道安全" : "部分完成")),
+                            level: leakAnyAnomaly ? .anomaly : (leakClean ? .normal : .notice),
+                            isScanning: !leakTested && (audit.isCheckingDNSLeak || audit.isCheckingWebRTC),
+                            isUntested: !leakTested
+                        )
+                        heroMiniPill(
+                            title: "NAT / IPv6",
+                            value: !natV6Tested
+                                ? (audit.isCheckingNAT || audit.isCheckingIPv6 ? "检测中…" : "待检测")
+                                : "\(shortNATLabel(audit.natReport.natTypeTitle)) · v6 \(audit.ipv6Report.scoreOutOfTen)/10",
+                            level: audit.natReport.level,
+                            isScanning: !natV6Tested && (audit.isCheckingNAT || audit.isCheckingIPv6),
+                            isUntested: !natV6Tested
+                        )
+                        heroMiniPill(
+                            title: "缓冲膨胀",
+                            value: audit.bufferbloatReport.isRunning
+                                ? "测速中…"
+                                : (audit.bufferbloatReport.isCompleted ? "\(audit.bufferbloatReport.grade) 级" : "按需手动"),
+                            level: audit.bufferbloatReport.level,
+                            isScanning: audit.bufferbloatReport.isRunning,
+                            isUntested: !audit.bufferbloatReport.isCompleted
+                        )
                     }
                 }
 
@@ -289,8 +448,16 @@ struct IPAuditPageView: View {
         return "常规 NAT"
     }
 
-    private func heroMiniPill(title: String, value: String, level: InsightLevel, isScanning: Bool = false) -> some View {
-        let dotColor = isScanning ? DS.Colors.download : level.color
+    private func heroMiniPill(
+        title: String,
+        value: String,
+        level: InsightLevel,
+        isScanning: Bool = false,
+        isUntested: Bool = false
+    ) -> some View {
+        let dotColor: Color = isScanning
+            ? DS.Colors.download
+            : (isUntested ? Color.secondary.opacity(0.42) : level.color)
         return HStack(spacing: 4.5) {
             Circle()
                 .fill(dotColor)
@@ -298,15 +465,18 @@ struct IPAuditPageView: View {
             Text(verbatim: "\(title):")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(verbatim: value)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(isScanning ? DS.Colors.download : .primary)
+                .foregroundStyle(isScanning ? DS.Colors.download : (isUntested ? .secondary : .primary))
+                .lineLimit(1)
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
         .overlay(Capsule().strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.7))
-        .fixedSize()
     }
 
     // MARK: - 1. 双出口画像 + 原生/广播鉴别 + AI 风控 + 全球 DNSBL 黑名单 (ping0.cc / IP.Check.Place)
@@ -359,6 +529,82 @@ struct IPAuditPageView: View {
                     )
                 }
 
+                // 深度血统指纹、防送中、Google 搜索风控、WARP 套娃与 BGP 上游精品线路面板
+                let deep = audit.deepIntelReport
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 7) {
+                        DSStatusBadge(
+                            level: deep.isCompleted ? deep.lineageClass.level : .notice,
+                            customText: !deep.isCompleted
+                                ? (audit.isCheckingDeepIntel ? "家宽指纹：核验中…" : "家宽指纹：待检测")
+                                : deep.lineageClass.rawValue
+                        )
+
+                        DSStatusBadge(
+                            level: deep.isCompleted ? deep.googleDriftLevel : .notice,
+                            customText: !deep.isCompleted
+                                ? (audit.isCheckingDeepIntel ? "送中核验：检测中…" : "送中核验：待检测")
+                                : deep.googleDriftLabel
+                        )
+
+                        DSStatusBadge(
+                            level: deep.isCompleted ? deep.googleRiskLevel : .notice,
+                            customText: !deep.isCompleted
+                                ? (audit.isCheckingDeepIntel ? "跳盾评估：检测中…" : "Google风控：待检测")
+                                : deep.googleRiskBadge
+                        )
+
+                        if deep.isWarpRelay {
+                            Text(verbatim: "WARP \(deep.warpMode.uppercased()) 套娃")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(DS.Colors.statusNotice)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(DS.Colors.statusNotice.opacity(0.14), in: Capsule())
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "network")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(DS.Colors.download)
+                        Text(verbatim: deep.isCompleted ? deep.bgpRouteSummary : "BGP 自治系统上游与精品线路（自动识别电信 CN2 GIA / 联通 AS9929 / 移动 CMI / NTT）")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.primary.opacity(0.88))
+                            .lineLimit(1)
+                        DSInfoHint(
+                            text: "BGP 上游决定晚高峰跨国稳定性：CN2 GIA (AS4809)、联通精品网 (AS9929)、移动 CMIN2 (AS58807) 属于低丢包高优专线，普通 163/4837 晚高峰易拥塞。",
+                            id: "ipaudit_hint_bgp"
+                        )
+
+                        Spacer(minLength: 4)
+
+                        ForEach(deep.upstreamBadges) { badge in
+                            Text(verbatim: badge.label)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(badge.isPremiumRoute ? DS.Colors.upload : .secondary)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background((badge.isPremiumRoute ? DS.Colors.upload : Color.primary).opacity(0.12), in: Capsule())
+                        }
+                    }
+
+                    if !deep.ptrHostname.isEmpty || deep.isCompleted {
+                        Text(verbatim: "反向域名 (rDNS/PTR): \(deep.ptrHostname.isEmpty ? "无 PTR 记录" : deep.ptrHostname) · \(deep.lineageReason)")
+                            .font(DS.Typography.monoCaption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(10)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 2, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DS.Radius.control + 2, style: .continuous)
+                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
+
                 // AI 平台风控与时区核验条
                 let ai = audit.aiEvaluation
                 VStack(alignment: .leading, spacing: 7) {
@@ -410,6 +656,10 @@ struct IPAuditPageView: View {
                     HStack(spacing: 8) {
                         Text("全球 RBL 黑名单与欺诈风控核查")
                             .font(.system(size: 12, weight: .semibold))
+                        DSInfoHint(
+                            text: "RBL/DNSBL 是全球反垃圾邮件与反爬虫联盟共享黑名单。一旦命中，会导致 Cloudflare 频繁跳五秒盾验证码、AI 账号风控或发信被拒。",
+                            id: "ipaudit_hint_dnsbl"
+                        )
                         DSStatusBadge(
                             level: bl.level,
                             customText: (!bl.isCompleted && (audit.isCheckingBlacklist || audit.isCheckingIPProfile)) ? "检测中…" : bl.riskLabel
@@ -482,6 +732,10 @@ struct IPAuditPageView: View {
                 Text(badgeTitle)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(accent)
+                DSInfoHint(
+                    text: "原生 IP 指 WHOIS 注册国与实际机房落地国一致（流媒体与 AI 解锁率最高）；广播 IP 为跨国宣告租用段，部分严苛服务可能识别回原籍。",
+                    id: "ipaudit_hint_native_\(badgeTitle)"
+                )
                 Spacer(minLength: 4)
                 if let nat = nativeness, nat.isEvaluated {
                     let natTint = nat.isNativeIP ? DS.Colors.statusNormal : DS.Colors.statusNotice
@@ -547,9 +801,9 @@ struct IPAuditPageView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DS.Colors.statusNormal)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("全球流媒体与 AI 服务区域解锁实测")
+                        Text("全球流媒体、Mac 专属服务与 AI 平台解锁实测 (16 项)")
                             .font(DS.Typography.sectionTitle)
-                        Text("识别 Netflix 非自制剧/自制剧、YouTube 送中预警、TikTok 锁区、B站港澳台及 ChatGPT 客户端 API 机房拦截")
+                        Text("覆盖 Apple Intelligence、Netflix/Disney+/Prime/动画疯、YouTube 送中、ChatGPT/Claude/Gemini/Grok/Copilot 及 Steam 区服")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -838,7 +1092,7 @@ struct IPAuditPageView: View {
     }
 
     private func maskExitBadgeIfNeeded(_ text: String) -> String {
-        guard audit.maskSensitiveIPs else { return text }
+        guard appState.settings.maskPublicIPs else { return text }
         let pattern = #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#
         guard let range = text.range(of: pattern, options: .regularExpression) else { return text }
         let ip = String(text[range])
@@ -1087,10 +1341,14 @@ struct IPAuditPageView: View {
                     // 左栏：RFC 5780 NAT 类型与主机联机评级
                     let nat = audit.natReport
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                        HStack(spacing: 4) {
                             Text("UDP NAT 映射与联机打洞")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(DS.Colors.download)
+                            DSInfoHint(
+                                text: "决定主机游戏 (Switch/PS5)、语音通话与 P2P 穿透成功率：Full Cone (NAT 1) 最优可直连，Symmetric (对称型 NAT 4) 无法打洞易联机掉线。",
+                                id: "ipaudit_hint_nat"
+                            )
                             Spacer()
                             if nat.isCompleted {
                                 Text(verbatim: nat.consoleGrade)
@@ -1229,8 +1487,14 @@ struct IPAuditPageView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DS.Colors.upload)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("网络吞吐与 Bufferbloat 缓冲膨胀评级 (A+ ~ F)")
-                            .font(DS.Typography.sectionTitle)
+                        HStack(spacing: 5) {
+                            Text("网络吞吐与 Bufferbloat 缓冲膨胀评级 (A+ ~ F)")
+                                .font(DS.Typography.sectionTitle)
+                            DSInfoHint(
+                                text: "缓冲膨胀指下载/上传占满带宽时路由器缓存队列过长导致延迟暴涨（例如平时 20ms，满载变 300ms）。开启路由器 SQM/スマート队列可根治。",
+                                id: "ipaudit_hint_bloat"
+                            )
+                        }
                         Text("对标 Waveform 与 Cloudflare Speed：对比空载延迟与满载下载/上传期间的排队延迟飙升，精准定位团战跳 Ping 元凶")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
@@ -1338,7 +1602,7 @@ struct IPAuditPageView: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
-                        Text(verbatim: bb.adviceText + "（为避免后台消耗热点/宽带配额，此项仅在点击「开始缓冲膨胀测速」时运行，单次约消耗 18 MB 流量）")
+                        Text(verbatim: bb.adviceText + "（为避免后台消耗热点/宽带配额，此项仅在点击「开始缓冲膨胀测速」时运行，单次双向满载约消耗 20~25 MB 流量）")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.tertiary)
                     }

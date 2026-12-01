@@ -362,52 +362,91 @@ final class AppResolver: @unchecked Sendable {
         return out
     }
 
+    @MainActor
+    private static var fallbackBadgeCache: [String: NSImage] = [:]
+
+    @MainActor
     private static func renderFallbackBadgeIcon(rawName: String) -> NSImage {
+        let bucketKey: String
         let symbolName: String
         let topColor: NSColor
         let bottomColor: NSColor
 
         let lower = rawName.lowercased()
         if rawName == "kernel_task" {
+            bucketKey = "cpu"
             symbolName = "cpu.fill"
             topColor = NSColor(calibratedRed: 0.36, green: 0.42, blue: 0.55, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.20, green: 0.25, blue: 0.36, alpha: 1.0)
         } else if lower.contains("mihomo") || lower.contains("clash") || lower.contains("sing-box") || lower.contains("xray") {
+            bucketKey = "proxy"
             symbolName = "globe.asia.australia.fill"
             topColor = NSColor(calibratedRed: 0.16, green: 0.56, blue: 0.98, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.08, green: 0.34, blue: 0.78, alpha: 1.0)
         } else if lower == "agy" || lower.contains("antigravity") || lower.hasPrefix("codex") || lower.contains("claude") {
+            bucketKey = "ai"
             symbolName = "sparkles"
             topColor = NSColor(calibratedRed: 0.62, green: 0.40, blue: 0.98, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.38, green: 0.20, blue: 0.82, alpha: 1.0)
         } else if lower == "curl" || lower.hasPrefix("git") || lower.contains("ssh") {
+            bucketKey = "cli"
             symbolName = "terminal.fill"
             topColor = NSColor(calibratedRed: 0.98, green: 0.56, blue: 0.14, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.84, green: 0.34, blue: 0.04, alpha: 1.0)
         } else if lower == "node" || lower.hasPrefix("python") || lower == "go" || lower == "cargo" {
+            bucketKey = "dev"
             symbolName = "chevron.left.forwardslash.chevron.right"
             topColor = NSColor(calibratedRed: 0.20, green: 0.76, blue: 0.48, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.10, green: 0.52, blue: 0.32, alpha: 1.0)
         } else if lower == "cloudd" || lower == "bird" || lower == "nsurlsessiond" || lower == "photolibraryd" {
+            bucketKey = "icloud"
             symbolName = "icloud.fill"
             topColor = NSColor(calibratedRed: 0.22, green: 0.68, blue: 0.98, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.08, green: 0.44, blue: 0.88, alpha: 1.0)
         } else if lower.contains("avconference") || lower.contains("screensharing") || lower.contains("remote") {
+            bucketKey = "remote"
             symbolName = "display"
             topColor = NSColor(calibratedRed: 0.54, green: 0.44, blue: 0.92, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.36, green: 0.28, blue: 0.72, alpha: 1.0)
         } else if lower.contains("docker") {
+            bucketKey = "docker"
             symbolName = "shippingbox.fill"
             topColor = NSColor(calibratedRed: 0.12, green: 0.62, blue: 0.94, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.05, green: 0.42, blue: 0.76, alpha: 1.0)
         } else {
+            bucketKey = "generic"
             symbolName = "app.connected.to.app.below.fill"
             topColor = NSColor(calibratedRed: 0.42, green: 0.48, blue: 0.58, alpha: 1.0)
             bottomColor = NSColor(calibratedRed: 0.26, green: 0.31, blue: 0.40, alpha: 1.0)
         }
 
-        let size = NSSize(width: 32, height: 32)
-        let image = NSImage(size: size, flipped: false) { rect in
+        if let cached = fallbackBadgeCache[bucketKey] {
+            return cached
+        }
+
+        let px = 64
+        let ptSize = NSSize(width: 32, height: 32)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: px * 4,
+            bitsPerPixel: 32
+        ) else {
+            return NSImage(size: ptSize)
+        }
+        rep.size = ptSize
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+            let rect = NSRect(origin: .zero, size: ptSize)
             let inset = rect.insetBy(dx: 2, dy: 2)
             let path = NSBezierPath(roundedRect: inset, xRadius: 7, yRadius: 7)
             if let grad = NSGradient(starting: topColor, ending: bottomColor) {
@@ -417,25 +456,24 @@ final class AppResolver: @unchecked Sendable {
                 path.fill()
             }
             let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: rawName)?
+                .applying(.init(paletteColors: [.white]))
+            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: bucketKey)?
                 .withSymbolConfiguration(cfg) {
-                let tinted = NSImage(size: sym.size, flipped: false) { sRect in
-                    sym.draw(in: sRect)
-                    NSColor.white.set()
-                    sRect.fill(using: .sourceAtop)
-                    return true
-                }
                 let symRect = NSRect(
                     x: (rect.width - sym.size.width) / 2,
                     y: (rect.height - sym.size.height) / 2,
                     width: sym.size.width,
                     height: sym.size.height
                 )
-                tinted.draw(in: symRect)
+                sym.draw(in: symRect, from: .zero, operation: .sourceOver, fraction: 1.0)
             }
-            return true
         }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let image = NSImage(size: ptSize)
+        image.addRepresentation(rep)
         image.isTemplate = false
+        fallbackBadgeCache[bucketKey] = image
         return image
     }
 

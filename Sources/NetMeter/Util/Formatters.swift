@@ -1,27 +1,33 @@
+import AppKit
 import Foundation
 import SwiftUI
-import AppKit
+import os
 
 enum Fmt {
-    /// 全局动态带宽单位偏好（由 AppState 实时同步，作用于菜单栏、Popover 峰值/实时速率与进程速率）
-    nonisolated(unsafe) static var activeBandwidthUnit: BandwidthUnitFormat = .bytesPerSec
+    private static let unitLock = OSAllocatedUnfairLock(initialState: BandwidthUnitFormat.bytesPerSec)
 
-    /// 十进制单位（1 GB = 10^9 B），与运营商计费口径一致
+    /// 全局动态带宽单位偏好（线程安全原子锁存储，作用于菜单栏、Popover 峰值/实时速率与进程速率）
+    static var activeBandwidthUnit: BandwidthUnitFormat {
+        get { unitLock.withLock { $0 } }
+        set { unitLock.withLock { $0 = newValue } }
+    }
+
+    /// 十进制单位（1 GB = 10^9 B），在 999.5 处平滑升档避免四舍五入产生 "1000 GB"
     static func bytes(_ b: Double) -> String {
         let safe = max(0, b)
-        let units = ["B", "KB", "MB", "GB", "TB"]
+        let units = ["B", "KB", "MB", "GB", "TB", "PB"]
         var v = safe
         var i = 0
-        while v >= 1000 && i < units.count - 1 {
-            v /= 1000
+        while v >= 999.5 && i < units.count - 1 {
+            v /= 1000.0
             i += 1
         }
         if i == 0 {
-            return "\(Int(v)) B"
+            return "\(Int(round(v))) B"
         }
-        if v < 10 {
+        if v < 9.995 {
             return String(format: "%.2f %@", v, units[i])
-        } else if v < 100 {
+        } else if v < 99.95 {
             return String(format: "%.1f %@", v, units[i])
         } else {
             return String(format: "%.0f %@", v, units[i])
@@ -43,19 +49,19 @@ enum Fmt {
         return "\(bytes(safe))/s"
     }
 
-    /// 菜单栏与紧凑列表固定格式（自动跟随全局带宽单位 MB/s 或 Mbps，避免宽度跳动）
+    /// 菜单栏与紧凑列表固定格式（自动跟随全局带宽单位 MB/s 或 Mbps，999.5 升档杜绝 "1000 MB/s" 溢出）
     static func menuRate(_ bytesPerSec: Double, unit: BandwidthUnitFormat = Fmt.activeBandwidthUnit) -> String {
         let safe = max(0, bytesPerSec)
         if unit == .bitsPerSec {
             let bits = safe * 8.0
             if bits < 800 {
                 return "\(Int(bits)) bps"
-            } else if bits < 1_000_000 {
+            } else if bits < 999_500 {
                 let kb = bits / 1_000.0
-                return kb < 10 ? String(format: "%.1f Kbps", kb) : String(format: "%.0f Kbps", kb)
-            } else if bits < 1_000_000_000 {
+                return kb < 9.95 ? String(format: "%.1f Kbps", kb) : String(format: "%.0f Kbps", kb)
+            } else if bits < 999_500_000 {
                 let mb = bits / 1_000_000.0
-                return mb < 10 ? String(format: "%.1f Mbps", mb) : String(format: "%.0f Mbps", mb)
+                return mb < 9.95 ? String(format: "%.1f Mbps", mb) : String(format: "%.0f Mbps", mb)
             } else {
                 return String(format: "%.2f Gbps", bits / 1_000_000_000.0)
             }
@@ -64,17 +70,17 @@ enum Fmt {
         if safe < 100 {
             return "\(Int(safe)) B/s"
         }
-        let units = ["B/s", "KB/s", "MB/s", "GB/s"]
+        let units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"]
         var v = safe
         var i = 0
-        while v >= 1000 && i < units.count - 1 {
-            v /= 1000
+        while v >= 999.5 && i < units.count - 1 {
+            v /= 1000.0
             i += 1
         }
         if i == 0 {
             return "\(Int(v)) B/s"
         }
-        if v < 10 {
+        if v < 9.95 {
             return String(format: "%.1f %@", v, units[i])
         } else {
             return String(format: "%.0f %@", v, units[i])
@@ -248,22 +254,34 @@ enum TimeBucket {
         return Int(next.timeIntervalSince1970)
     }
 
-    /// 计算当前计费周期起止时间（startDay: 1...28）
+    /// 计算当前计费周期起止时间（支持 1...31 日，自动兼容平闰年 2 月 28/29 日及大小月月末对齐）
     static func billingCycleRange(now: Date = Date(), startDay: Int) -> (start: Date, end: Date) {
-        let day = min(max(startDay, 1), 28)
-        let cal = Calendar.current
-        var comps = cal.dateComponents([.year, .month, .day], from: now)
-        let curDay = comps.day ?? 1
-        comps.day = day
-        comps.hour = 0
-        comps.minute = 0
-        comps.second = 0
+        let requestedDay = min(max(startDay, 1), 31)
+        let cal = Calendar.autoupdatingCurrent
+        let nowComps = cal.dateComponents([.year, .month, .day], from: now)
+        let curDay = nowComps.day ?? 1
 
-        var cycleStart = cal.date(from: comps) ?? cal.startOfDay(for: now)
-        if curDay < day {
-            cycleStart = cal.date(byAdding: .month, value: -1, to: cycleStart) ?? cycleStart
+        func anchoredDay(in monthDate: Date) -> Date {
+            let maxDays = cal.range(of: .day, in: .month, for: monthDate)?.count ?? 28
+            var c = cal.dateComponents([.year, .month], from: monthDate)
+            c.day = min(requestedDay, maxDays)
+            c.hour = 0
+            c.minute = 0
+            c.second = 0
+            return cal.date(from: c) ?? cal.startOfDay(for: monthDate)
         }
-        let cycleEnd = cal.date(byAdding: .month, value: 1, to: cycleStart) ?? now
+
+        let thisMonthAnchor = anchoredDay(in: now)
+        let thisMonthBillingDay = cal.component(.day, from: thisMonthAnchor)
+        let cycleStart: Date
+        if curDay < thisMonthBillingDay {
+            let prevMonth = cal.date(byAdding: .month, value: -1, to: cal.startOfDay(for: now)) ?? now
+            cycleStart = anchoredDay(in: prevMonth)
+        } else {
+            cycleStart = thisMonthAnchor
+        }
+        let nextMonthRef = cal.date(byAdding: .month, value: 1, to: cycleStart) ?? now
+        let cycleEnd = anchoredDay(in: nextMonthRef)
         return (cycleStart, cycleEnd)
     }
 

@@ -13,7 +13,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     )
 
     private var lastCacheKey: String = ""
-    private var eventMonitor: Any?
+    private var appearanceObservation: NSKeyValueObservation?
 
     init(appState: AppState) {
         self.appState = appState
@@ -23,6 +23,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
         configurePopover()
         configureStatusButton()
+
+        appearanceObservation = statusItem.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastCacheKey = ""
+                self.refreshStatusBarAppearance()
+            }
+        }
 
         hoverCoordinator.onFlyoutStateChanged = { [weak self] in
             guard let self else { return }
@@ -77,13 +85,104 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         guard let button = statusItem.button else { return }
         button.target = self
         button.action = #selector(handleStatusBarClick(_:))
-        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         button.imagePosition = .imageOnly
-        button.toolTip = "NetMeter — 点击查看实时网速与流量统计"
+        button.toolTip = "NetMeter — 左键查看实时网速与流量统计，右键打开快捷菜单"
+        button.setAccessibilityLabel("NetMeter 网络流量监控")
     }
 
     @objc private func handleStatusBarClick(_ sender: AnyObject?) {
-        togglePopover()
+        let ev = NSApp.currentEvent
+        let isRightClick = (ev?.type == .rightMouseUp)
+            || (ev?.type == .leftMouseDown && ev?.modifierFlags.contains(.control) == true)
+        if isRightClick {
+            closePopover()
+            presentContextMenu()
+        } else {
+            togglePopover()
+        }
+    }
+
+    private func presentContextMenu() {
+        guard let button = statusItem.button else { return }
+        let menu = NSMenu(title: "NetMeter")
+
+        let openOverview = NSMenuItem(title: "打开主窗口概览", action: #selector(menuOpenOverview), keyEquivalent: "")
+        openOverview.target = self
+        menu.addItem(openOverview)
+
+        let openAIGuard = NSMenuItem(title: "打开 AI 护航中心…", action: #selector(menuOpenAIGuard), keyEquivalent: "")
+        openAIGuard.target = self
+        menu.addItem(openAIGuard)
+
+        let openReport = NSMenuItem(title: "生成 A4 流量报告…", action: #selector(menuOpenReport), keyEquivalent: "")
+        openReport.target = self
+        menu.addItem(openReport)
+
+        menu.addItem(.separator())
+
+        let wanScopeItem = NSMenuItem(title: "速率口径：仅互联网流量（推荐）", action: #selector(menuSelectWanScope), keyEquivalent: "")
+        wanScopeItem.target = self
+        wanScopeItem.state = appState.settings.rateScope == .wanOnly ? .on : .off
+        menu.addItem(wanScopeItem)
+
+        let totalScopeItem = NSMenuItem(title: "速率口径：物理网卡全部", action: #selector(menuSelectTotalScope), keyEquivalent: "")
+        totalScopeItem.target = self
+        totalScopeItem.state = appState.settings.rateScope == .totalInterface ? .on : .off
+        menu.addItem(totalScopeItem)
+
+        let maskIPItem = NSMenuItem(title: "公网与内网 IP 隐私打码", action: #selector(menuToggleMaskIP), keyEquivalent: "")
+        maskIPItem.target = self
+        maskIPItem.state = appState.settings.maskPublicIPs ? .on : .off
+        menu.addItem(maskIPItem)
+
+        menu.addItem(.separator())
+
+        let openSettings = NSMenuItem(title: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        openSettings.target = self
+        menu.addItem(openSettings)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出 NetMeter", action: #selector(menuQuitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        button.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func menuOpenOverview() {
+        appState.openDashboard(section: .overview)
+    }
+
+    @objc private func menuOpenAIGuard() {
+        appState.openDashboard(section: .aiGuard)
+    }
+
+    @objc private func menuOpenReport() {
+        appState.openDashboard(section: .report)
+    }
+
+    @objc private func menuSelectWanScope() {
+        appState.settings.rateScope = .wanOnly
+    }
+
+    @objc private func menuSelectTotalScope() {
+        appState.settings.rateScope = .totalInterface
+    }
+
+    @objc private func menuToggleMaskIP() {
+        appState.settings.maskPublicIPs.toggle()
+    }
+
+    @objc private func menuOpenSettings() {
+        appState.openDashboard(section: .settings)
+    }
+
+    @objc private func menuQuitApp() {
+        NSApplication.shared.terminate(nil)
     }
 
     func togglePopover() {
@@ -101,13 +200,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         appState.applyLatestSnapshotToPublishedUI()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
-
-        if eventMonitor == nil {
-            eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                guard let self, self.popover.isShown else { return }
-                self.closePopover()
-            }
-        }
     }
 
     func closePopover() {
@@ -117,20 +209,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             popover.performClose(nil)
         }
         appState.isPopoverVisible = false
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
     }
 
     func popoverDidClose(_ notification: Notification) {
         hoverCoordinator.dismissImmediately()
         detailPanelController.hide()
         appState.isPopoverVisible = false
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
     }
 
     func refreshStatusBarAppearance() {
@@ -144,9 +228,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             && wanMbps >= appState.settings.uploadAlertThresholdMbps
         let isAlert = appState.isUploadAlertActive || overThreshold
 
+        let isDarkMenu = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let extraBitsW: CGFloat = appState.settings.bandwidthUnit == .bitsPerSec ? 6 : 0
+
         switch mode {
         case .iconOnly:
-            let key = "icon|\(isAlert)"
+            let key = "icon|\(isAlert)|\(isDarkMenu)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
             statusItem.length = NSStatusItem.squareLength
@@ -170,33 +257,32 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
         case .wanUploadOnly:
             let upStr = Fmt.menuRate(appState.menuWanUpRate)
-            let key = "wan|\(upStr)|\(isAlert)"
+            let key = "wan|\(upStr)|\(isAlert)|\(isDarkMenu)|\(extraBitsW)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
-            let width: CGFloat = 68
+            let width: CGFloat = 68 + extraBitsW
             statusItem.length = width
             button.image = renderSingleLineImage(text: upStr, width: width - 4, isAlert: isAlert)
 
         case .dualLine:
             let upStr = Fmt.menuRate(appState.menuUpRate)
             let downStr = Fmt.menuRate(appState.menuDownRate)
-            let key = "dual|\(upStr)|\(downStr)|\(isAlert)"
+            let key = "dual|\(upStr)|\(downStr)|\(isAlert)|\(isDarkMenu)|\(extraBitsW)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
-            let width: CGFloat = 68
+            let width: CGFloat = 68 + extraBitsW
             statusItem.length = width
-            button.image = renderDualLineImage(upText: upStr, downText: downStr, width: width - 4, isAlert: isAlert)
+            button.image = renderDualLineImage(upText: upStr, downText: downStr, width: width - 4, isAlert: isAlert, isDarkMenu: isDarkMenu)
 
         case .graphAndDualLine:
             let upStr = Fmt.menuRate(appState.menuUpRate)
             let downStr = Fmt.menuRate(appState.menuDownRate)
-            let isDarkMenu = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let bars = buildMiniSpectrumBars(count: 11)
             let barSig = bars.map { "\(Int($0.upNorm * 15)):\(Int($0.downNorm * 15))" }.joined(separator: ",")
-            let key = "gdual|\(upStr)|\(downStr)|\(isAlert)|\(isDarkMenu)|\(appState.settings.accentPalette.rawValue)|\(barSig)"
+            let key = "gdual|\(upStr)|\(downStr)|\(isAlert)|\(isDarkMenu)|\(extraBitsW)|\(appState.settings.accentPalette.rawValue)|\(barSig)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
-            let width: CGFloat = 94
+            let width: CGFloat = 94 + extraBitsW
             statusItem.length = width
             button.image = renderGraphAndDualLineImage(
                 bars: bars,
@@ -210,7 +296,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     private func buildMiniSpectrumBars(count: Int) -> [(upNorm: CGFloat, downNorm: CGFloat)] {
-        let sourceHistory = appState.menuRateHistory.isEmpty ? appState.rateHistory : appState.menuRateHistory
+        let sourceHistory: [RatePoint] = {
+            if !appState.menuRateHistory.isEmpty { return appState.menuRateHistory }
+            if !appState.rateHistory.isEmpty { return appState.rateHistory }
+            return appState.latestRateHistoryFallback
+        }()
         let recent = Array(sourceHistory.suffix(count))
         let padCount = max(0, count - recent.count)
         let useWan = appState.settings.rateScope == .wanOnly
@@ -241,12 +331,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     ) -> NSImage {
         let size = NSSize(width: width, height: 22)
         let img = NSImage(size: size, flipped: true) { rect in
-            let textFg = isAlert
-                ? DS.NSColors.statusAnomaly
-                : (isDarkMenu ? NSColor.white : NSColor.black)
+            let normalTextFg = isDarkMenu ? NSColor.white : NSColor.black
+            let upTextFg = isAlert ? DS.NSColors.statusAnomaly : normalTextFg
+            let downTextFg = normalTextFg
             let axisColor = (isDarkMenu ? NSColor.white : NSColor.black).withAlphaComponent(0.24)
             let upBarColor = isAlert ? DS.NSColors.statusAnomaly : DS.NSColors.upload
-            let downBarColor = isAlert ? DS.NSColors.statusAnomaly : DS.NSColors.download
+            let downBarColor = DS.NSColors.download
 
             // 左侧 22×16pt 微缩镜像频谱图
             let graphX: CGFloat = 1.0
@@ -275,63 +365,80 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 }
             }
 
-            // 右侧固定宽度双行等宽数字
+            // 右侧固定宽度双行等宽数字（上传超阈值仅高亮上行，下行保持常态易读）
             let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
             let arrowFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
             let rightStyle = NSMutableParagraphStyle()
             rightStyle.alignment = .right
             rightStyle.lineBreakMode = .byClipping
 
-            let numAttrs: [NSAttributedString.Key: Any] = [
+            let upNumAttrs: [NSAttributedString.Key: Any] = [
                 .font: font,
-                .foregroundColor: textFg,
+                .foregroundColor: upTextFg,
                 .paragraphStyle: rightStyle,
             ]
-            let arrowAttrs: [NSAttributedString.Key: Any] = [
+            let upArrowAttrs: [NSAttributedString.Key: Any] = [
                 .font: arrowFont,
-                .foregroundColor: textFg,
+                .foregroundColor: upTextFg,
+            ]
+            let downNumAttrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: downTextFg,
+                .paragraphStyle: rightStyle,
+            ]
+            let downArrowAttrs: [NSAttributedString.Key: Any] = [
+                .font: arrowFont,
+                .foregroundColor: downTextFg,
             ]
 
             let textOriginX: CGFloat = 25.5
-            ("↑" as NSString).draw(in: NSRect(x: textOriginX, y: 0.5, width: 10, height: 10.5), withAttributes: arrowAttrs)
-            (upText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 0.5, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: numAttrs)
+            ("↑" as NSString).draw(in: NSRect(x: textOriginX, y: 0.5, width: 10, height: 10.5), withAttributes: upArrowAttrs)
+            (upText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 0.5, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: upNumAttrs)
 
-            ("↓" as NSString).draw(in: NSRect(x: textOriginX, y: 11.0, width: 10, height: 10.5), withAttributes: arrowAttrs)
-            (downText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 11.0, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: numAttrs)
+            ("↓" as NSString).draw(in: NSRect(x: textOriginX, y: 11.0, width: 10, height: 10.5), withAttributes: downArrowAttrs)
+            (downText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 11.0, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: downNumAttrs)
             return true
         }
         img.isTemplate = false
         return img
     }
 
-    private func renderDualLineImage(upText: String, downText: String, width: CGFloat, isAlert: Bool) -> NSImage {
+    private func renderDualLineImage(upText: String, downText: String, width: CGFloat, isAlert: Bool, isDarkMenu: Bool) -> NSImage {
         let size = NSSize(width: width, height: 22)
         let img = NSImage(size: size, flipped: true) { rect in
             let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
             let arrowFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
-            let fgColor = isAlert
-                ? DS.NSColors.statusAnomaly
-                : NSColor.black
+            let normalFg = isAlert ? (isDarkMenu ? NSColor.white : NSColor.black) : NSColor.black
+            let upFg = isAlert ? DS.NSColors.statusAnomaly : normalFg
 
             let rightStyle = NSMutableParagraphStyle()
             rightStyle.alignment = .right
             rightStyle.lineBreakMode = .byClipping
 
-            let numAttrs: [NSAttributedString.Key: Any] = [
+            let upNumAttrs: [NSAttributedString.Key: Any] = [
                 .font: font,
-                .foregroundColor: fgColor,
+                .foregroundColor: upFg,
                 .paragraphStyle: rightStyle,
             ]
-            let arrowAttrs: [NSAttributedString.Key: Any] = [
+            let upArrowAttrs: [NSAttributedString.Key: Any] = [
                 .font: arrowFont,
-                .foregroundColor: fgColor,
+                .foregroundColor: upFg,
+            ]
+            let downNumAttrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: normalFg,
+                .paragraphStyle: rightStyle,
+            ]
+            let downArrowAttrs: [NSAttributedString.Key: Any] = [
+                .font: arrowFont,
+                .foregroundColor: normalFg,
             ]
 
-            ("↑" as NSString).draw(in: NSRect(x: 1, y: 0.5, width: 10, height: 10.5), withAttributes: arrowAttrs)
-            (upText as NSString).draw(in: NSRect(x: 9, y: 0.5, width: rect.width - 10, height: 10.5), withAttributes: numAttrs)
+            ("↑" as NSString).draw(in: NSRect(x: 1, y: 0.5, width: 10, height: 10.5), withAttributes: upArrowAttrs)
+            (upText as NSString).draw(in: NSRect(x: 9, y: 0.5, width: rect.width - 10, height: 10.5), withAttributes: upNumAttrs)
 
-            ("↓" as NSString).draw(in: NSRect(x: 1, y: 11.0, width: 10, height: 10.5), withAttributes: arrowAttrs)
-            (downText as NSString).draw(in: NSRect(x: 9, y: 11.0, width: rect.width - 10, height: 10.5), withAttributes: numAttrs)
+            ("↓" as NSString).draw(in: NSRect(x: 1, y: 11.0, width: 10, height: 10.5), withAttributes: downArrowAttrs)
+            (downText as NSString).draw(in: NSRect(x: 9, y: 11.0, width: rect.width - 10, height: 10.5), withAttributes: downNumAttrs)
             return true
         }
         img.isTemplate = !isAlert

@@ -38,15 +38,19 @@ enum PDFReportGenerator {
         let locName: String = {
             switch locFilter {
             case .ispCountedOnly:
-                let names = appState.knownLocations.filter(\.includeInISP).map(\.name)
-                return names.isEmpty ? "计入宽带对账的网络" : names.joined(separator: "、")
+                let names = Array(Set(appState.visibleLocations.filter(\.includeInISP).map(\.canonicalDisplayName))).sorted()
+                return names.isEmpty ? "固定宽带（已排除热点）" : names.joined(separator: "、")
+            case .hotspotOnly:
+                let names = Array(Set(appState.visibleLocations.filter { !$0.includeInISP }.map(\.canonicalDisplayName))).sorted()
+                return names.isEmpty ? "仅手机热点" : names.joined(separator: "、")
             case .allLocations:
-                return "全部网络"
+                return "全部网络合计"
             case .single(let id):
-                return appState.knownLocations.first(where: { $0.locationId == id })?.name ?? id
+                return appState.knownLocations.first(where: { $0.locationId == id })?.canonicalDisplayName ?? id
             }
         }()
-        let netInfo = "\(appState.networkSummary.networkTitle) (\(appState.networkSummary.interfaceName) · \(appState.networkSummary.localIP))"
+        let maskedLocalIP = Fmt.maskIP(appState.networkSummary.localIP, masked: appState.settings.maskPublicIPs)
+        let netInfo = "\(appState.networkSummary.networkTitle) (\(appState.networkSummary.interfaceName) · \(maskedLocalIP))"
 
         let runQuery: @MainActor @Sendable () -> Void = {
             appState.db.runExportOnBackgroundQueue(work: { db in
@@ -80,50 +84,14 @@ enum PDFReportGenerator {
                     return PeriodTrafficRow(key: k, label: String(k.dropFirst(5)), startTs: e.ts, bucket: e.b)
                 }
 
-                // 合并经代理真实应用 Top 10（不重复计入代理核心）
-                var appDisplayMap: [String: AppUsageRow] = [:]
-                for r in rawProcs where !ProxyDetector.isProxyCore(r.process) {
-                    appDisplayMap[r.displayName] = r
-                }
-                var attrByProxy: [String: UInt64] = [:]
-                for a in proxyAttrs {
-                    attrByProxy[a.proxyProcess, default: 0] &+= a.estWanUp
-                    guard a.appProcess != "__proxy_direct__", a.estWanUp > 0 else { continue }
-                    if var ex = appDisplayMap[a.displayName] {
-                        ex.wanUp &+= a.estWanUp
-                        ex.wanDown &+= a.estWanDown
-                        ex.idleWanUp &+= a.estIdleWanUp
-                        ex.isProxiedEstimate = true
-                        appDisplayMap[a.displayName] = ex
-                    } else {
-                        let cat = AppCategoryCatalog.classify(process: a.appProcess, displayName: a.displayName, bundleId: a.bundleId, overrides: overrides)
-                        appDisplayMap[a.displayName] = AppUsageRow(
-                            process: a.appProcess,
-                            displayName: a.displayName,
-                            bundleId: a.bundleId,
-                            path: a.path,
-                            category: cat,
-                            wanUp: a.estWanUp,
-                            wanDown: a.estWanDown,
-                            lanUp: 0,
-                            lanDown: 0,
-                            idleWanUp: a.estIdleWanUp,
-                            isProxiedEstimate: true
-                        )
-                    }
-                }
-                for r in rawProcs where ProxyDetector.isProxyCore(r.process) && r.wanUp > 0 {
-                    let selfDirect = proxyAttrs.filter { $0.proxyProcess == r.process && $0.appProcess == "__proxy_direct__" }.reduce(UInt64(0)) { $0 &+ $1.estWanUp }
-                    let clientAttr = (attrByProxy[r.process] ?? 0) > selfDirect ? ((attrByProxy[r.process] ?? 0) - selfDirect) : 0
-                    let rem = r.wanUp > clientAttr ? (r.wanUp - clientAttr) : 0
-                    if rem > 0 {
-                        var copy = r
-                        copy.wanUp = rem
-                        if clientAttr > 0 { copy.displayName = "\(r.displayName)（代理自身）" }
-                        appDisplayMap["proxy_res::\(r.process)"] = copy
-                    }
-                }
-                let top10 = Array(appDisplayMap.values.filter { $0.wanUp > 0 }.sorted { $0.wanUp > $1.wanUp }.prefix(10))
+                // 统一调用全局唯一标准代理归因引擎合并 Top 10 真实应用（确保与概览、应用页、导出 100% 字节级守恒一致）
+                let top10 = Array(
+                    ProxyAttributionEngine.merge(
+                        rawProcs: rawProcs,
+                        proxyAttrs: proxyAttrs,
+                        overrides: overrides
+                    ).byUpload.prefix(10)
+                )
 
                 return ReconciliationReportPayload(
                     rangeLabel: rangeLabel,
@@ -251,12 +219,12 @@ private struct ReportA4PageOneView: View {
                     }
                 }
                 .chartXAxis {
-                    let visibleLabels = visibleXAxisLabelSet(for: payload.dailyRows)
-                    AxisMarks { v in
-                        if let s = v.as(String.self), visibleLabels.contains(s) {
+                    let visibleLabels = visibleXAxisLabels(for: payload.dailyRows)
+                    AxisMarks(values: visibleLabels) { v in
+                        if let s = v.as(String.self) {
                             AxisTick(stroke: StrokeStyle(lineWidth: 0.5))
                                 .foregroundStyle(Color.black.opacity(0.22))
-                            AxisValueLabel(centered: true) {
+                            AxisValueLabel {
                                 Text(verbatim: s)
                                     .font(.system(size: 8, design: .monospaced))
                                     .lineLimit(1)
@@ -266,6 +234,7 @@ private struct ReportA4PageOneView: View {
                         }
                     }
                 }
+                .padding(.horizontal, 6)
                 .frame(height: 155)
                 .padding(10)
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
@@ -354,17 +323,17 @@ private struct ReportA4PageOneView: View {
         .foregroundStyle(Color.black)
     }
 
-    private func visibleXAxisLabelSet(for rows: [PeriodTrafficRow]) -> Set<String> {
+    private func visibleXAxisLabels(for rows: [PeriodTrafficRow]) -> [String] {
         let count = rows.count
         guard count > 0 else { return [] }
         if count <= 8 {
-            return Set(rows.map(\.label))
+            return rows.map(\.label)
         }
         let step = max(2, Int(ceil(Double(count) / 6.0)))
         let startIdx = min(1, count - 1)
         let upper = max(startIdx + 1, count - 1)
         let indices = Array(stride(from: startIdx, to: upper, by: step))
-        return Set(indices.map { rows[$0].label })
+        return indices.map { rows[$0].label }
     }
 
     private func metaField(label: String, value: String) -> some View {
@@ -494,7 +463,12 @@ private struct ReportA4PageTwoView: View {
 
             // Section 05: 持续高上传事件列表
             VStack(alignment: .leading, spacing: 6) {
-                sectionHeading(number: "05", title: "持续高上传事件（共 \(payload.events.count) 次，展示前 10 条）")
+                sectionHeading(
+                    number: "05",
+                    title: payload.events.isEmpty
+                        ? "持续高上传事件（无记录）"
+                        : "持续高上传事件（共 \(payload.events.count) 次，展示前 10 条）"
+                )
 
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
@@ -627,10 +601,10 @@ private func reportPageHeader(payload: ReconciliationReportPayload) -> some View
                     }
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("NetMeter 宽带流量对账报告")
+                    Text("NetMeter 网络流量统计报告")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.black)
-                    Text(verbatim: "本机网络流量核对报告 · \(payload.networkInterfaceSummary)")
+                    Text(verbatim: "本机网络流量统计与归因报告 · \(payload.networkInterfaceSummary)")
                         .font(.system(size: 8.5))
                         .foregroundStyle(.black.opacity(0.55))
                 }

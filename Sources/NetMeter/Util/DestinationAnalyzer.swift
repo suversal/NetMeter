@@ -63,6 +63,9 @@ enum DestinationAnalyzer {
 
     /// 将 PTR 主机名或公网 IP 规约为注册根域名（如 p12.icloud.com -> icloud.com）或 /24、/48 网段
     static func normalizeDestination(remoteIP: String, ptrHost: String?) -> (destKey: String, serviceName: String) {
+        if LANClassifier.isFakeIP(remoteIP) {
+            return ("网关透明代理 (Fake-IP)", "代理网关")
+        }
         if let host = ptrHost?.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n")).lowercased(),
            !host.isEmpty, host.contains("."), !isNumericIPv4(host) {
             let regDomain = extractRegistrableDomain(host)

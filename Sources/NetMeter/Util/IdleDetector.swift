@@ -11,6 +11,7 @@ final class IdleDetector: @unchecked Sendable {
 
     private let lock = NSLock()
     private var isSystemSleeping = false
+    private var isScreenLocked = false
     private var cliOverrideSeconds: Int? = nil
 
     private init() {
@@ -28,11 +29,25 @@ final class IdleDetector: @unchecked Sendable {
         wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
             self?.setSystemSleeping(false)
         }
+
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
+            self?.setScreenLocked(true)
+        }
+        dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in
+            self?.setScreenLocked(false)
+        }
     }
 
     private func setSystemSleeping(_ val: Bool) {
         lock.lock()
         isSystemSleeping = val
+        lock.unlock()
+    }
+
+    private func setScreenLocked(_ val: Bool) {
+        lock.lock()
+        isScreenLocked = val
         lock.unlock()
     }
 
@@ -65,17 +80,18 @@ final class IdleDetector: @unchecked Sendable {
     func isUserIdle(thresholdSeconds: Int) -> Bool {
         lock.lock()
         let sleeping = isSystemSleeping
+        let locked = isScreenLocked
         let overrideSec = cliOverrideSeconds
         lock.unlock()
 
         let effectiveThreshold = TimeInterval(max(3, overrideSec ?? thresholdSeconds))
         let idleSec = secondsIdle()
 
-        // 核心准则（修复 V2）：只要最近 HID 输入未达阈值（包括通过屏幕共享远程操作），绝不判定为空闲
+        // 锁屏且无近期远程 HID 输入（≥ 3s）或休眠时立即视作无人值守；远程屏幕共享操作（idleSec < 3s）仍视为有人值守
+        if (locked || sleeping) && idleSec >= 3 {
+            return true
+        }
         if idleSec < effectiveThreshold {
-            if sleeping && idleSec >= 5 {
-                return true
-            }
             return false
         }
         return true

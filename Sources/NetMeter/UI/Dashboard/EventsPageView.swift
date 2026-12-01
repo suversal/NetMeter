@@ -49,7 +49,10 @@ struct EventsPageView: View {
 
     private var mergedEvents: [UploadEventRecord] {
         var list = dbEvents
-        if let ongoing = appState.ongoingEvent {
+        let range = activeRangeTimestamps
+        if let ongoing = appState.ongoingEvent,
+           appState.isLocationIncluded(ongoing.locationId),
+           ongoing.endTs >= range.start && ongoing.startTs < range.end {
             if let idx = list.firstIndex(where: { $0.id == ongoing.id && ongoing.id > 0 }) {
                 list[idx] = ongoing
             } else {
@@ -121,7 +124,7 @@ struct EventsPageView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: DS.Space.lg) {
                             ForEach(groupedByDay, id: \.dayKey) { group in
-                                LazyVStack(alignment: .leading, spacing: DS.Space.sm) {
+                                VStack(alignment: .leading, spacing: DS.Space.sm) {
                                     HStack(spacing: DS.Space.xs) {
                                         Circle()
                                             .fill(DS.Colors.upload)
@@ -157,6 +160,8 @@ struct EventsPageView: View {
         }
         .onChange(of: appState.sharedTimeRange) { _, _ in reloadEvents(flushFirst: false) }
         .onChange(of: appState.settings.selectedLocationFilterKey) { _, _ in reloadEvents(flushFirst: false) }
+        .onChange(of: customStart) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
+        .onChange(of: customEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
         .onChange(of: appState.todayEventsCount) { _, _ in reloadEvents(flushFirst: false) }
         .onChange(of: appState.ongoingEvent) { _, _ in reloadEvents(flushFirst: false) }
     }
@@ -318,10 +323,10 @@ struct EventsPageView: View {
                         .allowsHitTesting(false)
                     }
 
-                    // 右侧累计量与峰值速率（固定最小槽位防左挤迷你波形）
+                    // 右侧累计量与峰值速率（固定最小槽位防左挤迷你波形，速率单位与全局设置一致）
                     VStack(alignment: .trailing, spacing: 2) {
                         DSMetricBytesText(bytes: ev.totalWanUp, size: 19, color: DS.Colors.upload, prefix: "↑")
-                        Text(verbatim: "峰值 \(Fmt.mbps(ev.peakRateBps))")
+                        Text(verbatim: "峰值 \(Fmt.menuRate(ev.peakRateBps))")
                             .font(DS.Typography.monoCaption)
                             .monospacedDigit()
                             .lineLimit(1)
@@ -423,6 +428,12 @@ struct EventsPageView: View {
                                         .fill(Color.clear)
                                         .contentShape(Rectangle())
                                         .onContinuousHover { phase in
+                                            if DSScrollActivityMonitor.shared.isLiveScrolling {
+                                                if hoveredSampleIndex != nil {
+                                                    hoveredSampleIndex = nil
+                                                }
+                                                return
+                                            }
                                             switch phase {
                                             case .active(let loc):
                                                 if let plotFrame = proxy.plotFrame, !ev.rateSeries.isEmpty {

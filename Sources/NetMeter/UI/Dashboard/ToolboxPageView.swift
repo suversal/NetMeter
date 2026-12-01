@@ -62,6 +62,7 @@ struct ToolboxPageView: View {
     @State private var whoisInput: String = "apple.com"
     @State private var cidrInput: String = "192.168.31.107/24"
     @State private var showRawWhois: Bool = false
+    @State private var pendingDeletePFRuleID: String? = nil
 
     init(appState: AppState, initialTool: ToolKind = .doctor) {
         self.appState = appState
@@ -76,7 +77,7 @@ struct ToolboxPageView: View {
             Divider()
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: DS.Space.md) {
+                VStack(alignment: .leading, spacing: DS.Space.md) {
                     if let toast = toolbox.toastBanner {
                         toastView(toast.message, isError: toast.isError)
                     }
@@ -281,6 +282,12 @@ struct ToolboxPageView: View {
                 }
 
                 if !toolbox.mtrHops.isEmpty {
+                    let q = appState.sharedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let visibleHops = q.isEmpty ? toolbox.mtrHops : toolbox.mtrHops.filter {
+                        $0.ipAddress.lowercased().contains(q)
+                            || $0.hostname.lowercased().contains(q)
+                            || $0.stageHint.lowercased().contains(q)
+                    }
                     let maxAvg = max(50.0, toolbox.mtrHops.compactMap(\.avgMs).max() ?? 100.0)
                     VStack(spacing: 0) {
                         HStack(spacing: 8) {
@@ -297,7 +304,7 @@ struct ToolboxPageView: View {
                         .padding(.vertical, 7)
                         .background(DS.Colors.subtleFill(colorScheme))
 
-                        ForEach(toolbox.mtrHops) { hop in
+                        ForEach(visibleHops) { hop in
                             let geo = hop.ipAddress == "*" ? nil : appState.diagnostics.cachedGeoBadge(for: hop.ipAddress)
                             Divider().opacity(0.35)
                             HStack(spacing: 8) {
@@ -790,13 +797,17 @@ struct ToolboxPageView: View {
                             .controlSize(.small)
                             .frame(width: 68)
                         Button("添加规则") {
+                            let lPort = Int(pfListenPortText.trimmingCharacters(in: .whitespaces)) ?? 0
+                            let tPort = Int(pfTargetPortText.trimmingCharacters(in: .whitespaces)) ?? 0
                             toolbox.addPortForwardRule(
                                 title: pfTitleInput,
-                                listenPort: Int(pfListenPortText) ?? 0,
+                                listenPort: lPort,
                                 targetHost: pfTargetHostText,
-                                targetPort: Int(pfTargetPortText) ?? 0
+                                targetPort: tPort
                             )
-                            pfTitleInput = ""
+                            if (1...65535).contains(lPort) && (1...65535).contains(tPort) {
+                                pfTitleInput = ""
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -821,7 +832,7 @@ struct ToolboxPageView: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button {
-                                toolbox.removePortForwardRule(id: rule.id)
+                                pendingDeletePFRuleID = rule.id
                             } label: {
                                 Image(systemName: "trash").font(.system(size: 11)).foregroundStyle(.secondary)
                             }
@@ -830,6 +841,24 @@ struct ToolboxPageView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    }
+                }
+                .confirmationDialog(
+                    "确认删除该端口映射规则？",
+                    isPresented: Binding(
+                        get: { pendingDeletePFRuleID != nil },
+                        set: { if !$0 { pendingDeletePFRuleID = nil } }
+                    ),
+                    titleVisibility: .visible
+                ) {
+                    Button("删除规则", role: .destructive) {
+                        if let id = pendingDeletePFRuleID {
+                            toolbox.removePortForwardRule(id: id)
+                        }
+                        pendingDeletePFRuleID = nil
+                    }
+                    Button("取消", role: .cancel) {
+                        pendingDeletePFRuleID = nil
                     }
                 }
             }
@@ -1052,6 +1081,12 @@ struct ToolboxPageView: View {
                 }
 
                 if !toolbox.scannedWiFiList.isEmpty {
+                    let q = appState.sharedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let visibleAPs = q.isEmpty ? toolbox.scannedWiFiList : toolbox.scannedWiFiList.filter {
+                        $0.ssid.lowercased().contains(q)
+                            || $0.vendorLabel.lowercased().contains(q)
+                            || $0.bsdOrBSSID.lowercased().contains(q)
+                    }
                     VStack(spacing: 0) {
                         HStack {
                             Text("Wi‑Fi 名称 (SSID) / 硬件厂商").frame(maxWidth: .infinity, alignment: .leading)
@@ -1066,7 +1101,7 @@ struct ToolboxPageView: View {
                         .padding(.vertical, 6)
                         .background(DS.Colors.subtleFill(colorScheme))
 
-                        ForEach(toolbox.scannedWiFiList.prefix(30)) { ap in
+                        ForEach(visibleAPs.prefix(30)) { ap in
                             Divider().opacity(0.3)
                             HStack(spacing: 6) {
                                 HStack(spacing: 6) {
@@ -1307,7 +1342,13 @@ struct ToolboxPageView: View {
                         .fixedSize()
                     }
 
-                    ForEach(toolbox.discoveredLANDevices) { dev in
+                    let q = appState.sharedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let visibleLAN = q.isEmpty ? toolbox.discoveredLANDevices : toolbox.discoveredLANDevices.filter {
+                        $0.ipAddress.lowercased().contains(q)
+                            || $0.macAddress.lowercased().contains(q)
+                            || $0.displayName.lowercased().contains(q)
+                    }
+                    ForEach(visibleLAN) { dev in
                         let openPorts = toolbox.lanOpenPortsByIP[dev.ipAddress] ?? []
                         let vendor = OUIVendorLookup.identify(
                             mac: dev.macAddress,
@@ -1675,8 +1716,14 @@ struct ToolboxPageView: View {
             DSCard(padding: DS.Space.md) {
                 VStack(alignment: .leading, spacing: DS.Space.md) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("IPv4 子网掩码与 CIDR 规划计算器")
-                            .font(DS.Typography.sectionTitle)
+                        HStack(spacing: 5) {
+                            Text("IPv4 子网掩码与 CIDR 规划计算器")
+                                .font(DS.Typography.sectionTitle)
+                            DSInfoHint(
+                                text: "CIDR 斜杠数字代表网络前缀位数（如 /24 含 254 个可用主机，/30 含 2 个点对点主机），用于配置路由器静态路由、Docker 网段或代理分流。",
+                                id: "toolbox_hint_cidr"
+                            )
+                        }
                         Text("输入 IP/前缀（如 192.168.31.107/24 或 10.0.8.0/22），实时计算网段起止可用 IP、广播地址、掩码与反掩码")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
@@ -1727,9 +1774,15 @@ struct ToolboxPageView: View {
             DSCard(padding: DS.Space.md) {
                 VStack(alignment: .leading, spacing: DS.Space.md) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("域名与公网 IP 权威 WHOIS 查询")
-                            .font(DS.Typography.sectionTitle)
-                        Text("原生 TCP 43 端口直连 IANA 与顶级域/RIR 注册局，查询域名注册商、到期时间、NS 记录或 IP 段归属机构")
+                        HStack(spacing: 5) {
+                            Text("域名与公网 IP 权威 RDAP / WHOIS 双引擎查询")
+                                .font(DS.Typography.sectionTitle)
+                            DSInfoHint(
+                                text: "优先走 RFC 9083 标准 HTTPS RDAP (443 端口) 穿透代理与运营商封锁，未收录顶级域自动回退 TCP 43 端口直连权威注册局。",
+                                id: "toolbox_hint_whois"
+                            )
+                        }
+                        Text("支持开启 Clash/Surge TUN 代理环境下秒查域名注册商、到期日、NS 服务器及 IP 段归属机构（兼容 .com/.net/.cn/.jp/.io 等全后缀）")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                     }

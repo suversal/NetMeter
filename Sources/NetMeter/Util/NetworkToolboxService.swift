@@ -100,6 +100,40 @@ struct LocalPortForwardRule: Identifiable, Codable, Equatable, Sendable {
     var listenPort: Int
     var targetHost: String
     var targetPort: Int
+    var exposeToLAN: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, isEnabled, listenPort, targetHost, targetPort, exposeToLAN
+    }
+
+    init(
+        id: String,
+        title: String,
+        isEnabled: Bool,
+        listenPort: Int,
+        targetHost: String,
+        targetPort: Int,
+        exposeToLAN: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.isEnabled = isEnabled
+        self.listenPort = listenPort
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        self.exposeToLAN = exposeToLAN
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        listenPort = try c.decode(Int.self, forKey: .listenPort)
+        targetHost = try c.decode(String.self, forKey: .targetHost)
+        targetPort = try c.decode(Int.self, forKey: .targetPort)
+        exposeToLAN = try c.decodeIfPresent(Bool.self, forKey: .exposeToLAN) ?? false
+    }
 }
 
 // MARK: - 5. Route Lookup & System Routing Table Models
@@ -636,17 +670,10 @@ final class NetworkToolboxService: ObservableObject {
             }
             let wallTotalMs = Date().timeIntervalSince(wallStart) * 1000.0
 
-            // 若为 HTTPS，补充通过 openssl 提取精确证书到期时间与签发者
-            var certValidUntil = collector.certSummary.isEmpty ? "—" : "有效期内"
-            var certDaysLeft: Int? = nil
-            var certIssuer = collector.certIssuer
-            if url.scheme?.lowercased() == "https", let host = url.host {
-                let port = url.port ?? 443
-                let sslMeta = Self.inspectRemoteCertificateViaOpenSSL(host: host, port: port)
-                if !sslMeta.notAfterText.isEmpty { certValidUntil = sslMeta.notAfterText }
-                if let days = sslMeta.daysRemaining { certDaysLeft = days }
-                if !sslMeta.issuer.isEmpty { certIssuer = sslMeta.issuer }
-            }
+            // HTTPS 证书到期日与颁发机构由 HTTPProbeMetricsDelegate 原生从 TLS 握手 SecCertificate 提取，零 openssl 外部管道开销
+            let certValidUntil = collector.certValidUntil.isEmpty ? (collector.certSummary.isEmpty ? "—" : "有效期内") : collector.certValidUntil
+            let certDaysLeft = collector.certDaysRemaining
+            let certIssuer = collector.certIssuer
 
             let m = collector.capturedMetrics?.transactionMetrics.last
             func spanMs(_ a: Date?, _ b: Date?) -> Double {
@@ -756,20 +783,29 @@ final class NetworkToolboxService: ObservableObject {
         }
     }
 
-    func addPortForwardRule(title: String, listenPort: Int, targetHost: String, targetPort: Int) {
+    func addPortForwardRule(title: String, listenPort: Int, targetHost: String, targetPort: Int, exposeToLAN: Bool = false) {
         guard listenPort > 0 && listenPort <= 65535 && targetPort > 0 && targetPort <= 65535 else {
             showToast("端口号需在 1 ~ 65535 之间", isError: true)
             return
         }
         let cleanHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "127.0.0.1" : targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanTitle = title.trimmingCharacters(in: .whitespaces).isEmpty ? "端口映射 \(listenPort) → \(targetPort)" : title
+        var checkV4 = in_addr()
+        guard inet_pton(AF_INET, cleanHost, &checkV4) == 1 else {
+            showToast("转发目标地址必须为合法的 IPv4 地址（如 127.0.0.1）", isError: true)
+            return
+        }
+        let cleanTitle = title
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespaces)
         let rule = LocalPortForwardRule(
             id: "pf_\(Int(Date().timeIntervalSince1970 * 1000))",
-            title: cleanTitle,
+            title: cleanTitle.isEmpty ? "端口映射 \(listenPort) → \(targetPort)" : cleanTitle,
             isEnabled: true,
             listenPort: listenPort,
             targetHost: cleanHost,
-            targetPort: targetPort
+            targetPort: targetPort,
+            exposeToLAN: exposeToLAN
         )
         portForwardRules.append(rule)
         saveStore()
@@ -786,13 +822,21 @@ final class NetworkToolboxService: ObservableObject {
         saveStore()
     }
 
+    private var didEnableIPForwarding: Bool = false
+
     func applyPortForwardRulesToPF() {
         let enabled = portForwardRules.filter(\.isEnabled)
+        let shouldRestoreForwarding = didEnableIPForwarding
         workerQueue.async { [weak self] in
             if enabled.isEmpty {
-                let res = PrivilegedShellExecutor.runElevatedShellScript("/sbin/pfctl -a com.apple/netmeter_pf -F all 2>/dev/null || true")
+                var clearCmd = "/sbin/pfctl -a com.apple/netmeter_pf -F all"
+                if shouldRestoreForwarding {
+                    clearCmd += " && /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null"
+                }
+                let res = PrivilegedShellExecutor.runElevatedShellScript(clearCmd)
                 DispatchQueue.main.async {
                     if res.succeeded {
+                        self?.didEnableIPForwarding = false
                         self?.showToast("已清空本机端口转发规则")
                     } else if let e = res.errorMessage {
                         self?.showToast(e, isError: true)
@@ -802,22 +846,47 @@ final class NetworkToolboxService: ObservableObject {
             }
 
             var lines: [String] = []
-            for r in enabled {
-                lines.append("rdr pass on lo0 inet proto tcp from any to any port \(r.listenPort) -> \(r.targetHost) port \(r.targetPort)")
-                lines.append("rdr pass on en0 inet proto tcp from any to any port \(r.listenPort) -> \(r.targetHost) port \(r.targetPort)")
-            }
-            let confText = lines.joined(separator: "\n") + "\n"
-            let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("netmeter_pf_\(ProcessInfo.processInfo.processIdentifier).conf")
-            try? confText.write(to: tmpURL, atomically: true, encoding: .utf8)
-            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            var needsLANForwarding = false
+            let activeLANBSD = NetworkInfoReader.primaryPhysicalInterface() ?? "en0"
+            let safeLANBSD = activeLANBSD.filter { $0.isLetter || $0.isNumber || $0 == "_" }
 
-            let qTmp = PrivilegedShellExecutor.shellSingleQuote(tmpURL.path)
-            let cmd = "/usr/sbin/sysctl -w net.inet.ip.forwarding=1 >/dev/null && /sbin/pfctl -E 2>/dev/null || true; /sbin/pfctl -a com.apple/netmeter_pf -f \(qTmp)"
-            let res = PrivilegedShellExecutor.runElevatedShellScript(cmd)
+            for r in enabled {
+                var checkV4 = in_addr()
+                guard r.listenPort > 0 && r.listenPort <= 65535,
+                      r.targetPort > 0 && r.targetPort <= 65535,
+                      inet_pton(AF_INET, r.targetHost, &checkV4) == 1 else {
+                    DispatchQueue.main.async {
+                        self?.showToast("存在格式非法的端口转发规则（\(r.targetHost)），已拒绝执行", isError: true)
+                    }
+                    return
+                }
+                // 默认严格限制在 lo0 本地回环，绝不向公共 Wi-Fi 暴露开发端口；仅当用户显式开启局域网暴露时绑定当前物理网卡
+                lines.append("rdr pass on lo0 inet proto tcp from 127.0.0.0/8 to 127.0.0.0/8 port \(r.listenPort) -> \(r.targetHost) port \(r.targetPort)")
+                if r.exposeToLAN && !safeLANBSD.isEmpty {
+                    needsLANForwarding = true
+                    lines.append("rdr pass on \(safeLANBSD) inet proto tcp from any to any port \(r.listenPort) -> \(r.targetHost) port \(r.targetPort)")
+                }
+            }
+
+            let confText = lines.joined(separator: "\n") + "\n"
+            let b64 = Data(confText.utf8).base64EncodedString()
+            var scriptParts: [String] = [
+                "printf '%s' '\(b64)' | /usr/bin/base64 -D | /sbin/pfctl -nf -",
+                "(/sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -q 'Status: Enabled' || /sbin/pfctl -E >/dev/null 2>&1 || true)",
+                "printf '%s' '\(b64)' | /usr/bin/base64 -D | /sbin/pfctl -a com.apple/netmeter_pf -f -"
+            ]
+            if needsLANForwarding {
+                scriptParts.insert("/usr/sbin/sysctl -w net.inet.ip.forwarding=1 >/dev/null", at: 1)
+            } else if shouldRestoreForwarding {
+                scriptParts.append("/usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null")
+            }
+
+            let res = PrivilegedShellExecutor.runElevatedShellScript(scriptParts.joined(separator: " && "))
             DispatchQueue.main.async {
                 if res.succeeded {
-                    self?.showToast("已激活 \(enabled.count) 条本机端口转发规则")
+                    self?.didEnableIPForwarding = needsLANForwarding
+                    let scopeNote = needsLANForwarding ? "（含局域网暴露）" : "（仅本机回环安全隔离）"
+                    self?.showToast("已激活 \(enabled.count) 条端口转发规则\(scopeNote)")
                 } else if let e = res.errorMessage {
                     self?.showToast(e, isError: true)
                 }
@@ -1241,13 +1310,22 @@ final class NetworkToolboxService: ObservableObject {
         if let slash = s.firstIndex(of: "/") {
             s = String(s[..<slash])
         }
-        if let colon = s.firstIndex(of: ":"), !s.contains("]") {
+        if s.hasPrefix("[") && s.contains("]") {
+            if let endBracket = s.firstIndex(of: "]") {
+                s = String(s[s.index(after: s.startIndex)..<endBracket])
+            }
+        } else if let colon = s.firstIndex(of: ":"), s.filter({ $0 == ":" }).count == 1 {
             let maybePort = s[s.index(after: colon)...]
             if Int(maybePort) != nil {
                 s = String(s[..<colon])
             }
         }
-        return s
+        // 严禁以 '-' 开头（防止作为命令行参数注入 traceroute / route / whois），且仅保留合法主机名/IPv4/IPv6 字符
+        guard !s.hasPrefix("-"), s.count <= 253 else { return "" }
+        let allowed = s.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "-" || ch == ":")
+        }
+        return allowed ? s : ""
     }
 
     private nonisolated static func normalizeMAC(_ raw: String) -> String {
@@ -1383,50 +1461,7 @@ final class NetworkToolboxService: ObservableObject {
         return ""
     }
 
-    private nonisolated static func inspectRemoteCertificateViaOpenSSL(host: String, port: Int) -> (issuer: String, notAfterText: String, daysRemaining: Int?) {
-        let safeHost = host.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
-        guard !safeHost.isEmpty else { return ("", "", nil) }
-        let cmd = "/usr/bin/openssl s_client -servername '\(safeHost)' -connect '\(safeHost):\(port)' </dev/null 2>/dev/null | /usr/bin/openssl x509 -noout -issuer -enddate 2>/dev/null"
-        guard let out = SafeProcessRunner.run(executable: "/bin/sh", arguments: ["-c", cmd], timeout: 3.5),
-              !out.timedOut,
-              let text = String(data: out.stdout, encoding: .utf8) else {
-            return ("", "", nil)
-        }
-
-        var issuer = ""
-        var notAfter = ""
-        var daysLeft: Int? = nil
-
-        for line in text.split(whereSeparator: \.isNewline) {
-            let s = String(line)
-            if s.hasPrefix("issuer=") {
-                if let oRange = s.range(of: "O = ") ?? s.range(of: "O=") {
-                    let tail = s[oRange.upperBound...]
-                    issuer = String(tail.split(separator: ",").first ?? Substring(tail)).trimmingCharacters(in: .whitespaces)
-                } else {
-                    issuer = String(s.dropFirst("issuer=".count))
-                }
-            } else if s.hasPrefix("notAfter=") {
-                let rawDate = String(s.dropFirst("notAfter=".count)).trimmingCharacters(in: .whitespaces)
-                notAfter = rawDate
-                let df = DateFormatter()
-                df.locale = Locale(identifier: "en_US_POSIX")
-                df.dateFormat = "MMM d HH:mm:ss yyyy zzz"
-                let df2 = DateFormatter()
-                df2.locale = Locale(identifier: "en_US_POSIX")
-                df2.dateFormat = "MMM  d HH:mm:ss yyyy zzz"
-                if let expDate = df.date(from: rawDate) ?? df2.date(from: rawDate) {
-                    let outFmt = DateFormatter()
-                    outFmt.dateFormat = "yyyy-MM-dd"
-                    notAfter = outFmt.string(from: expDate)
-                    daysLeft = Int(floor(expDate.timeIntervalSinceNow / 86400.0))
-                }
-            }
-        }
-        return (issuer, notAfter, daysLeft)
-    }
-
-    // MARK: - Native RFC-1035 UDP DNS Response Parser (A / AAAA / CNAME / MX / TXT / NS)
+// MARK: - Native RFC-1035 UDP DNS Response Parser (A / AAAA / CNAME / MX / TXT / NS)
 
     private nonisolated static func queryUDPDNSRecords(
         serverIP: String,
@@ -1613,6 +1648,8 @@ private final class HTTPProbeMetricsDelegate: NSObject, URLSessionTaskDelegate, 
     var capturedMetrics: URLSessionTaskMetrics?
     var certSummary: String = ""
     var certIssuer: String = ""
+    var certValidUntil: String = ""
+    var certDaysRemaining: Int? = nil
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         capturedMetrics = metrics
@@ -1630,6 +1667,30 @@ private final class HTTPProbeMetricsDelegate: NSObject, URLSessionTaskDelegate, 
                 certSummary = (SecCertificateCopySubjectSummary(leaf) as String?) ?? ""
                 if chain.count > 1 {
                     certIssuer = (SecCertificateCopySubjectSummary(chain[1]) as String?) ?? ""
+                }
+                let keys = [kSecOIDX509V1ValidityNotAfter, kSecOIDX509V1IssuerName] as CFArray
+                if let values = SecCertificateCopyValues(leaf, keys, nil) as? [CFString: [CFString: Any]] {
+                    if let expEntry = values[kSecOIDX509V1ValidityNotAfter],
+                       let refNum = expEntry[kSecPropertyKeyValue] as? NSNumber {
+                        let expDate = Date(timeIntervalSinceReferenceDate: refNum.doubleValue)
+                        let outFmt = DateFormatter()
+                        outFmt.locale = Locale(identifier: "en_US_POSIX")
+                        outFmt.dateFormat = "yyyy-MM-dd"
+                        certValidUntil = outFmt.string(from: expDate)
+                        certDaysRemaining = Int(floor(expDate.timeIntervalSinceNow / 86400.0))
+                    }
+                    if certIssuer.isEmpty,
+                       let issEntry = values[kSecOIDX509V1IssuerName],
+                       let arr = issEntry[kSecPropertyKeyValue] as? [[CFString: Any]] {
+                        for item in arr {
+                            let label = (item[kSecPropertyKeyLabel] as? String) ?? ""
+                            if label == (kSecOIDOrganizationName as String) || label == "2.5.4.10" || label == (kSecOIDCommonName as String),
+                               let val = item[kSecPropertyKeyValue] as? String, !val.isEmpty {
+                                certIssuer = val
+                                break
+                            }
+                        }
+                    }
                 }
             }
         }

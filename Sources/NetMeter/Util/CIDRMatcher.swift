@@ -170,17 +170,34 @@ enum LANClassifier {
     static func isLANAddress(_ remote: String, isV6: Bool, customRules: [CIDRRule] = []) -> Bool {
         if remote.isEmpty || remote.hasPrefix("*") { return true }
         if isV6 {
+            // Fake-IPv6（Clash / sing-box / 软路由透明代理）属于公网代理目的地址，绝不归入局域网
+            if isFakeIP(remote, isV6: true) { return false }
             if isPrivateV6(remote) { return true }
-            let l = remote.lowercased()
-            if l.hasPrefix("::ffff:") {
-                let v4Part = String(l.dropFirst(7))
-                if isPrivateV4(v4Part) { return true }
-                if !customRules.isEmpty && matchesCustomV4(v4Part, rules: customRules) { return true }
-                return false
-            }
+
             var addr6 = in6_addr()
             if inet_pton(AF_INET6, remote, &addr6) == 1 {
                 let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+                // NAT64 嵌入 IPv4 前缀（64:ff9b::/96 与本地 NAT64 64:ff9b:1::/48）：提取末尾 4 字节按 IPv4 规则判定
+                let isWellKnownNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+                    && bytes[4..<12].allSatisfy { $0 == 0 }
+                let isLocalNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+                    && bytes[4] == 0x00 && bytes[5] == 0x01
+                if isWellKnownNAT64 || isLocalNAT64 {
+                    let v4Str = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                    if isFakeIP(v4Str, isV6: false) { return false }
+                    if isPrivateV4(v4Str) { return true }
+                    if !customRules.isEmpty && matchesCustomV4(v4Str, rules: customRules) { return true }
+                    return false
+                }
+                // ::ffff:0:0/96 IPv4-mapped IPv6
+                let isV4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF
+                if isV4Mapped {
+                    let v4Str = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                    if isFakeIP(v4Str, isV6: false) { return false }
+                    if isPrivateV4(v4Str) { return true }
+                    if !customRules.isEmpty && matchesCustomV4(v4Str, rules: customRules) { return true }
+                    return false
+                }
                 // 同物理接口下的全局 IPv6 同链路 /64 子网（如家庭内网 Apple 设备间 replicatord 直连）归为局域网
                 for onLink in localOnLinkV6Rules() where onLink.matchesIPv6(bytes) {
                     return true
@@ -191,11 +208,55 @@ enum LANClassifier {
             }
             return false
         } else {
+            if isFakeIP(remote, isV6: false) { return false }
             if isPrivateV4(remote) { return true }
             if !customRules.isEmpty && matchesCustomV4(remote, rules: customRules) {
                 return true
             }
             return false
+        }
+    }
+
+    /// 识别代理软件 / 透明网关常用的 Fake-IP 网段（198.18.0.0/15、fdfe:dcba::/32、2001:2::/48）
+    static func isFakeIP(_ addr: String, isV6: Bool? = nil) -> Bool {
+        let v6 = isV6 ?? addr.contains(":")
+        if v6 {
+            var a6 = in6_addr()
+            guard inet_pton(AF_INET6, addr, &a6) == 1 else { return false }
+            let b = withUnsafeBytes(of: &a6) { Array($0) }
+            // fdfe:dcba::/32 (Clash / Mihomo / sing-box Fake-IPv6)
+            if b[0] == 0xFD && b[1] == 0xFE && b[2] == 0xDC && b[3] == 0xBA {
+                return true
+            }
+            // 2001:2::/48 (RFC 5180 BMWG 基准段，常用于代理 Fake-IPv6)
+            if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00 {
+                return true
+            }
+            return false
+        } else {
+            var a4 = in_addr()
+            guard inet_pton(AF_INET, addr, &a4) == 1 else { return false }
+            let hostOrder = UInt32(bigEndian: a4.s_addr)
+            // 198.18.0.0/15 -> 0xC6120000 / mask 0xFFFE0000
+            return (hostOrder & 0xFFFE_0000) == 0xC612_0000
+        }
+    }
+
+    /// 识别 CGNAT 及组建虚拟内网的 Overlay 网段（100.64.0.0/10 Tailscale/ZeroTier、fd7a:115c:a1e0::/48 Tailscale IPv6）
+    static func isOverlayOrCGNAT(_ addr: String, isV6: Bool? = nil) -> Bool {
+        let v6 = isV6 ?? addr.contains(":")
+        if v6 {
+            var a6 = in6_addr()
+            guard inet_pton(AF_INET6, addr, &a6) == 1 else { return false }
+            let b = withUnsafeBytes(of: &a6) { Array($0) }
+            // fd7a:115c:a1e0::/48 (Tailscale ULA)
+            return b[0] == 0xFD && b[1] == 0x7A && b[2] == 0x11 && b[3] == 0x5C && b[4] == 0xA1 && b[5] == 0xE0
+        } else {
+            var a4 = in_addr()
+            guard inet_pton(AF_INET, addr, &a4) == 1 else { return false }
+            let hostOrder = UInt32(bigEndian: a4.s_addr)
+            // 100.64.0.0/10 -> 0x64400000 / mask 0xFFC00000
+            return (hostOrder & 0xFFC0_0000) == 0x6440_0000
         }
     }
 
@@ -279,27 +340,38 @@ enum LANClassifier {
         return false
     }
 
-    /// 完整保留已验证的 IPv4 私网/回环/链路本地/组播/广播判断
+    /// 二进制精确判定 IPv4 私网/回环/链路本地/组播/广播
     static func isPrivateV4(_ s: String) -> Bool {
-        let o = s.split(separator: ".").compactMap { Int($0) }
-        guard o.count == 4 else { return false }
-        switch (o[0], o[1]) {
+        var addr4 = in_addr()
+        guard inet_pton(AF_INET, s, &addr4) == 1 else { return false }
+        let ip = UInt32(bigEndian: addr4.s_addr)
+        let o0 = (ip >> 24) & 0xFF
+        let o1 = (ip >> 16) & 0xFF
+        switch (o0, o1) {
         case (10, _), (127, _), (192, 168), (169, 254): return true
         case (172, 16...31): return true
         case (0, _): return true
-        default: return o[0] >= 224   // 组播 / 广播
+        default: return o0 >= 224   // 组播 / 广播
         }
     }
 
-    /// 完整保留已验证的 IPv6 回环/v4映射/链路本地 fe80::/10 / ULA fc00::/7 / 组播 ff00::/8 判断
+    /// 二进制精确判定 IPv6 未指定/回环（含非压缩 0:0:0:0:0:0:0:1）/v4映射/链路本地 fe80::/10 / ULA fc00::/7（排除 Fake-IPv6）/ 组播 ff00::/8
     static func isPrivateV6(_ s: String) -> Bool {
-        let l = s.lowercased()
-        if l == "::1" || l == "::" { return true }
-        if l.hasPrefix("::ffff:") { return isPrivateV4(String(l.dropFirst(7))) }
-        guard let first = l.split(separator: ":", omittingEmptySubsequences: false).first,
-              let v = UInt16(first, radix: 16) else { return false }
-        return (v & 0xffc0) == 0xfe80      // 链路本地 fe80::/10
-            || (v & 0xfe00) == 0xfc00      // 唯一本地 fc00::/7
-            || (v & 0xff00) == 0xff00      // 组播 ff00::/8
+        if isFakeIP(s, isV6: true) { return false }
+        var addr6 = in6_addr()
+        guard inet_pton(AF_INET6, s, &addr6) == 1 else { return false }
+        let b = withUnsafeBytes(of: &addr6) { Array($0) }
+        // :: (unspecified) 或 ::1 (loopback)
+        if b[0..<15].allSatisfy({ $0 == 0 }) && (b[15] == 0 || b[15] == 1) {
+            return true
+        }
+        // ::ffff:0:0/96 IPv4-mapped
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {
+            return isPrivateV4("\(b[12]).\(b[13]).\(b[14]).\(b[15])")
+        }
+        let firstWord = (UInt16(b[0]) << 8) | UInt16(b[1])
+        return (firstWord & 0xFFC0) == 0xFE80      // 链路本地 fe80::/10
+            || (firstWord & 0xFE00) == 0xFC00      // 唯一本地 fc00::/7
+            || (firstWord & 0xFF00) == 0xFF00      // 组播 ff00::/8
     }
 }

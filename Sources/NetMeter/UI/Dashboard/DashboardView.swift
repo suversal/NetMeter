@@ -8,11 +8,20 @@ struct DashboardView: View {
     @FocusState private var isToolbarSearchFocused: Bool
     @Namespace private var sidebarSelectionNS
 
+    private var supportsLocationFilter: Bool {
+        switch appState.selectedDashboardSection {
+        case .overview, .apps, .destinations, .events, .history, .report:
+            return true
+        case .connections, .aiGuard, .ipAudit, .networkControl, .toolbox, .settings:
+            return false
+        }
+    }
+
     private var supportsTimeRangePicker: Bool {
         switch appState.selectedDashboardSection {
         case .apps, .destinations, .events, .report:
             return true
-        case .overview, .connections, .history, .ipAudit, .networkControl, .toolbox, .settings:
+        case .overview, .connections, .history, .aiGuard, .ipAudit, .networkControl, .toolbox, .settings:
             return false
         }
     }
@@ -21,7 +30,7 @@ struct DashboardView: View {
         switch appState.selectedDashboardSection {
         case .connections, .apps, .destinations, .events, .toolbox:
             return true
-        case .overview, .history, .ipAudit, .networkControl, .report, .settings:
+        case .overview, .history, .aiGuard, .ipAudit, .networkControl, .report, .settings:
             return false
         }
     }
@@ -33,6 +42,7 @@ struct DashboardView: View {
         case .apps: return appState.allTodayRealApps.count
         case .destinations: return appState.todayDestinationsCount
         case .events: return appState.todayEventsCount + (appState.ongoingEvent != nil ? 1 : 0)
+        case .aiGuard: return appState.aiGuard.badgeAlertCount
         case .networkControl: return appState.networkControl.deadProxyAlert != nil ? 1 : 0
         case .history, .ipAudit, .toolbox, .report, .settings: return 0
         }
@@ -41,15 +51,17 @@ struct DashboardView: View {
     private var currentLocationFilterLabel: String {
         switch appState.locationFilter {
         case .ispCountedOnly:
-            let ispLocs = appState.knownLocations.filter(\.includeInISP)
+            let ispLocs = appState.visibleLocations.filter(\.includeInISP)
             if ispLocs.count == 1, let first = ispLocs.first {
-                return "\(first.name) · 对账"
+                return first.canonicalDisplayName
             }
-            return "对账网络"
+            return "固定宽带"
+        case .hotspotOnly:
+            return "仅手机热点"
         case .allLocations:
             return "全部网络"
         case .single(let locId):
-            return appState.knownLocations.first(where: { $0.locationId == locId })?.name ?? "指定网络"
+            return appState.knownLocations.first(where: { $0.locationId == locId })?.canonicalDisplayName ?? "指定网络"
         }
     }
 
@@ -86,6 +98,8 @@ struct DashboardView: View {
                             EventsPageView(appState: appState)
                         case .history:
                             HistoryPageView(appState: appState)
+                        case .aiGuard:
+                            AIGuardPageView(appState: appState)
                         case .ipAudit:
                             IPAuditPageView(appState: appState)
                         case .networkControl:
@@ -115,18 +129,21 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $appState.isCommandPalettePresented) {
             CommandPaletteView(appState: appState)
+                .environment(\.dsPalette, appState.settings.accentPalette)
+                .environment(\.dsBandwidthUnit, appState.settings.bandwidthUnit)
         }
+        .environment(\.dsPalette, appState.settings.accentPalette)
+        .environment(\.dsBandwidthUnit, appState.settings.bandwidthUnit)
     }
 
     // MARK: - B1 左侧分组侧边栏（克制品牌区 + 细分隔线实时速率 + 三组导航 + 计数徽标）
 
     private var sidebarPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 为透明标题栏红黄绿窗口按钮预留顶部空间
-            Spacer().frame(height: DS.Space.xl + DS.Space.xxs)
+            // 顶栏红黄绿按钮区 + 品牌头部均支持拖拽移动与双击缩放窗口
+            VStack(alignment: .leading, spacing: 0) {
+                Spacer().frame(height: DS.Space.xl + DS.Space.xxs)
 
-            // 品牌区与内嵌仪表舱
-            VStack(alignment: .leading, spacing: DS.Space.sm) {
                 HStack(spacing: 9) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8.5, style: .continuous)
@@ -157,25 +174,32 @@ struct DashboardView: View {
                             Text("NetMeter")
                                 .font(.system(size: 13.5, weight: .bold, design: .rounded))
                                 .foregroundStyle(.primary)
-                            Text("3.0")
+                            Text("3.5")
                                 .font(.system(size: 9, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 0.5)
                                 .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
                         }
-                        Text("流量洞察与宽带对账")
+                        Text("流量监控与网络护航")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                 }
-
-                // 内嵌微质感实时公网速率舱（独立订阅 LiveRateState，每 1~2s 仅重绘此 48pt 小组件，主窗口零连带刷新）
-                SidebarLiveRatePod(live: appState.live)
+                .padding(.horizontal, DS.Space.sm)
+                .padding(.bottom, DS.Space.sm)
             }
-            .padding(.horizontal, DS.Space.sm)
-            .padding(.bottom, DS.Space.sm)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                WindowTitlebarInteractionArea.performSystemDoubleClickAction()
+            }
+            .background(WindowTitlebarInteractionArea())
+
+            // 内嵌微质感实时速率舱（独立订阅 LiveRateState，并与全局速率统计范围联动）
+            SidebarLiveRatePod(live: appState.live, rateScope: appState.settings.rateScope)
+                .padding(.horizontal, DS.Space.sm)
+                .padding(.bottom, DS.Space.sm)
 
             // 四组侧边栏导航：监控 / 分析 / 管控 / 更多
             ScrollView(.vertical, showsIndicators: false) {
@@ -208,11 +232,17 @@ struct DashboardView: View {
                     .fill(appState.nettopAvailable ? DS.Colors.statusNormal : DS.Colors.statusNotice)
                     .frame(width: 6.5, height: 6.5)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: appState.activeLocation?.name ?? appState.networkSummary.networkTitle)
+                    let sidebarLocTitle: String = {
+                        if let act = appState.activeLocation, !act.isInternalGapBucket {
+                            return act.canonicalDisplayName
+                        }
+                        return appState.networkSummary.networkTitle
+                    }()
+                    Text(verbatim: sidebarLocTitle)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.85))
                         .lineLimit(1)
-                    Text(verbatim: "\(appState.networkSummary.interfaceName) · \(appState.networkSummary.localIP)")
+                    Text(verbatim: "\(appState.networkSummary.interfaceName) · \(Fmt.maskIP(appState.networkSummary.localIP, masked: appState.settings.maskPublicIPs))")
                         .font(DS.Typography.monoCaption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -237,7 +267,8 @@ struct DashboardView: View {
             isSelected: appState.selectedDashboardSection == section,
             count: badgeCount(for: section),
             isOngoingEventBadge: (section == .events && appState.ongoingEvent != nil)
-                || (section == .networkControl && appState.networkControl.deadProxyAlert != nil),
+                || (section == .networkControl && appState.networkControl.deadProxyAlert != nil)
+                || (section == .aiGuard && appState.aiGuard.badgeAlertCount > 0),
             selectionNamespace: sidebarSelectionNS
         ) {
             appState.selectedDashboardSection = section
@@ -248,7 +279,7 @@ struct DashboardView: View {
 
     private var unifiedToolbar: some View {
         HStack(spacing: DS.Space.xs) {
-            // 当前页面标题（最高压缩优先级，窄窗下绝不截断为「去…」）
+            // 当前页面标题（最高压缩优先级，窄窗下绝不截断为「去…」，支持双击缩放窗口）
             HStack(spacing: 7) {
                 Image(systemName: appState.selectedDashboardSection.icon)
                     .font(.system(size: 13.5, weight: .semibold))
@@ -259,74 +290,102 @@ struct DashboardView: View {
             }
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(2)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                WindowTitlebarInteractionArea.performSystemDoubleClickAction()
+            }
 
-            Spacer(minLength: DS.Space.xs)
-
-            // 1. A7 网络环境切换器
-            Menu {
-                Button {
-                    appState.locationFilter = .ispCountedOnly
-                } label: {
-                    if appState.locationFilter == .ispCountedOnly {
-                        Label("仅对账网络（默认）", systemImage: "checkmark")
-                    } else {
-                        Text("仅对账网络（默认）")
-                    }
+            Color.clear
+                .frame(minWidth: DS.Space.xs, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    WindowTitlebarInteractionArea.performSystemDoubleClickAction()
                 }
 
-                Button {
-                    appState.locationFilter = .allLocations
-                } label: {
-                    if appState.locationFilter == .allLocations {
-                        Label("全部网络环境合计", systemImage: "checkmark")
-                    } else {
-                        Text("全部网络环境合计")
+            // 1. A7 网络环境切换器（自动隐藏内部补算桶并合并同名拆分网络）
+            if supportsLocationFilter {
+                Menu {
+                    Button {
+                        appState.locationFilter = .ispCountedOnly
+                    } label: {
+                        if appState.locationFilter == .ispCountedOnly {
+                            Label("仅固定宽带（排除热点）", systemImage: "checkmark")
+                        } else {
+                            Text("仅固定宽带（排除热点）")
+                        }
                     }
-                }
 
-                if !appState.knownLocations.isEmpty {
-                    Divider()
-                    ForEach(appState.knownLocations) { loc in
-                        let suffix = loc.includeInISP ? "（计入对账）" : "（不计对账）"
-                        Button {
-                            appState.locationFilter = .single(loc.locationId)
-                        } label: {
-                            if appState.locationFilter == .single(loc.locationId) {
-                                Label("\(loc.name)\(suffix)", systemImage: "checkmark")
-                            } else {
-                                Text(verbatim: "\(loc.name)\(suffix)")
+                    Button {
+                        appState.locationFilter = .hotspotOnly
+                    } label: {
+                        if appState.locationFilter == .hotspotOnly {
+                            Label("仅手机热点", systemImage: "checkmark")
+                        } else {
+                            Text("仅手机热点")
+                        }
+                    }
+
+                    Button {
+                        appState.locationFilter = .allLocations
+                    } label: {
+                        if appState.locationFilter == .allLocations {
+                            Label("全部网络合计", systemImage: "checkmark")
+                        } else {
+                            Text("全部网络合计")
+                        }
+                    }
+
+                    if !appState.visibleLocations.isEmpty {
+                        Divider()
+                        ForEach(appState.visibleLocations) { loc in
+                            let suffix = loc.includeInISP ? "（宽带）" : "（热点）"
+                            let isSelectedSingle: Bool = {
+                                if case .single(let selId) = appState.locationFilter {
+                                    let selCanonical = appState.knownLocations.first(where: { $0.locationId == selId })?.canonicalDisplayName
+                                    return selId == loc.locationId || selCanonical == loc.canonicalDisplayName
+                                }
+                                return false
+                            }()
+                            Button {
+                                appState.locationFilter = .single(loc.locationId)
+                            } label: {
+                                if isSelectedSingle {
+                                    Label("\(loc.canonicalDisplayName)\(suffix)", systemImage: "checkmark")
+                                } else {
+                                    Text(verbatim: "\(loc.canonicalDisplayName)\(suffix)")
+                                }
                             }
                         }
                     }
-                }
 
-                Divider()
-                Button("管理网络环境…") {
-                    appState.selectedDashboardSection = .settings
+                    Divider()
+                    Button("管理网络环境…") {
+                        appState.selectedDashboardSection = .settings
+                    }
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "location.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(DS.Colors.download)
+                        Text(verbatim: currentLocationFilterLabel)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: 124, alignment: .leading)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                    )
                 }
-            } label: {
-                HStack(spacing: 4.5) {
-                    Image(systemName: "location.fill")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(DS.Colors.download)
-                    Text(verbatim: currentLocationFilterLabel)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                        .frame(maxWidth: 124, alignment: .leading)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 28)
-                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                )
+                .menuStyle(.borderlessButton)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: true, vertical: false)
 
             // 2. 时间范围选择器（应用/去向/事件/报告联动）
             if supportsTimeRangePicker {
@@ -366,66 +425,91 @@ struct DashboardView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            // 3. 搜索框 + ⌘K 快捷面板入口（弹性宽度 + ⌘K 固定防压扁）
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+            // 3. 搜索框（仅支持筛选页面显示输入框）+ ⌘K 快捷面板入口
+            if supportsSearchField {
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
 
-                TextField(
-                    supportsSearchField ? "筛选当前列表…" : "搜索应用或域名…",
-                    text: $appState.sharedSearchText
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 11.5))
-                .focused($isToolbarSearchFocused)
-                .frame(minWidth: 88, idealWidth: 122, maxWidth: 156)
-                .onSubmit {
-                    if !supportsSearchField && !appState.sharedSearchText.isEmpty {
-                        appState.selectedDashboardSection = .apps
+                    TextField("筛选当前列表…", text: $appState.sharedSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .focused($isToolbarSearchFocused)
+                        .frame(minWidth: 88, idealWidth: 122, maxWidth: 156)
+
+                    if !appState.sharedSearchText.isEmpty {
+                        Button {
+                            appState.sharedSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 13, height: 13)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
                     }
-                }
 
-                if !appState.sharedSearchText.isEmpty {
                     Button {
-                        appState.sharedSearchText = ""
+                        appState.isCommandPalettePresented = true
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
+                        Text("⌘K")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
-                            .frame(width: 13, height: 13)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                            .fixedSize()
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
+                    .dsTooltip("快捷跳转与动作面板 (⌘K)", id: "dash_cmd_k", preferredEdge: .bottom)
                 }
-
+                .padding(.horizontal, 8.5)
+                .frame(height: 28)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                        .strokeBorder(
+                            isToolbarSearchFocused ? DS.Colors.download.opacity(0.55) : DS.Colors.cardBorder(colorScheme),
+                            lineWidth: 0.8
+                        )
+                )
+            } else {
                 Button {
                     appState.isCommandPalettePresented = true
                 } label: {
-                    Text("⌘K")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
-                        .fixedSize()
+                    HStack(spacing: 5.5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("快捷搜索与指令")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Text("⌘K")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                    )
                 }
                 .buttonStyle(.plain)
-                .fixedSize()
-                .dsTooltip("快捷跳转与动作面板 (⌘K)", id: "dash_cmd_k", preferredEdge: .bottom)
+                .fixedSize(horizontal: true, vertical: false)
+                .dsTooltip("打开全局搜索与快捷命令面板 (⌘K)", id: "dash_cmd_k_btn", preferredEdge: .bottom)
             }
-            .padding(.horizontal, 8.5)
-            .frame(height: 28)
-            .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                    .strokeBorder(
-                        isToolbarSearchFocused ? DS.Colors.download.opacity(0.55) : DS.Colors.cardBorder(colorScheme),
-                        lineWidth: 0.8
-                    )
-            )
 
-            // 4. 克制精致的「对账报告」入口（已在报告页时自动降噪收起高亮）
+            // 4. 克制精致的「流量报告」入口（已在报告页时自动降噪收起高亮）
             if appState.selectedDashboardSection != .report {
                 Button {
                     appState.selectedDashboardSection = .report
@@ -434,7 +518,7 @@ struct DashboardView: View {
                         Image(systemName: "doc.text.magnifyingglass")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(DS.Colors.download)
-                        Text("对账报告")
+                        Text("流量报告")
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                             .foregroundStyle(.primary)
@@ -457,14 +541,17 @@ struct DashboardView: View {
         .padding(.horizontal, DS.Space.md)
         .frame(height: 50)
         .background(
-            GeometryReader { geo in
-                Color(nsColor: .windowBackgroundColor)
-                    .onAppear {
-                        syncWindowWidth(toolbarWidth: geo.size.width)
-                    }
-                    .onChange(of: geo.size.width) { _, newToolbarWidth in
-                        syncWindowWidth(toolbarWidth: newToolbarWidth)
-                    }
+            ZStack {
+                GeometryReader { geo in
+                    Color(nsColor: .windowBackgroundColor)
+                        .onAppear {
+                            syncWindowWidth(toolbarWidth: geo.size.width)
+                        }
+                        .onChange(of: geo.size.width) { _, newToolbarWidth in
+                            syncWindowWidth(toolbarWidth: newToolbarWidth)
+                        }
+                }
+                WindowTitlebarInteractionArea()
             }
         )
     }
@@ -484,20 +571,26 @@ struct DashboardView: View {
 
 private struct SidebarLiveRatePod: View {
     @ObservedObject var live: LiveRateState
+    let rateScope: RateScopeMode
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let upRate = rateScope == .wanOnly ? live.wanUpRate : live.totalUpRate
+        let downRate = rateScope == .wanOnly ? live.wanDownRate : live.totalDownRate
+        let upLabel = rateScope == .wanOnly ? "公网上传" : "总上传"
+        let downLabel = rateScope == .wanOnly ? "公网下载" : "总下载"
+
         VStack(spacing: 5) {
             HStack {
                 HStack(spacing: 5) {
                     Circle().fill(DS.Colors.upload).frame(width: 5.5, height: 5.5)
-                    Text("公网上传")
+                    Text(verbatim: upLabel)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 2)
-                DSTableRateText(bytesPerSec: live.wanUpRate, color: DS.Colors.upload, fontSize: 11.5, mutedWhenZero: false)
+                DSTableRateText(bytesPerSec: upRate, color: DS.Colors.upload, fontSize: 11.5, mutedWhenZero: false)
                     .frame(width: 76, height: 15, alignment: .trailing)
             }
             .frame(height: 16)
@@ -507,13 +600,13 @@ private struct SidebarLiveRatePod: View {
             HStack {
                 HStack(spacing: 5) {
                     Circle().fill(DS.Colors.download).frame(width: 5.5, height: 5.5)
-                    Text("公网下载")
+                    Text(verbatim: downLabel)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 2)
-                DSTableRateText(bytesPerSec: live.wanDownRate, color: DS.Colors.download, fontSize: 11.5, mutedWhenZero: false)
+                DSTableRateText(bytesPerSec: downRate, color: DS.Colors.download, fontSize: 11.5, mutedWhenZero: false)
                     .frame(width: 76, height: 15, alignment: .trailing)
             }
             .frame(height: 16)
@@ -595,7 +688,7 @@ private struct SidebarRowButton: View {
                         .fill(DS.Colors.subtleFill(colorScheme))
                 }
             }
-            .animation(.spring(response: 0.20, dampingFraction: 0.86), value: isSelected)
+            .animation(DS.Motion.shouldReduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.86), value: isSelected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -603,6 +696,47 @@ private struct SidebarRowButton: View {
             if isHovered != hovering {
                 isHovered = hovering
             }
+        }
+    }
+}
+
+/// 顶部透明标题栏与统一工具栏空白区的原生窗口交互层：支持单指拖拽移动窗口 + 双击按系统设置缩放（最大化/还原）窗口
+struct WindowTitlebarInteractionArea: NSViewRepresentable {
+    @MainActor private static var lastDoubleClickZoomTime: TimeInterval = 0
+
+    @MainActor
+    static func performSystemDoubleClickAction(in targetWindow: NSWindow? = nil) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastDoubleClickZoomTime > 0.30 else { return }
+        lastDoubleClickZoomTime = now
+
+        guard let win = targetWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize"
+        if action == "Minimize" {
+            win.performMiniaturize(nil)
+        } else if action != "None" {
+            win.zoom(nil)
+        }
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        TitlebarHitNSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class TitlebarHitNSView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                let win = self.window
+                Task { @MainActor in
+                    WindowTitlebarInteractionArea.performSystemDoubleClickAction(in: win)
+                }
+                return
+            }
+            super.mouseDown(with: event)
         }
     }
 }

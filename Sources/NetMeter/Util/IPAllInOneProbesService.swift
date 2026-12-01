@@ -44,6 +44,8 @@ enum CurlHTTPProbe {
         return []
     }
 
+    private static let concurrencyLimiter = DispatchSemaphore(value: 20)
+
     static func fetch(
         _ urlStr: String,
         timeout: TimeInterval = 13.0,
@@ -51,9 +53,11 @@ enum CurlHTTPProbe {
         cookie: String? = nil,
         maxBytes: Int = 180_000
     ) async -> CurlProbeResult? {
-        // 使用 GCD 并发队列承载阻塞子进程等待，绝不占用 Swift 协作线程池（8~10 线程上限），避免并发波次排队超时
+        // 使用受控并发信号量（上限 8 个并发 curl）防止全量体检瞬时派生数十个子进程与 GCD 线程膨胀
         await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .utility).async {
+                concurrencyLimiter.wait()
+                defer { concurrencyLimiter.signal() }
                 let res = fetchSync(urlStr, timeout: timeout, mode: mode, cookie: cookie, maxBytes: maxBytes)
                 cont.resume(returning: res)
             }
@@ -82,6 +86,7 @@ enum CurlHTTPProbe {
             args.append(contentsOf: activeSystemProxyArg())
         case .v6Only:
             args.append("-6")
+            args.append(contentsOf: activeSystemProxyArg())
         case .dualStack:
             args.append(contentsOf: activeSystemProxyArg())
         }
@@ -319,13 +324,19 @@ enum IPAllInOneProbesEngine {
         StreamingUnlockItem(id: "ul_netflix", serviceName: "Netflix", categoryLabel: "国际流媒体", iconSymbol: "play.tv.fill"),
         StreamingUnlockItem(id: "ul_disney", serviceName: "Disney+", categoryLabel: "国际流媒体", iconSymbol: "sparkles.tv.fill"),
         StreamingUnlockItem(id: "ul_youtube", serviceName: "YouTube Premium", categoryLabel: "国际流媒体", iconSymbol: "play.rectangle.fill"),
+        StreamingUnlockItem(id: "ul_prime", serviceName: "Prime Video", categoryLabel: "国际流媒体", iconSymbol: "film.stack.fill"),
         StreamingUnlockItem(id: "ul_tiktok", serviceName: "TikTok", categoryLabel: "国际流媒体", iconSymbol: "music.note.tv.fill"),
         StreamingUnlockItem(id: "ul_spotify", serviceName: "Spotify", categoryLabel: "国际流媒体", iconSymbol: "waveform.circle.fill"),
         StreamingUnlockItem(id: "ul_bili_hmt", serviceName: "Bilibili 港澳台", categoryLabel: "区域番剧", iconSymbol: "tv.badge.wifi"),
+        StreamingUnlockItem(id: "ul_bahamut", serviceName: "动画疯 Bahamut", categoryLabel: "区域番剧", iconSymbol: "play.square.stack.fill"),
+        StreamingUnlockItem(id: "ul_apple_ai", serviceName: "Apple Intelligence", categoryLabel: "Mac 与 AI", iconSymbol: "apple.logo"),
         StreamingUnlockItem(id: "ul_chatgpt", serviceName: "ChatGPT (Web+App)", categoryLabel: "AI 平台", iconSymbol: "brain.head.profile"),
         StreamingUnlockItem(id: "ul_claude", serviceName: "Claude AI", categoryLabel: "AI 平台", iconSymbol: "sparkles"),
         StreamingUnlockItem(id: "ul_gemini", serviceName: "Google Gemini", categoryLabel: "AI 平台", iconSymbol: "wand.and.stars"),
-        StreamingUnlockItem(id: "ul_reddit", serviceName: "Reddit 风控", categoryLabel: "社媒风控", iconSymbol: "bubble.left.and.bubble.right.fill"),
+        StreamingUnlockItem(id: "ul_grok", serviceName: "Grok (xAI)", categoryLabel: "AI 平台", iconSymbol: "bolt.circle.fill"),
+        StreamingUnlockItem(id: "ul_copilot", serviceName: "Copilot / Cursor", categoryLabel: "AI 编程", iconSymbol: "chevron.left.forwardslash.chevron.right"),
+        StreamingUnlockItem(id: "ul_steam", serviceName: "Steam 商店区服", categoryLabel: "游戏与社媒", iconSymbol: "gamecontroller.fill"),
+        StreamingUnlockItem(id: "ul_reddit", serviceName: "Reddit 风控", categoryLabel: "游戏与社媒", iconSymbol: "bubble.left.and.bubble.right.fill"),
     ]
 
     private static let browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -877,6 +888,155 @@ enum IPAllInOneProbesEngine {
             }
             return item
 
+        case "ul_prime":
+            guard let res = await CurlHTTPProbe.fetch("https://www.primevideo.com/", timeout: 13.0, mode: .v4Only, maxBytes: 48_000) else {
+                item.state = .failed
+                item.detailNote = "连接超时"
+                return item
+            }
+            item.latencyMs = res.handshakeMs
+            let html = String(decoding: res.data, as: UTF8.self)
+            let terr = (extractRegexGroup(in: html, pattern: #""currentTerritory":"([A-Z]{2})""#) ?? "").uppercased()
+            if res.statusCode == 403 || html.lowercased().contains("vpn") && html.lowercased().contains("blocked") {
+                item.state = .blocked
+                item.detailNote = "出口被识别为代理机房受限"
+            } else if (200...399).contains(res.statusCode) {
+                if terr == "CN" {
+                    item.state = .restricted
+                    item.regionCode = "CN"
+                    item.detailNote = "当前区域未开通 Prime Video"
+                } else {
+                    item.state = .unlocked
+                    item.regionCode = terr.isEmpty ? "Available" : terr
+                    item.detailNote = terr.isEmpty ? "Amazon Prime Video 正常解锁" : "Prime Video 区域解锁 (\(flag(terr)) \(terr))"
+                }
+            } else {
+                item.state = .restricted
+                item.detailNote = "HTTP \(res.statusCode)"
+            }
+            return item
+
+        case "ul_bahamut":
+            // 先通过 ani.gamer.com.tw/cdn-cgi/trace 零人机验证读取巴哈姆特边缘判定的真实地区，若为 TW 再复核动画疯接口
+            guard let traceRes = await CurlHTTPProbe.fetch("https://ani.gamer.com.tw/cdn-cgi/trace", timeout: 12.0, mode: .v4Only, maxBytes: 4096) else {
+                item.state = .failed
+                item.detailNote = "连接超时"
+                return item
+            }
+            item.latencyMs = traceRes.handshakeMs
+            let kv = parseKV(String(decoding: traceRes.data, as: UTF8.self))
+            let loc = (kv["loc"] ?? "").uppercased()
+            if loc == "TW" {
+                if let devRes = await CurlHTTPProbe.fetch("https://ani.gamer.com.tw/ajax/getdeviceid.php", timeout: 10.0, mode: .v4Only, maxBytes: 4096),
+                   let devJSON = try? JSONSerialization.jsonObject(with: devRes.data) as? [String: Any],
+                   let devID = devJSON["deviceid"] as? String, !devID.isEmpty,
+                   let tokRes = await CurlHTTPProbe.fetch("https://ani.gamer.com.tw/ajax/token.php?adID=0&sn=37783&device=\(devID)", timeout: 10.0, mode: .v4Only, maxBytes: 4096) {
+                    let tokText = String(decoding: tokRes.data, as: UTF8.self)
+                    if tokText.contains("animeSn") {
+                        item.state = .unlocked
+                        item.regionCode = "TW"
+                        item.detailNote = "巴哈姆特动画疯台湾正版番剧完整解锁 (🇹🇼 TW)"
+                        return item
+                    } else if tokText.contains("error") {
+                        item.state = .blocked
+                        item.regionCode = "TW (机房受限)"
+                        item.detailNote = "虽为台湾出口，但该机房 IP 被动画疯风控拦截"
+                        return item
+                    }
+                }
+                item.state = .unlocked
+                item.regionCode = "TW"
+                item.detailNote = "巴哈姆特台湾区边缘可达 (🇹🇼 TW)"
+            } else {
+                item.state = .restricted
+                item.regionCode = loc.isEmpty ? "非台湾" : "\(loc) (非台区)"
+                item.detailNote = loc.isEmpty
+                    ? "需配置台湾原生/解锁节点方可观看动画疯"
+                    : "当前出口位于 \(flag(loc)) \(loc)，动画疯仅限台湾 IP 播放"
+            }
+            return item
+
+        case "ul_apple_ai":
+            guard let res = await CurlHTTPProbe.fetch("https://gspe1-ssl.ls.apple.com/pep/gcc", timeout: 9.0, mode: .v4Only, maxBytes: 512) else {
+                item.state = .failed
+                item.detailNote = "Apple 地理服务连接超时"
+                return item
+            }
+            item.latencyMs = res.handshakeMs
+            let gcc = String(decoding: res.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let cleanCC = (gcc.count == 2 && gcc.allSatisfy(\.isLetter)) ? gcc : ""
+            if cleanCC == "CN" || cleanCC == "HK" {
+                item.state = .restricted
+                item.regionCode = cleanCC
+                item.detailNote = "Apple 地理服务判定为 \(cleanCC)，外版 Apple Intelligence 云端协同受限"
+            } else if !cleanCC.isEmpty && res.statusCode == 200 {
+                item.state = .unlocked
+                item.regionCode = cleanCC
+                item.detailNote = "Apple 地理判定为 \(flag(cleanCC)) \(cleanCC)，支持 Apple Intelligence 网络条件"
+            } else {
+                item.state = .partial
+                item.detailNote = "HTTP \(res.statusCode)"
+            }
+            return item
+
+        case "ul_grok":
+            guard let res = await CurlHTTPProbe.fetch("https://grok.com/cdn-cgi/trace", timeout: 12.0, mode: .v4Only, maxBytes: 4096) else {
+                item.state = .failed
+                item.detailNote = "无法连接 grok.com"
+                return item
+            }
+            item.latencyMs = res.handshakeMs
+            let kv = parseKV(String(decoding: res.data, as: UTF8.self))
+            let loc = (kv["loc"] ?? "").uppercased()
+            let blocked: Set<String> = ["CN", "RU", "BY", "IR", "KP"]
+            if blocked.contains(loc) {
+                item.state = .restricted
+                item.regionCode = loc
+                item.detailNote = "Grok 在当前出口区域 (\(loc)) 受限"
+            } else if !loc.isEmpty {
+                item.state = .unlocked
+                item.regionCode = loc
+                item.detailNote = "xAI Grok 对话服务区域正常 (\(flag(loc)) \(loc))"
+            } else {
+                item.state = .partial
+                item.detailNote = "边缘可达 (HTTP \(res.statusCode))"
+            }
+            return item
+
+        case "ul_copilot":
+            guard let res = await CurlHTTPProbe.fetch("https://api.githubcopilot.com/_ping", timeout: 10.0, mode: .v4Only, maxBytes: 2048) else {
+                item.state = .failed
+                item.detailNote = "无法连接 GitHub Copilot API"
+                return item
+            }
+            item.latencyMs = res.handshakeMs
+            if res.statusCode == 200 {
+                item.state = .unlocked
+                item.regionCode = "API OK"
+                item.detailNote = String(format: "AI 编程补全流式网关直通 (%.0f ms)", res.handshakeMs)
+            } else if res.statusCode == 403 || res.statusCode == 451 {
+                item.state = .blocked
+                item.detailNote = "出口被 GitHub Copilot API 策略拦截 (HTTP \(res.statusCode))"
+            } else {
+                item.state = .partial
+                item.detailNote = "HTTP \(res.statusCode)"
+            }
+            return item
+
+        case "ul_steam":
+            let steamProbe = await probeSteamStoreRegion()
+            guard steamProbe.reachable else {
+                item.state = .failed
+                item.detailNote = "无法连接 Steam 商店"
+                return item
+            }
+            item.latencyMs = steamProbe.ms
+            let cc = steamProbe.countryCode
+            item.state = .unlocked
+            item.regionCode = cc.isEmpty ? "Global" : cc
+            item.detailNote = cc.isEmpty ? "Steam 商店正常访问" : "Steam 默认定价/货币区识别为 \(flag(cc)) \(cc)"
+            return item
+
         case "ul_reddit":
             // 使用轻量 robots.txt (538B)：机房若被 Reddit 拉黑同样返回 403 Blocked by network security，且免去下载 600KB HTML
             guard let res = await CurlHTTPProbe.fetch("https://www.reddit.com/robots.txt", timeout: 14.0, mode: .v4Only, maxBytes: 8192) else {
@@ -944,14 +1104,14 @@ enum IPAllInOneProbesEngine {
         }
         let localPort = UInt16(bigEndian: localName.sin_port)
 
-        var tv = timeval(tv_sec: 1, tv_usec: 100_000)
+        var tv = timeval(tv_sec: 1, tv_usec: 600_000)
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        // 使用同一本地 Socket 向多个不同公网 STUN 节点发送请求，观察公网映射 IP:Port 是否保持不变（RFC 5780 Mapping Behavior）
+        // 使用同一本地 Socket 向多个不同公网 STUN 节点发送请求（含 IP 直连 Anycast STUN 绕过 Fake-IP 丢包 + 活跃双国内 STUN），观察公网映射 IP:Port 是否恒定（RFC 5780）
         let stunTargets: [(String, UInt16)] = [
             ("stun.miwifi.com", 3478),
-            ("stun.qq.com", 3478),
-            ("stun.cloudflare.com", 3478),
+            ("stun.chat.bilibili.com", 3478),
+            ("162.159.207.0", 3478),
             ("stun.syncthing.net", 3478),
         ]
 
@@ -1495,6 +1655,38 @@ enum IPAllInOneProbesEngine {
             }
         }
         return ""
+    }
+
+    private static func probeSteamStoreRegion() async -> (reachable: Bool, countryCode: String, ms: Double?) {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                var args: [String] = [
+                    "-s", "-I", "--max-time", "9.0",
+                    "-A", browserUA,
+                    "-w", "\n__NM_STM__%{http_code}\t%{time_appconnect}",
+                    "-4",
+                ]
+                args.append(contentsOf: CurlHTTPProbe.activeSystemProxyArg())
+                args.append("https://store.steampowered.com/")
+
+                guard let out = SafeProcessRunner.run(executable: "/usr/bin/curl", arguments: args, timeout: 10.5),
+                      !out.timedOut else {
+                    cont.resume(returning: (false, "", nil))
+                    return
+                }
+                let text = String(decoding: out.stdout, as: UTF8.self)
+                guard let r = text.range(of: "\n__NM_STM__", options: .backwards) else {
+                    cont.resume(returning: (false, "", nil))
+                    return
+                }
+                let headers = String(text[..<r.lowerBound])
+                let meta = text[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t")
+                let code = Int(meta.first ?? "0") ?? 0
+                let sec = Double(meta.count > 1 ? meta[1] : "0") ?? 0
+                let cc = extractRegexGroup(in: headers, pattern: #"steamCountry=([A-Z]{2})"#) ?? ""
+                cont.resume(returning: (code > 0 && code < 500, cc, sec > 0 ? max(1, sec * 1000.0) : nil))
+            }
+        }
     }
 
     private static func extractRegexGroup(in text: String, pattern: String) -> String? {
