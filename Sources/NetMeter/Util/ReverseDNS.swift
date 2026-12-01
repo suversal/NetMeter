@@ -8,6 +8,7 @@ final class ReverseDNSResolver: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: (host: String?, ts: TimeInterval)] = [:]
     private var inFlight: Set<String> = []
+    private var notifyPending = false
     private let queue = DispatchQueue(label: "com.local.netmeter.rdns", qos: .utility, attributes: .concurrent)
     private let semaphore = DispatchSemaphore(value: 4)
     private let ttl: TimeInterval = 1800
@@ -38,16 +39,31 @@ final class ReverseDNSResolver: @unchecked Sendable {
                 self.semaphore.signal()
 
                 let finishTs = Date().timeIntervalSince1970
+                var shouldScheduleNotify = false
                 self.lock.lock()
                 self.cache[ip] = (resolved, finishTs)
                 if self.cache.count > 2000 {
                     self.cache = self.cache.filter { finishTs - $0.value.ts < self.ttl }
+                    if self.cache.count > 1700 {
+                        let dropKeys = self.cache.sorted { $0.value.ts < $1.value.ts }.prefix(self.cache.count - 1400).map(\.key)
+                        for k in dropKeys { self.cache.removeValue(forKey: k) }
+                    }
                 }
                 self.inFlight.remove(ip)
+                if resolved != nil && !self.notifyPending {
+                    self.notifyPending = true
+                    shouldScheduleNotify = true
+                }
                 self.lock.unlock()
 
-                if resolved != nil {
-                    self.onResolved?()
+                if shouldScheduleNotify {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        guard let self else { return }
+                        self.lock.lock()
+                        self.notifyPending = false
+                        self.lock.unlock()
+                        self.onResolved?()
+                    }
                 }
             }
         }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A10 命令面板（⌘K）：快速搜索并跳转到页面、今日活跃上传 App 或公网域名去向
+/// A10 命令面板（⌘K）：支持快速执行测速、监听端口检查、排障快照导出，以及搜索跳转页面、活跃应用与公网去向
 struct CommandPaletteView: View {
     @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
@@ -9,8 +9,170 @@ struct CommandPaletteView: View {
     @State private var recentDests: [DestinationSummaryRow] = []
     @FocusState private var isFocused: Bool
 
+    private struct QuickActionItem: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let icon: String
+        let keywords: String
+        let run: () -> Void
+    }
+
+    private var quickActions: [QuickActionItem] {
+        let primaryBSD = appState.diagnostics.detail(for: appState.diagnostics.primaryInterfaceKind).bsdName
+        return [
+            QuickActionItem(
+                id: "act_net_doctor",
+                title: "一键运行 7 层断网与局域网排障医生",
+                subtitle: "离线诊断 Wi‑Fi 干扰、DHCP/IP 冲突、网关丢包、酒店认证、残留 198.18 DNS 与死代理并一键修复",
+                icon: "stethoscope",
+                keywords: "doctor 断网 没网 排障 诊断 局域网 gateway dhcp dns 修复",
+                run: {
+                    appState.requestedToolboxTab = .doctor
+                    appState.selectedDashboardSection = .toolbox
+                    appState.networkDoctor.runSmartDiagnosis(appState: appState)
+                }
+            ),
+            QuickActionItem(
+                id: "act_ip_audit",
+                title: "一键运行 All-in-One 出口、流媒体解锁与隐私体检",
+                subtitle: "原生/广播 IP、6 大黑名单、Netflix/AI 解锁、多源瀑布流、DNS/WebRTC 泄露、NAT 类型与 IPv6 评分",
+                icon: "shield.lefthalf.filled.badge.checkmark",
+                keywords: "ip audit webrtc dns leak split netflix nat ipv6 dnsbl 体检 分流 泄露 纯净度 流媒体 解锁 原生ip 黑名单",
+                run: {
+                    appState.selectedDashboardSection = .ipAudit
+                    appState.ipAudit.runFullAudit(diagnostics: appState.diagnostics)
+                }
+            ),
+            QuickActionItem(
+                id: "act_bufferbloat",
+                title: "运行 Bufferbloat 缓冲膨胀评级测速 (A+ ~ F)",
+                subtitle: "对比空载与满载下载/上传延迟飙升幅度，诊断打游戏跳 Ping 与视频会议卡顿",
+                icon: "waveform.path.ecg",
+                keywords: "bufferbloat 缓冲膨胀 跳ping 游戏 队列 sqm waveform 测速",
+                run: {
+                    appState.selectedDashboardSection = .ipAudit
+                    appState.ipAudit.runBufferbloatSpeedTest()
+                }
+            ),
+            QuickActionItem(
+                id: "act_speedtest",
+                title: "测速与网络质量检测",
+                subtitle: "测量当前网络的上下行带宽与满载响应表现",
+                icon: "gauge.with.dots.needle.67percent",
+                keywords: "speedtest 测速 带宽 bufferbloat rpm 延迟",
+                run: {
+                    appState.selectedDashboardSection = .overview
+                    appState.speedTest.startTest(preferredPhysicalBSD: primaryBSD)
+                }
+            ),
+            QuickActionItem(
+                id: "act_ports",
+                title: "查看本机监听端口",
+                subtitle: "查看本地端口占用与局域网访问范围，支持快捷结束进程",
+                icon: "server.rack",
+                keywords: "port listen 端口 监听 lsof 3000 8080 暴露",
+                run: {
+                    appState.connectionsViewMode = .listeningPorts
+                    appState.selectedDashboardSection = .connections
+                }
+            ),
+            QuickActionItem(
+                id: "act_diag_copy",
+                title: "复制网络诊断信息",
+                subtitle: "复制连接状态、公网 IP 与今日流量摘要，便于分享排障",
+                icon: "doc.on.clipboard",
+                keywords: "copy markdown 诊断 排障 复制 快照",
+                run: {
+                    _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
+                }
+            ),
+            QuickActionItem(
+                id: "act_dest_country",
+                title: "按国家与地区查看流量去向",
+                subtitle: "查看本机应用连接的远端国家与服务器归属分布",
+                icon: "globe.asia.australia.fill",
+                keywords: "country geoip 国家 地区 国旗 去向",
+                run: {
+                    appState.selectedDashboardSection = .destinations
+                }
+            ),
+            QuickActionItem(
+                id: "act_reset_session",
+                title: "重置当前连接流量统计",
+                subtitle: "清零本次网络连接（如个人热点）已累计的上传与下载流量",
+                icon: "arrow.counterclockwise.circle",
+                keywords: "hotspot session 热点 会话 清零 重置",
+                run: {
+                    appState.resetCurrentSessionMeter()
+                }
+            ),
+            QuickActionItem(
+                id: "act_flush_dns",
+                title: "一键刷新本机 DNS 缓存",
+                subtitle: "清理 dscacheutil 与 mDNSResponder 缓存，修复改解析后不生效",
+                icon: "sparkles",
+                keywords: "dns flush 缓存 刷新 解析",
+                run: {
+                    appState.networkControl.flushDNSCache(deepSystemFlush: false)
+                }
+            ),
+            QuickActionItem(
+                id: "act_dns_benchmark",
+                title: "DNS 并发测速与快切",
+                subtitle: "实测阿里 / 腾讯 / Cloudflare / Google DNS 响应延迟并一键切换",
+                icon: "globe.badge.chevron.backward",
+                keywords: "dns switch 1.1.1.1 223.5.5.5 切换 测速",
+                run: {
+                    appState.selectedDashboardSection = .networkControl
+                    appState.networkControl.runDNSBenchmark()
+                }
+            ),
+            QuickActionItem(
+                id: "act_toggle_proxy",
+                title: appState.networkControl.proxySnapshot.anyEnabled ? "关闭系统代理" : "开启本地系统代理",
+                subtitle: "快速切换当前网卡 HTTP / HTTPS / SOCKS5 系统代理状态",
+                icon: "arrow.triangle.branch",
+                keywords: "proxy 代理 clash surge 7890 7897 开关",
+                run: {
+                    let cur = appState.networkControl.proxySnapshot.anyEnabled
+                    appState.networkControl.setUnifiedSystemProxy(enabled: !cur)
+                }
+            ),
+            QuickActionItem(
+                id: "act_hosts",
+                title: "打开多方案 Hosts 管理器",
+                subtitle: "可视化切换开发/测试环境域名映射并写入 /etc/hosts",
+                icon: "doc.text.below.ecg",
+                keywords: "hosts switchhosts 域名 映射 本地开发",
+                run: {
+                    appState.selectedDashboardSection = .networkControl
+                }
+            ),
+            QuickActionItem(
+                id: "act_toolbox_mtr",
+                title: "打开网络工具箱（MTR / DNS对比 / 证书 / 远程开机）",
+                subtitle: "路由追踪、防污染查询、HTTP 握手瀑布、端口转发、Wi-Fi 信道与 WoL",
+                icon: "wrench.and.screwdriver",
+                keywords: "mtr traceroute dig ssl port wol wifi 工具箱 路由 唤醒",
+                run: {
+                    appState.selectedDashboardSection = .toolbox
+                }
+            ),
+        ]
+    }
+
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var matchedQuickActions: [QuickActionItem] {
+        guard !trimmedQuery.isEmpty else { return Array(quickActions.prefix(4)) }
+        return quickActions.filter {
+            $0.title.lowercased().contains(trimmedQuery)
+                || $0.subtitle.lowercased().contains(trimmedQuery)
+                || $0.keywords.lowercased().contains(trimmedQuery)
+        }
     }
 
     private var matchedSections: [DashboardSection] {
@@ -45,7 +207,7 @@ struct CommandPaletteView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(DS.Colors.download)
-                TextField("输入页面名称、应用名称或域名立即跳转…", text: $query)
+                TextField("搜索应用、域名或输入命令…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .focused($isFocused)
@@ -65,6 +227,40 @@ struct CommandPaletteView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.Space.md) {
+                    if !matchedQuickActions.isEmpty {
+                        VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                            sectionHeader("快捷操作")
+                            ForEach(matchedQuickActions) { act in
+                                Button {
+                                    act.run()
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: DS.Space.xs) {
+                                        Image(systemName: act.icon)
+                                            .foregroundStyle(DS.Colors.upload)
+                                            .frame(width: 20)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(verbatim: act.title)
+                                                .font(DS.Typography.bodyMedium)
+                                            Text(verbatim: act.subtitle)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "return")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, DS.Space.xs)
+                                    .padding(.vertical, 6)
+                                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
                     if !matchedSections.isEmpty {
                         VStack(alignment: .leading, spacing: DS.Space.xxs) {
                             sectionHeader("导航页面")
@@ -141,13 +337,14 @@ struct CommandPaletteView: View {
                                         Image(systemName: "globe")
                                             .foregroundStyle(DS.Colors.download)
                                             .frame(width: 18)
-                                        Text(verbatim: d.destKey)
+                                        Text(verbatim: DestinationAnalyzer.cleanDisplayKey(d.destKey))
                                             .font(DS.Typography.monoSmall)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .layoutPriority(1)
                                         DSServiceBadge(name: d.serviceName, isProxiedNode: d.isProxiedNode)
                                         Spacer()
-                                        Text(verbatim: "↑ \(Fmt.bytes(d.wanUp))")
-                                            .font(DS.Typography.monoSmall)
-                                            .foregroundStyle(DS.Colors.upload)
+                                        DSTableBytesText(bytes: d.wanUp, color: DS.Colors.upload, fontSize: 11.5)
                                     }
                                     .padding(.horizontal, DS.Space.xs)
                                     .padding(.vertical, 6)
@@ -161,7 +358,7 @@ struct CommandPaletteView: View {
                 .padding(DS.Space.md)
             }
         }
-        .frame(width: 520, height: 420)
+        .frame(width: 540, height: 450)
         .onAppear {
             isFocused = true
             let now = Date()
@@ -183,7 +380,10 @@ struct CommandPaletteView: View {
     }
 
     private func selectFirstMatch() {
-        if let app = matchedApps.first, !trimmedQuery.isEmpty {
+        if let act = matchedQuickActions.first, !trimmedQuery.isEmpty {
+            act.run()
+            dismiss()
+        } else if let app = matchedApps.first, !trimmedQuery.isEmpty {
             appState.sharedSearchText = app.displayName
             appState.openDashboard(section: .apps, focusProcess: app.process)
             dismiss()

@@ -39,9 +39,9 @@ enum PDFReportGenerator {
             switch locFilter {
             case .ispCountedOnly:
                 let names = appState.knownLocations.filter(\.includeInISP).map(\.name)
-                return names.isEmpty ? "计入运营商对账位置（默认）" : names.joined(separator: "、")
+                return names.isEmpty ? "计入宽带对账的网络" : names.joined(separator: "、")
             case .allLocations:
-                return "全部网络位置合计"
+                return "全部网络"
             case .single(let id):
                 return appState.knownLocations.first(where: { $0.locationId == id })?.name ?? id
             }
@@ -119,7 +119,7 @@ enum PDFReportGenerator {
                     if rem > 0 {
                         var copy = r
                         copy.wanUp = rem
-                        if clientAttr > 0 { copy.displayName = "\(r.displayName)（未归因/自身）" }
+                        if clientAttr > 0 { copy.displayName = "\(r.displayName)（代理自身）" }
                         appDisplayMap["proxy_res::\(r.process)"] = copy
                     }
                 }
@@ -210,13 +210,13 @@ private struct ReportA4PageOneView: View {
             HStack(spacing: 10) {
                 pdfKpiBox(title: "公网上传总计", value: Fmt.bytes(payload.totals.wanUp), sub: "\(Fmt.gbString(payload.totals.wanUp, digits: 3)) GB", tint: DS.Colors.upload)
                 pdfKpiBox(title: "公网下载总计", value: Fmt.bytes(payload.totals.wanDown), sub: "\(Fmt.gbString(payload.totals.wanDown, digits: 3)) GB", tint: DS.Colors.download)
-                pdfKpiBox(title: "无人值守上传", value: Fmt.bytes(payload.totals.idleWanUp), sub: "离开电脑/锁屏期间", tint: DS.Colors.statusNotice)
-                pdfKpiBox(title: "局域网内网传输", value: Fmt.bytes(payload.totals.lanUp &+ payload.totals.lanDown), sub: "不经过运营商网关", tint: DS.Colors.lan)
+                pdfKpiBox(title: "空闲时段上传", value: Fmt.bytes(payload.totals.idleWanUp), sub: "锁屏或无操作期间", tint: DS.Colors.statusNotice)
+                pdfKpiBox(title: "局域网传输", value: Fmt.bytes(payload.totals.lanUp &+ payload.totals.lanDown), sub: "仅限内网，不计入宽带", tint: DS.Colors.lan)
             }
 
             // 3. 每日公网上/下行柱状图
             VStack(alignment: .leading, spacing: 6) {
-                sectionHeading(number: "01", title: "区间每日公网流量趋势（上传 vs 下载）")
+                sectionHeading(number: "01", title: "每日公网流量趋势")
 
                 Chart {
                     ForEach(payload.dailyRows) { r in
@@ -251,15 +251,17 @@ private struct ReportA4PageOneView: View {
                     }
                 }
                 .chartXAxis {
-                    let count = payload.dailyRows.count
-                    let strideStep = max(1, count / 7)
-                    let startIdx = count > 8 ? 1 : 0
-                    let endIdx = count > 8 ? (count - 1) : count
-                    let labels = stride(from: startIdx, to: endIdx, by: strideStep).map { payload.dailyRows[$0].label }
-                    AxisMarks(values: labels) { v in
-                        AxisValueLabel {
-                            if let s = v.as(String.self) {
-                                Text(verbatim: s).font(.system(size: 8, design: .monospaced)).foregroundStyle(.black.opacity(0.65))
+                    let visibleLabels = visibleXAxisLabelSet(for: payload.dailyRows)
+                    AxisMarks { v in
+                        if let s = v.as(String.self), visibleLabels.contains(s) {
+                            AxisTick(stroke: StrokeStyle(lineWidth: 0.5))
+                                .foregroundStyle(Color.black.opacity(0.22))
+                            AxisValueLabel(centered: true) {
+                                Text(verbatim: s)
+                                    .font(.system(size: 8, design: .monospaced))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .foregroundStyle(.black.opacity(0.65))
                             }
                         }
                     }
@@ -272,7 +274,7 @@ private struct ReportA4PageOneView: View {
 
             // 4. Top 10 公网上传应用排行表
             VStack(alignment: .leading, spacing: 6) {
-                sectionHeading(number: "02", title: "Top 10 公网上传应用明细（经代理流量已按比例归因，不重复计入总计）")
+                sectionHeading(number: "02", title: "公网上传应用排行（Top 10）")
 
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
@@ -352,6 +354,19 @@ private struct ReportA4PageOneView: View {
         .foregroundStyle(Color.black)
     }
 
+    private func visibleXAxisLabelSet(for rows: [PeriodTrafficRow]) -> Set<String> {
+        let count = rows.count
+        guard count > 0 else { return [] }
+        if count <= 8 {
+            return Set(rows.map(\.label))
+        }
+        let step = max(2, Int(ceil(Double(count) / 6.0)))
+        let startIdx = min(1, count - 1)
+        let upper = max(startIdx + 1, count - 1)
+        let indices = Array(stride(from: startIdx, to: upper, by: step))
+        return Set(indices.map { rows[$0].label })
+    }
+
     private func metaField(label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: label)
@@ -401,17 +416,17 @@ private struct ReportA4PageTwoView: View {
         VStack(alignment: .leading, spacing: 14) {
             reportPageHeader(payload: payload)
 
-            // Section 03: 三口径对账表（公网 / 局域网 / 未归类）
+            // Section 03: 流量分类核对表
             VStack(alignment: .leading, spacing: 6) {
-                sectionHeading(number: "03", title: "物理网卡三口径分账核对表（公网 vs 局域网 vs 未归类）")
+                sectionHeading(number: "03", title: "流量分类核对表")
 
                 VStack(spacing: 0) {
                     HStack {
-                        Text("统计口径分类").frame(width: 118, alignment: .leading)
+                        Text("统计分类").frame(width: 118, alignment: .leading)
                         Text("上传流量").frame(width: 78, alignment: .trailing)
                         Text("下载流量").frame(width: 78, alignment: .trailing)
                         Text("上传占比").frame(width: 52, alignment: .trailing)
-                        Text("对账性质说明").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10)
+                        Text("说明").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10)
                     }
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.black.opacity(0.7))
@@ -424,32 +439,32 @@ private struct ReportA4PageTwoView: View {
                         up: t.wanUp,
                         down: t.wanDown,
                         pct: Double(t.wanUp) / Double(totalUpDenom) * 100,
-                        note: "远端为非私网公网地址的可追溯套接字增量，经过宽带光猫外网口",
+                        note: "访问外部互联网的流量，经过宽带光猫并计入运营商账单",
                         tint: DS.Colors.uploadDeep
                     )
                     accountingRow(
-                        name: "局域网内网流量",
+                        name: "局域网流量",
                         up: t.lanUp,
                         down: t.lanDown,
                         pct: Double(t.lanUp) / Double(totalUpDenom) * 100,
-                        note: "192.168/10/172.16/fe80:: 等内网传输（如 SMB 共享），不经过外网",
+                        note: "私有网段与本地链路传输（如文件共享、屏幕共享），不经过外网",
                         tint: DS.Colors.lan
                     )
                     accountingRow(
-                        name: "未归类链路层差值",
+                        name: "系统与协议开销",
                         up: t.unclassifiedUp,
                         down: t.unclassifiedDown,
                         pct: Double(t.unclassifiedUp) / Double(totalUpDenom) * 100,
-                        note: "含 App 未运行期间补算、内网下载回传纯 TCP ACK 确认帧及帧头开销",
+                        note: "含应用未运行期间的接口差额、局域网下载确认包及协议帧头开销",
                         tint: .black.opacity(0.65)
                     )
                     Divider()
                     accountingRow(
-                        name: "物理网卡硬件总计 (en*)",
+                        name: "网络接口总计 (en*)",
                         up: t.totalUp,
                         down: t.totalDown,
                         pct: 100.0,
-                        note: "sysctl NET_RT_IFLIST2 物理接口硬件收发总字节（已排除 utun/lo0）",
+                        note: "物理网卡实际收发总量（已排除 VPN 与本地回环虚拟接口，避免重复统计）",
                         tint: .black
                     )
                 }
@@ -457,16 +472,16 @@ private struct ReportA4PageTwoView: View {
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.8))
             }
 
-            // Section 04: 无人值守上传专项说明
+            // Section 04: 空闲时段上传记录
             VStack(alignment: .leading, spacing: 6) {
-                sectionHeading(number: "04", title: "无人值守（离开电脑 / 锁屏期间）公网上传记录")
+                sectionHeading(number: "04", title: "空闲时段公网上传记录")
 
                 let idlePct = t.wanUp > 0 ? (Double(t.idleWanUp) / Double(t.wanUp) * 100.0) : 0
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: "区间内空闲期公网上传合计：\(Fmt.bytes(t.idleWanUp))（占公网总上传 \(String(format: "%.1f%%", idlePct))）")
+                        Text(verbatim: "区间内空闲时段公网上传合计：\(Fmt.bytes(t.idleWanUp))（占公网总上传 \(String(format: "%.1f%%", idlePct))）")
                             .font(.system(size: 10, weight: .semibold))
-                        Text("判定标准：本地或远程屏幕共享键鼠无输入超过设定阈值（默认 5 分钟）或系统休眠期间产生的公网上行字节。")
+                        Text("判定标准：键鼠无操作超过设定时长（默认 5 分钟）或锁屏期间产生的公网上传流量。")
                             .font(.system(size: 8.5))
                             .foregroundStyle(.black.opacity(0.65))
                     }
@@ -477,9 +492,9 @@ private struct ReportA4PageTwoView: View {
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.black.opacity(0.08), lineWidth: 0.8))
             }
 
-            // Section 05: 上传突发事件列表
+            // Section 05: 持续高上传事件列表
             VStack(alignment: .leading, spacing: 6) {
-                sectionHeading(number: "05", title: "公网上传突发事件记录（共 \(payload.events.count) 次，展示前 10 条）")
+                sectionHeading(number: "05", title: "持续高上传事件（共 \(payload.events.count) 次，展示前 10 条）")
 
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
@@ -541,9 +556,9 @@ private struct ReportA4PageTwoView: View {
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.8))
             }
 
-            // Section 06: 正式统计口径说明（为什么 SMB 与 ACK 不算公网）
+            // Section 06: 统计口径说明
             VStack(alignment: .leading, spacing: 5) {
-                sectionHeading(number: "06", title: "统计口径与技术声明（为什么局域网 SMB 拷贝与 TCP ACK 不计入运营商公网？）")
+                sectionHeading(number: "06", title: "统计口径说明")
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("1. 物理网卡与虚拟隧道去重：本报告仅对物理硬件接口（en* 以太网/Wi-Fi、pdp_ip*）采样，严格排除 lo0 回环及 utun*（Clash/VPN 虚拟网卡），杜绝代理软件流量被内核翻倍统计。")
@@ -612,10 +627,10 @@ private func reportPageHeader(payload: ReconciliationReportPayload) -> some View
                     }
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("NetMeter 家庭宽带上行流量对账报告")
+                    Text("NetMeter 宽带流量对账报告")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.black)
-                    Text(verbatim: "终端网络审计凭证 · \(payload.networkInterfaceSummary)")
+                    Text(verbatim: "本机网络流量核对报告 · \(payload.networkInterfaceSummary)")
                         .font(.system(size: 8.5))
                         .foregroundStyle(.black.opacity(0.55))
                 }
@@ -656,7 +671,7 @@ private func reportPageFooter(pageNumber: Int, totalPages: Int) -> some View {
     VStack(spacing: 5) {
         Rectangle().fill(Color.black.opacity(0.10)).frame(height: 0.75)
         HStack {
-            Text("NetMeter 3.0 — 本地零联网隐私安全流量对账工具（数据存储于本机 SQLite）")
+            Text("NetMeter — 数据仅存储于本机，保护隐私安全")
                 .font(.system(size: 8))
                 .foregroundStyle(.black.opacity(0.5))
             Spacer()

@@ -8,12 +8,14 @@ enum PopoverHoverAnchor: Hashable, Equatable, Sendable {
     case insightStrip
     case wifiRow
     case ethernetRow
+    case pingRow
 }
 
-/// 侧边联动子面板展示的内容类型（统一承载「今日诊断详情」与「网卡深层参数」）
+/// 侧边联动子面板展示的内容类型（统一承载「今日诊断详情」、「网卡深层参数」与「四段式链路健康 & 原生测速」）
 enum PopoverFlyoutTarget: Equatable, Sendable {
     case insight
     case interface(HoveredInterfaceKind)
+    case linkHealth
 }
 
 /// 协调主弹窗各触发行与侧边联动子面板的悬停、锚点坐标及无缝跨缝移入
@@ -204,6 +206,7 @@ final class InterfaceDetailPanelController {
     private weak var attachedParentWindow: NSWindow?
     private weak var attachedContentView: NSView?
     private var diagCancellable: AnyCancellable?
+    private var speedCancellable: AnyCancellable?
 
     fileprivate static let bodyWidth: CGFloat = 264
     fileprivate static let arrowWidth: CGFloat = 6.5
@@ -214,6 +217,11 @@ final class InterfaceDetailPanelController {
         self.coordinator = coordinator
 
         self.diagCancellable = appState.diagnostics.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.repositionIfVisible()
+            }
+        }
+        self.speedCancellable = appState.speedTest.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
                 self?.repositionIfVisible()
             }
@@ -340,6 +348,7 @@ final class InterfaceDetailPanelController {
             case .insightStrip: return 65
             case .wifiRow: return 290
             case .ethernetRow: return 312
+            case .pingRow: return 395
             }
         }()
         let localMidY = coordinator.localMidY(for: anchor) ?? fallbackLocalY
@@ -350,7 +359,7 @@ final class InterfaceDetailPanelController {
             switch anchor {
             case .headerNetwork, .insightStrip:
                 return visiblePopRect.maxY - targetH
-            case .wifiRow, .ethernetRow:
+            case .wifiRow, .ethernetRow, .pingRow:
                 return anchorScreenY - targetH * 0.52
             }
         }()
@@ -386,11 +395,18 @@ final class InterfaceDetailPanelController {
 /// 同源 `.popover` 毛玻璃侧边联动子面板（支持「今日上行诊断详情」与「iStat 网卡深层参数」双模式）
 struct PopoverSideFlyoutView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject private var diagnostics: NetworkDiagnosticsService
     @ObservedObject var coordinator: InterfaceHoverCoordinator
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var copiedTag: String? = nil
     @State private var copyResetTask: Task<Void, Never>? = nil
+
+    init(appState: AppState, coordinator: InterfaceHoverCoordinator) {
+        self.appState = appState
+        self._diagnostics = ObservedObject(wrappedValue: appState.diagnostics)
+        self.coordinator = coordinator
+    }
 
     private var activeTarget: PopoverFlyoutTarget {
         coordinator.activeTarget ?? .interface(appState.diagnostics.primaryInterfaceKind)
@@ -400,6 +416,8 @@ struct PopoverSideFlyoutView: View {
         switch activeTarget {
         case .insight:
             return appState.dailyInsight.level.color.opacity(colorScheme == .dark ? 0.40 : 0.32)
+        case .linkHealth:
+            return appState.diagnostics.linkHealth.overallLevel.color.opacity(colorScheme == .dark ? 0.38 : 0.28)
         case .interface:
             return colorScheme == .dark ? Color.white.opacity(0.15) : Color.black.opacity(0.11)
         }
@@ -422,6 +440,8 @@ struct PopoverSideFlyoutView: View {
                 insightDetailBody
             case .interface(let kind):
                 interfaceDetailBody(appState.diagnostics.detail(for: kind))
+            case .linkHealth:
+                linkHealthAndSpeedTestBody
             }
         }
         .padding(8.5)
@@ -466,7 +486,7 @@ struct PopoverSideFlyoutView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         DSStatusBadge(level: insight.level)
-                        Text("今日上行诊断详情")
+                        Text("今日流量洞察")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -498,8 +518,8 @@ struct PopoverSideFlyoutView: View {
                             tint: DS.Colors.upload
                         )
                         miniStatPill(
-                            title: "近7日日均",
-                            value: insight.avg7DayWanUp > 0 ? Fmt.bytes(insight.avg7DayWanUp) : "积累中",
+                            title: "近 7 日日均",
+                            value: insight.avg7DayWanUp > 0 ? Fmt.bytes(insight.avg7DayWanUp) : "统计中",
                             tint: .secondary
                         )
                         miniStatPill(
@@ -521,7 +541,7 @@ struct PopoverSideFlyoutView: View {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(DS.Colors.statusAnomaly)
-                        Text(verbatim: "突发高上行进行中 · 已累计 \(Fmt.bytes(ongoing.totalWanUp))")
+                        Text(verbatim: "持续高上传进行中 · 已传 \(Fmt.bytes(ongoing.totalWanUp))")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(DS.Colors.statusAnomaly)
                             .lineLimit(1)
@@ -545,7 +565,7 @@ struct PopoverSideFlyoutView: View {
             if !insight.items.isEmpty {
                 flyoutGroup {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("多维核对指标")
+                        Text("诊断明细")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(DS.Colors.download)
 
@@ -582,7 +602,7 @@ struct PopoverSideFlyoutView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.up.right.square")
                         .font(.system(size: 9.5))
-                    Text("点击打开主面板查看完整分时趋势")
+                    Text("在主窗口中查看完整趋势")
                         .font(.system(size: 9.5, weight: .medium))
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -610,6 +630,200 @@ struct PopoverSideFlyoutView: View {
                 .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - 模式 C：网络质量诊断 + 带宽与延迟测速面板
+
+    private var linkHealthAndSpeedTestBody: some View {
+        let diag = appState.diagnostics
+        let h = diag.linkHealth
+        let st = appState.speedTest
+        let primaryBSD = diag.detail(for: diag.primaryInterfaceKind).bsdName
+        let isSnapCopied = (copiedTag == "diag_md_snap")
+
+        return VStack(alignment: .leading, spacing: 6) {
+            // 1. 0–100 综合健康度评分与一句话归因
+            flyoutGroup {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        DSStatusBadge(level: h.overallLevel, customText: "网络评分 \(h.score)")
+                        Text("网络质量诊断")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 2)
+                        Button {
+                            diag.refreshLinkHealthAsync()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text(verbatim: h.summaryLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if h.captivePortalDetected {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.lock.fill")
+                                .font(.system(size: 9.5))
+                            Text("当前 Wi‑Fi 需要在浏览器中完成登录认证")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(DS.Colors.statusNotice)
+                        .padding(.top, 1)
+                    }
+                }
+            }
+
+            // 2. 四段式连接状态（本地连接 -> 路由器 -> 互联网 -> DNS 解析）
+            flyoutGroup {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("连接状态")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DS.Colors.download)
+
+                    hopStatusRow(h.physicalHop)
+                    hopStatusRow(h.gatewayHop)
+                    hopStatusRow(h.internetHop)
+                    hopStatusRow(h.dnsHop)
+                }
+            }
+
+            // 3. 连续延迟 · 网络抖动 · 丢包率
+            flyoutGroup {
+                HStack(spacing: 8) {
+                    miniStatPill(
+                        title: "当前延迟",
+                        value: diag.latestPingMs != nil ? String(format: "%.1f ms", diag.latestPingMs!) : (diag.pingTimedOut ? "超时" : "—"),
+                        tint: diag.pingTimedOut ? DS.Colors.statusAnomaly : .primary
+                    )
+                    miniStatPill(
+                        title: "网络抖动",
+                        value: diag.jitterMs != nil ? String(format: "%.1f ms", diag.jitterMs!) : "测量中",
+                        tint: (diag.jitterMs ?? 0) > 20 ? DS.Colors.statusNotice : .secondary
+                    )
+                    miniStatPill(
+                        title: "丢包率",
+                        value: String(format: "%.0f%%", diag.packetLossPercent),
+                        tint: diag.packetLossPercent > 0 ? DS.Colors.statusAnomaly : DS.Colors.statusNormal
+                    )
+                }
+            }
+
+            // 4. 带宽与延迟测速
+            flyoutGroup {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Text("带宽与延迟测速")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(DS.Colors.download)
+                        Spacer()
+                        if st.isRunning {
+                            Button("停止") {
+                                st.cancelTest()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(DS.Colors.statusAnomaly)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(DS.Colors.statusAnomaly.opacity(0.14), in: Capsule())
+                        } else {
+                            Button {
+                                st.startTest(preferredPhysicalBSD: primaryBSD)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "bolt.horizontal.fill")
+                                        .font(.system(size: 8.5))
+                                    Text(st.latestResult == nil ? "立即测速" : "重新测速")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7.5)
+                                .padding(.vertical, 2.5)
+                                .background(DS.Colors.download, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if st.isRunning {
+                        ProgressView(value: st.progressFraction)
+                            .tint(DS.Colors.download)
+                            .controlSize(.small)
+                        Text(verbatim: primaryBSD.isEmpty ? "正在测试带宽与负载延迟…" : "正在通过 \(primaryBSD) 测试真实带宽…")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                    } else if let res = st.latestResult {
+                        HStack(spacing: 8) {
+                            miniStatPill(title: "下载带宽", value: String(format: "%.0f Mbps", res.downloadMbps), tint: DS.Colors.download)
+                            miniStatPill(title: "上传带宽", value: String(format: "%.0f Mbps", res.uploadMbps), tint: DS.Colors.upload)
+                            miniStatPill(title: "负载响应", value: "\(res.responsivenessRPM) RPM", tint: res.level.color)
+                        }
+                        Text(verbatim: "\(res.bufferbloatGrade) — \(res.adviceText)")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    } else if let err = st.errorMessage {
+                        Text(verbatim: err)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(DS.Colors.statusNotice)
+                            .lineLimit(2)
+                    } else {
+                        Text("测试当前网络的上下行带宽与满载延迟表现")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+
+            // 5. 复制网络诊断信息
+            Button {
+                _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
+                copiedTag = "diag_md_snap"
+                copyResetTask?.cancel()
+                copyResetTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    guard !Task.isCancelled else { return }
+                    copiedTag = nil
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isSnapCopied ? "checkmark.circle.fill" : "doc.on.clipboard")
+                        .font(.system(size: 10))
+                    Text(isSnapCopied ? "已复制网络诊断信息" : "复制网络诊断信息")
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(isSnapCopied ? DS.Colors.statusNormal : DS.Colors.download)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func hopStatusRow(_ hop: LinkHopMetric) -> some View {
+        HStack(spacing: 6) {
+            DSStatusDot(level: hop.level, size: 6)
+            Text(verbatim: hop.title)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(verbatim: hop.detail)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(hop.level == .normal ? .primary : hop.level.color)
+                .lineLimit(1)
+        }
+        .frame(height: 15)
     }
 
     // MARK: - 模式 B：iStat 风格网络接口深层参数面板
@@ -679,7 +893,7 @@ struct PopoverSideFlyoutView: View {
                 }
 
                 kvCopyRow(
-                    label: "BSD 名称",
+                    label: "接口名称",
                     displayValue: d.bsdName.isEmpty ? "—" : d.bsdName,
                     rawCopyValue: d.bsdName,
                     tag: "if_bsd"
@@ -758,7 +972,7 @@ struct PopoverSideFlyoutView: View {
                         kvStaticRow(label: "安全性", value: radio.securityText)
                     }
                 } else {
-                    Text(radio.powerOn ? "当前未关联 Wi‑Fi 无线网络" : "Wi‑Fi 无线电已关闭")
+                    Text(radio.powerOn ? "未连接 Wi‑Fi 网络" : "Wi‑Fi 已关闭")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                         .padding(.top, 1)
@@ -786,7 +1000,7 @@ struct PopoverSideFlyoutView: View {
                 }
 
                 if d.bsdName.isEmpty {
-                    Text("当前未检测到外接或内置有线网卡")
+                    Text("未检测到以太网接口")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                         .padding(.top, 1)
@@ -796,8 +1010,8 @@ struct PopoverSideFlyoutView: View {
                         value: d.linkSpeedText.isEmpty ? (d.isConnected ? "自动协商" : "—") : d.linkSpeedText
                     )
                     kvStaticRow(
-                        label: "链路状态",
-                        value: d.isConnected ? "已激活 · 全双工" : "网线未插入"
+                        label: "连接状态",
+                        value: d.isConnected ? "已连接 · 全双工" : "未接入网线"
                     )
                 }
             }
@@ -839,7 +1053,7 @@ struct PopoverSideFlyoutView: View {
                         standaloneCopyLine(
                             displayText: Fmt.maskIP(v6.address, masked: masked),
                             rawValue: v6.address,
-                            badge: v6.isPublic ? "公网 v6" : "ULA",
+                            badge: v6.isPublic ? "公网 IPv6" : "内网 IPv6",
                             tag: "ip_v6_\(v6.id)"
                         )
                     }

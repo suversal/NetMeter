@@ -35,7 +35,7 @@ enum UPnPRouterClient {
 
     private static func performBlockingQuery() -> Result<UPnPRouterResult, UPnPRouterError> {
         guard let locationURL = discoverSSDPDescriptionURL(timeoutSeconds: 2.0) else {
-            return .failure(.noIGDFound("未在局域网发现开启 UPnP IGD 的家庭路由器（多数运营商光猫默认关闭 UPnP），可在下方手动输入宽带账单总上行进行占比核对。"))
+            return .failure(.noIGDFound("未检测到开启 UPnP 的路由器（光猫通常默认关闭此功能），可在右侧手动输入宽带账单总上传量进行核对。"))
         }
 
         let sem = DispatchSemaphore(value: 0)
@@ -53,11 +53,11 @@ enum UPnPRouterClient {
 
         guard let xmlData = descData,
               let parsed = parseIGDControlURL(xmlData: xmlData, baseURL: locationURL) else {
-            return .failure(.soapFailed("已发现网关设备（\(locationURL.host ?? "")），但该设备未暴露 WANCommonInterfaceConfig 流量统计接口。"))
+            return .failure(.soapFailed("已找到路由器（\(locationURL.host ?? "")），但该设备不支持读取外网总流量，建议手动输入账单数据。"))
         }
 
         guard let sent = invokeSOAPCounter(session: session, controlURL: parsed.controlURL, action: "GetTotalBytesSent", tag: "NewTotalBytesSent") else {
-            return .failure(.soapFailed("路由器（\(parsed.friendlyName)）拒绝了 UPnP WAN 字节计数查询，建议使用手动账单对比。"))
+            return .failure(.soapFailed("路由器（\(parsed.friendlyName)）未授权读取流量统计，建议手动输入账单数据核对。"))
         }
         let recv = invokeSOAPCounter(session: session, controlURL: parsed.controlURL, action: "GetTotalBytesReceived", tag: "NewTotalBytesReceived") ?? 0
 

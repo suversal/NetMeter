@@ -93,65 +93,64 @@ struct EventsPageView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topConditionBar
-            Divider()
+        DSInspectorSplitView(isPresented: $showInspector, inspectorWidth: 266) {
+            VStack(spacing: 0) {
+                topConditionBar
+                if appState.sharedTimeRange == .custom {
+                    Divider().opacity(0.5)
+                    customDateSubbar
+                }
+                Divider()
 
-            if mergedEvents.isEmpty {
-                DSEmptyStateView(
-                    symbol: "bolt.horizontal.circle",
-                    title: "暂无公网上传突发事件",
-                    message: String(
-                        format: "当公网上传速率连续 ≥ %.1f Mbps 持续满 %d 秒时，系统将自动合并记录为一条突发事件并归档开始/结束时间、主要应用与目的地。",
-                        appState.settings.eventThresholdMbps,
-                        appState.settings.eventMinDurationSeconds
-                    ),
-                    actionTitle: "调整事件检测阈值…",
-                    action: {
-                        appState.selectedDashboardSection = .settings
-                    }
-                )
-                .frame(maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: DS.Space.lg) {
-                        ForEach(groupedByDay, id: \.dayKey) { group in
-                            VStack(alignment: .leading, spacing: DS.Space.sm) {
-                                HStack(spacing: DS.Space.xs) {
-                                    Circle()
-                                        .fill(DS.Colors.upload)
-                                        .frame(width: 7, height: 7)
-                                    Text(verbatim: group.dayLabel)
-                                        .font(DS.Typography.sectionTitle)
-                                    Text(verbatim: "\(group.events.count) 次突发")
-                                        .font(DS.Typography.secondary)
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                }
+                if mergedEvents.isEmpty {
+                    DSEmptyStateView(
+                        symbol: "bolt.horizontal.circle",
+                        title: "暂无持续高上传事件",
+                        message: String(
+                            format: "当公网上传速率连续 ≥ %.1f Mbps 且持续满 %d 秒时，将自动记录起止时间、主要应用与访问去向。",
+                            appState.settings.eventThresholdMbps,
+                            appState.settings.eventMinDurationSeconds
+                        ),
+                        actionTitle: "调整记录阈值…",
+                        action: {
+                            appState.selectedDashboardSection = .settings
+                        }
+                    )
+                    .frame(maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: DS.Space.lg) {
+                            ForEach(groupedByDay, id: \.dayKey) { group in
+                                LazyVStack(alignment: .leading, spacing: DS.Space.sm) {
+                                    HStack(spacing: DS.Space.xs) {
+                                        Circle()
+                                            .fill(DS.Colors.upload)
+                                            .frame(width: 7, height: 7)
+                                        Text(verbatim: group.dayLabel)
+                                            .font(DS.Typography.sectionTitle)
+                                        Text(verbatim: "\(group.events.count) 次")
+                                            .font(DS.Typography.secondary)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                    }
 
-                                ForEach(group.events) { ev in
-                                    eventTimelineCard(ev)
+                                    ForEach(group.events) { ev in
+                                        eventTimelineCard(ev)
+                                    }
                                 }
                             }
                         }
+                        .padding(DS.Space.md)
                     }
-                    .padding(DS.Space.md)
                 }
             }
-        }
-        .inspector(isPresented: $showInspector) {
+        } inspector: {
             eventDetailInspector
                 .foregroundStyle(DS.Colors.primaryText(colorScheme))
-                .background(DS.Colors.inspectorSurface(colorScheme))
-                .environment(\.colorScheme, colorScheme)
-                .inspectorColumnWidth(min: 245, ideal: 275, max: 320)
         }
         .onAppear {
             showInspector = appState.dashboardWindowWidth >= 1100
             reloadEvents(flushFirst: false)
-            appState.collector.flushPendingAsync {
-                reloadEvents(flushFirst: false)
-            }
         }
         .onChange(of: appState.dashboardWindowWidth) { _, newW in
             showInspector = newW >= 1100
@@ -168,47 +167,74 @@ struct EventsPageView: View {
                 Image(systemName: "waveform.path.ecg")
                     .foregroundStyle(DS.Colors.upload)
                     .font(.system(size: 12))
-                Text(String(format: "检测规则：公网上传 ≥ %.1f Mbps 持续 ≥ %d 秒", appState.settings.eventThresholdMbps, appState.settings.eventMinDurationSeconds))
+                Text(String(format: "触发条件：上传 ≥ %.1f Mbps 且持续 ≥ %d 秒", appState.settings.eventThresholdMbps, appState.settings.eventMinDurationSeconds))
                     .font(DS.Typography.secondary)
                     .monospacedDigit()
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
             }
 
-            if appState.sharedTimeRange == .custom {
-                DatePicker("从", selection: $customStart, displayedComponents: .date)
-                    .datePickerStyle(.compact)
-                    .font(DS.Typography.secondary)
-                DatePicker("至", selection: $customEnd, displayedComponents: .date)
-                    .datePickerStyle(.compact)
-                    .font(DS.Typography.secondary)
-            }
+            Spacer(minLength: 4)
 
-            Spacer()
-
-            Toggle("仅看无人值守突发", isOn: $onlyIdleEvents)
+            Toggle("仅空闲时段", isOn: $onlyIdleEvents)
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .font(DS.Typography.secondary)
+                .fixedSize()
 
-            Button("阈值设置…") {
+            Button("调整阈值…") {
                 appState.selectedDashboardSection = .settings
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .font(DS.Typography.secondary)
+            .fixedSize()
 
             Button {
                 showInspector.toggle()
             } label: {
                 Image(systemName: "sidebar.trailing")
                     .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(showInspector ? DS.Colors.download : .secondary)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .fill(showInspector ? DS.Colors.download.opacity(0.14) : DS.Colors.subtleFill(colorScheme))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .strokeBorder(showInspector ? DS.Colors.download.opacity(0.32) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                    )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.plain)
+            .fixedSize()
+            .dsTooltip(showInspector ? "收起详情栏" : "展开详情栏", id: "events_inspector_toggle", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
         .frame(height: 40)
+    }
+
+    private var customDateSubbar: some View {
+        HStack(spacing: DS.Space.sm) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text("自定义时段")
+                .font(DS.Typography.secondaryMedium)
+                .foregroundStyle(.secondary)
+            DatePicker("从", selection: $customStart, displayedComponents: .date)
+                .datePickerStyle(.compact)
+                .font(DS.Typography.secondary)
+                .fixedSize()
+            DatePicker("至", selection: $customEnd, displayedComponents: .date)
+                .datePickerStyle(.compact)
+                .font(DS.Typography.secondary)
+                .fixedSize()
+            Spacer()
+        }
+        .padding(.horizontal, DS.Space.md)
+        .frame(height: 34)
+        .background(DS.Colors.subtleFill(colorScheme).opacity(0.5))
     }
 
     private func eventTimelineCard(_ ev: UploadEventRecord) -> some View {
@@ -241,7 +267,7 @@ struct EventsPageView: View {
                             if ev.isOngoing {
                                 DSStatusBadge(level: .anomaly, customText: "正在上传")
                             } else if ev.wasIdle {
-                                DSStatusBadge(level: .notice, customText: "无人值守")
+                                DSStatusBadge(level: .notice, customText: "空闲时段")
                             }
                         }
 
@@ -254,6 +280,7 @@ struct EventsPageView: View {
                                     Text(verbatim: leadApp.displayName + (leadApp.isProxied ? "（经代理）" : ""))
                                         .font(DS.Typography.secondaryMedium)
                                         .foregroundStyle(.primary.opacity(0.88))
+                                        .lineLimit(1)
                                 }
                             }
                             if let leadDest {
@@ -261,7 +288,7 @@ struct EventsPageView: View {
                                     Image(systemName: "arrow.up.right.circle")
                                         .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
-                                    Text(verbatim: leadDest.destKey)
+                                    Text(verbatim: DestinationAnalyzer.cleanDisplayKey(leadDest.destKey))
                                         .font(DS.Typography.monoCaption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -446,7 +473,7 @@ struct EventsPageView: View {
                         Text("应用构成")
                             .font(.system(size: 12, weight: .semibold))
                         if ev.topApps.isEmpty {
-                            Text("未捕获到具体套接字进程（极短突发）")
+                            Text("突发时长较短，未记录到具体应用")
                                 .font(DS.Typography.secondary)
                                 .foregroundStyle(.secondary)
                         } else {
@@ -481,17 +508,17 @@ struct EventsPageView: View {
 
                     // 主要目的地列表
                     VStack(alignment: .leading, spacing: DS.Space.xs) {
-                        Text("主要目的地")
+                        Text("主要访问去向")
                             .font(.system(size: 12, weight: .semibold))
                         if ev.topDestinations.isEmpty {
-                            Text("无公网目的地记录")
+                            Text("无公网去向记录")
                                 .font(DS.Typography.secondary)
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(ev.topDestinations) { d in
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack {
-                                        Text(verbatim: d.destKey)
+                                        Text(verbatim: DestinationAnalyzer.cleanDisplayKey(d.destKey))
                                             .font(DS.Typography.monoCaption)
                                             .lineLimit(1)
                                         Spacer()

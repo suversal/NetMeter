@@ -45,12 +45,16 @@ struct ReportPageView: View {
     var body: some View {
         VStack(spacing: 0) {
             controlHeader
+            if appState.sharedTimeRange == .custom {
+                Divider().opacity(0.5)
+                customDateSubbar
+            }
             Divider()
 
             if isGenerating && pageImages.isEmpty {
                 VStack(spacing: DS.Space.sm) {
                     ProgressView()
-                    Text("正在生成 A4 正式对账报告…")
+                    Text("正在生成 A4 宽带流量对账报告…")
                         .font(DS.Typography.secondary)
                         .foregroundStyle(.secondary)
                 }
@@ -107,24 +111,16 @@ struct ReportPageView: View {
     private var controlHeader: some View {
         HStack(spacing: DS.Space.sm) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: "A4 正式对账单预览 · \(activeRangeInfo.label)")
+                Text(verbatim: "宽带流量对账报告预览 · \(activeRangeInfo.label)")
                     .font(DS.Typography.bodyMedium)
-                Text("双页矢量 A4：含区间公网总计、每日柱状图、Top 10 应用、三口径核对、突发事件与 SMB/ACK 口径声明")
+                    .lineLimit(1)
+                Text("标准双页 A4 排版：包含每日流量趋势、Top 10 上传应用、流量分类核对表与统计说明")
                     .font(DS.Typography.secondary)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
-            if appState.sharedTimeRange == .custom {
-                DatePicker("从", selection: $customStart, displayedComponents: .date)
-                    .datePickerStyle(.compact)
-                    .font(DS.Typography.secondary)
-                DatePicker("至", selection: $customEnd, displayedComponents: .date)
-                    .datePickerStyle(.compact)
-                    .font(DS.Typography.secondary)
-            }
-
-            Spacer()
+            Spacer(minLength: 8)
 
             if let url = savedURL {
                 Button("在访达中显示") {
@@ -133,29 +129,69 @@ struct ReportPageView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .font(DS.Typography.secondary)
+                .fixedSize()
             }
 
             Button {
                 regeneratePreview(flushFirst: true)
             } label: {
-                Label("刷新预览", systemImage: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .medium))
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("刷新预览")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
+            .buttonStyle(.plain)
+            .fixedSize()
 
             Button {
                 exportPDFWithSavePanel()
             } label: {
-                Label("导出 PDF 对账报告…", systemImage: "square.and.arrow.down.fill")
-                    .font(.system(size: 12, weight: .semibold))
+                HStack(spacing: 4.5) {
+                    Image(systemName: "square.and.arrow.down.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("导出 PDF 报告…")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 11)
+                .frame(height: 28)
+                .background(DS.Colors.downloadGradient, in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
+            .buttonStyle(.plain)
+            .fixedSize()
             .disabled(pdfData.isEmpty)
         }
         .padding(.horizontal, DS.Space.md)
         .padding(.vertical, DS.Space.sm)
+    }
+
+    private var customDateSubbar: some View {
+        HStack(spacing: DS.Space.sm) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text("自定义时段")
+                .font(DS.Typography.secondaryMedium)
+                .foregroundStyle(.secondary)
+            DatePicker("从", selection: $customStart, displayedComponents: .date)
+                .datePickerStyle(.compact)
+                .font(DS.Typography.secondary)
+                .fixedSize()
+            DatePicker("至", selection: $customEnd, displayedComponents: .date)
+                .datePickerStyle(.compact)
+                .font(DS.Typography.secondary)
+                .fixedSize()
+            Spacer()
+        }
+        .padding(.horizontal, DS.Space.md)
+        .frame(height: 34)
+        .background(DS.Colors.subtleFill(colorScheme).opacity(0.5))
     }
 
     private func regeneratePreview(flushFirst: Bool) {

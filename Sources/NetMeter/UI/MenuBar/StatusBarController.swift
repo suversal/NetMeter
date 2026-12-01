@@ -45,6 +45,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
+    }
+
+    private func ensurePopoverContentLoaded() {
+        guard popover.contentViewController == nil else { return }
         let rootView = PopoverView(
             appState: appState,
             hoverCoordinator: hoverCoordinator,
@@ -75,7 +79,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.action = #selector(handleStatusBarClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.imagePosition = .imageOnly
-        button.toolTip = "NetMeter 3.0 — 点击查看公网/局域网流量详情"
+        button.toolTip = "NetMeter — 点击查看实时网速与流量统计"
     }
 
     @objc private func handleStatusBarClick(_ sender: AnyObject?) {
@@ -92,6 +96,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     func showPopover() {
         guard let button = statusItem.button else { return }
+        ensurePopoverContentLoaded()
         appState.isPopoverVisible = true
         appState.applyLatestSnapshotToPublishedUI()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -133,7 +138,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let mode = appState.settings.menuBarMode
 
         // 判断公网上传是否超过告警阈值（超限时菜单栏数字变橙红色）
-        let wanMbps = appState.wanUpRate * 8.0 / 1_000_000.0
+        let wanMbps = appState.menuWanUpRate * 8.0 / 1_000_000.0
         let overThreshold = appState.settings.alertsEnabled
             && appState.settings.uploadAlertThresholdMbps > 0
             && wanMbps >= appState.settings.uploadAlertThresholdMbps
@@ -164,7 +169,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             }
 
         case .wanUploadOnly:
-            let upStr = Fmt.menuRate(appState.wanUpRate)
+            let upStr = Fmt.menuRate(appState.menuWanUpRate)
             let key = "wan|\(upStr)|\(isAlert)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
@@ -205,7 +210,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     private func buildMiniSpectrumBars(count: Int) -> [(upNorm: CGFloat, downNorm: CGFloat)] {
-        let recent = Array(appState.rateHistory.suffix(count))
+        let sourceHistory = appState.menuRateHistory.isEmpty ? appState.rateHistory : appState.menuRateHistory
+        let recent = Array(sourceHistory.suffix(count))
         let padCount = max(0, count - recent.count)
         let useWan = appState.settings.rateScope == .wanOnly
 

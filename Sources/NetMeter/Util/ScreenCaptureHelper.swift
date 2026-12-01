@@ -50,6 +50,9 @@ enum ScreenCaptureHelper {
                 SectionSpec(key: "destinations", section: .destinations, settleMs: 450),
                 SectionSpec(key: "events", section: .events, settleMs: 450),
                 SectionSpec(key: "history", section: .history, settleMs: 500),
+                SectionSpec(key: "ip_audit", section: .ipAudit, settleMs: 400),
+                SectionSpec(key: "network_control", section: .networkControl, settleMs: 450),
+                SectionSpec(key: "toolbox", section: .toolbox, settleMs: 450),
                 SectionSpec(key: "report", section: .report, settleMs: 850),
                 SectionSpec(key: "settings", section: .settings, settleMs: 400),
             ]

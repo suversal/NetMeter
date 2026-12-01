@@ -125,14 +125,14 @@ enum Fmt {
         String(format: "%.\(digits)f", Double(b) / 1_000_000_000.0)
     }
 
-    /// 与昨日同时段对比涨跌幅文本（昨日无数据时返回灰色「昨日无数据」，避免橙色误读为告警）
+    /// 与昨日同时段对比涨跌幅文本（昨日无数据时返回灰色「暂无昨日对比」，避免橙色误读为告警）
     static func deltaPercentText(today: UInt64, yesterday: UInt64) -> (text: String, isUp: Bool?) {
         if yesterday == 0 {
-            return ("昨日无数据", nil)
+            return ("暂无昨日对比", nil)
         }
         let diff = (Double(today) - Double(yesterday)) / Double(yesterday) * 100.0
         if abs(diff) < 0.5 {
-            return ("持平 0%", nil)
+            return ("持平", nil)
         } else if diff > 0 {
             let capped = min(diff, 999)
             return (String(format: "+%.0f%%", capped), true)
@@ -196,6 +196,19 @@ enum Fmt {
         f.dateFormat = "MM-dd HH:mm"
         return f
     }()
+
+    /// 紧凑最近活跃时间：今日显示「今天 HH:mm」，昨日显示「昨天 HH:mm」，更早显示「MM-dd HH:mm」，兼顾可读性与固定列宽零截断
+    static func compactRecentTime(_ timestamp: Int, now: Date = Date()) -> String {
+        guard timestamp > 0 else { return "—" }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return "今天 \(timeHMFormatter.string(from: date))"
+        } else if cal.isDateInYesterday(date) {
+            return "昨天 \(timeHMFormatter.string(from: date))"
+        }
+        return shortStartTimeFormatter.string(from: date)
+    }
 
     static func durationText(_ seconds: Int) -> String {
         let s = max(1, seconds)

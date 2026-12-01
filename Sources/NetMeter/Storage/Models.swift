@@ -218,7 +218,7 @@ struct InsightDetailItem: Identifiable, Equatable, Sendable {
 
 struct DailyInsightSummary: Equatable, Sendable {
     var level: InsightLevel = .normal
-    var headline: String = "正在汇总今日公网与局域网流量结论…"
+    var headline: String = "正在分析今日流量…"
     var avg7DayWanUp: UInt64 = 0
     var items: [InsightDetailItem] = []
 }
@@ -297,17 +297,18 @@ enum AppTimeRange: String, CaseIterable, Identifiable, Sendable {
     case yesterday = "昨天"
     case last7Days = "近 7 天"
     case last30Days = "近 30 天"
-    case billingCycle = "本计费周期"
+    case billingCycle = "本账单周期"
     case custom = "自定义"
 
     var id: String { rawValue }
 }
 
-/// B1 侧边栏分组与八大页面
+/// B1 侧边栏分组与十大功能页面
 enum SidebarGroup: String, CaseIterable, Identifiable {
     case monitor = "监控"
     case analyze = "分析"
-    case misc = "其他"
+    case control = "管控"
+    case misc = "更多"
 
     var id: String { rawValue }
 }
@@ -319,6 +320,9 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
     case destinations = "去向"
     case events = "事件"
     case history = "历史"
+    case ipAudit = "IP 体检"
+    case networkControl = "网络控制"
+    case toolbox = "工具箱"
     case report = "报告"
     case settings = "设置"
 
@@ -328,6 +332,7 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .overview, .connections: return .monitor
         case .apps, .destinations, .events, .history: return .analyze
+        case .ipAudit, .networkControl, .toolbox: return .control
         case .report, .settings: return .misc
         }
     }
@@ -340,6 +345,9 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
         case .destinations: return "globe.asia.australia"
         case .events: return "bolt.horizontal.circle"
         case .history: return "chart.bar.xaxis"
+        case .ipAudit: return "shield.lefthalf.filled.badge.checkmark"
+        case .networkControl: return "slider.horizontal.3"
+        case .toolbox: return "wrench.and.screwdriver"
         case .report: return "doc.richtext"
         case .settings: return "gearshape"
         }
@@ -353,7 +361,10 @@ enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
         case .destinations: return "4"
         case .events: return "5"
         case .history: return "6"
-        case .report: return "7"
+        case .ipAudit: return "7"
+        case .networkControl: return "8"
+        case .toolbox: return "9"
+        case .report: return "0"
         case .settings: return nil
         }
     }

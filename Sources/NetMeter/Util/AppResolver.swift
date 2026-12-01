@@ -45,32 +45,39 @@ final class AppResolver: @unchecked Sendable {
     private var pidCache: [Int32: (ts: TimeInterval, info: ResolvedProcessInfo)] = [:]
     private var nameCache: [String: ResolvedProcessInfo] = [:]
     private var displayCache: [String: String] = [:]
-    private var iconCache: [String: NSImage] = [:]
+    private var rawNameIconCache: [String: NSImage] = [:]
+    private var cachedRunningBundlesAt: TimeInterval = 0
+    private var cachedRunningBundles: [(exeLower: String, locLower: String, bundlePath: String)] = []
+    private let iconCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 1024
+        return c
+    }()
 
-    /// 系统/常见后台进程的精炼友好中文名称映射表（紧凑不截断，见 PRD 第 2 节与 U3）
+    /// 系统/常见后台进程的精炼友好中文名称映射表（杜绝「代理（Clash）（代理自身）」连环双括号）
     static let friendlyNames: [String: String] = [
-        "kernel_task": "系统内核（SMB/文件共享）",
+        "kernel_task": "macOS 内核",
         "avconferenced": "屏幕共享 / FaceTime",
         "screensharingd": "屏幕共享服务",
-        "verge-mihomo": "代理（Clash/mihomo）",
-        "mihomo": "代理（Clash/mihomo）",
-        "clash": "代理（Clash）",
-        "clash-meta": "代理（Clash Meta）",
+        "verge-mihomo": "Clash / Mihomo",
+        "mihomo": "Clash / Mihomo",
+        "clash": "Clash",
+        "clash-meta": "Clash Meta",
         "clash-verge": "Clash Verge",
-        "sing-box": "代理（sing-box）",
-        "xray": "代理（Xray）",
-        "v2ray": "代理（V2Ray）",
-        "surge": "代理（Surge）",
-        "__proxy_direct__": "代理自身（规则/测速）",
-        "mDNSResponder": "Bonjour 局域网发现",
+        "sing-box": "sing-box",
+        "xray": "Xray",
+        "v2ray": "V2Ray",
+        "surge": "Surge",
+        "__proxy_direct__": "代理规则与测速",
+        "mDNSResponder": "Bonjour 服务发现",
         "rapportd": "接力与隔空投送",
         "sharingd": "隔空投送与共享",
-        "netbiosd": "NetBIOS 局域网发现",
-        "apsd": "Apple 推送通知",
-        "nsurlsessiond": "系统后台传输 (iCloud)",
+        "netbiosd": "NetBIOS 网络发现",
+        "apsd": "Apple 推送服务",
+        "nsurlsessiond": "iCloud 后台传输",
         "cloudd": "iCloud 云同步",
         "bird": "iCloud Drive 同步",
-        "photolibraryd": "系统照片库同步",
+        "photolibraryd": "iCloud 照片同步",
         "trustd": "系统证书验证",
         "softwareupdated": "macOS 软件更新",
         "com.apple.WebKit.Networking": "Safari 网络引擎",
@@ -80,27 +87,27 @@ final class AppResolver: @unchecked Sendable {
         "WeType": "微信输入法",
         "UURemoteServer": "UU 远程桌面",
         "UU远程": "UU 远程桌面",
-        "Tailscaled": "Tailscale 组网",
-        "tailscaled": "Tailscale 组网",
+        "Tailscaled": "Tailscale",
+        "tailscaled": "Tailscale",
         "agy": "Antigravity",
-        "com.apple.Safari": "Safari 浏览器",
-        "com.apple.Safar": "Safari 浏览器",
-        "networkserviceproxy": "Apple 私密转接",
-        "networkservicep": "Apple 私密转接",
+        "com.apple.Safari": "Safari",
+        "com.apple.Safar": "Safari",
+        "networkserviceproxy": "iCloud 专用代理",
+        "networkservicep": "iCloud 专用代理",
         "mobileassetd": "系统资源更新",
-        "itunescloudd": "Apple 媒体云同步",
+        "itunescloudd": "Apple 媒体同步",
         "timed": "系统时间同步",
         "helpd": "macOS 帮助服务",
         "syspolicyd": "系统安全策略",
-        "parsec-fbf": "Spotlight 建议",
-        "parsecd": "Spotlight 建议",
+        "parsec-fbf": "聚焦搜索建议",
+        "parsecd": "聚焦搜索建议",
         "sshd": "SSH 远程服务",
         "ssh": "SSH 客户端",
-        "curl": "命令行 curl",
-        "git-remote-https": "Git 网络传输",
-        "node": "Node.js 服务",
-        "Python": "Python 进程",
-        "python3": "Python 进程",
+        "curl": "curl",
+        "git-remote-https": "Git",
+        "node": "Node.js",
+        "Python": "Python",
+        "python3": "Python",
     ]
 
     private init() {}
@@ -129,8 +136,15 @@ final class AppResolver: @unchecked Sendable {
             pidCache[pid] = (now, resolved)
             if pidCache.count > 1024 {
                 pidCache = pidCache.filter { now - $0.value.ts < 300 }
+                if pidCache.count > 900 {
+                    let sortedKeys = pidCache.sorted { $0.value.ts < $1.value.ts }.prefix(pidCache.count - 768).map(\.key)
+                    for k in sortedKeys { pidCache.removeValue(forKey: k) }
+                }
             }
             if !resolved.path.isEmpty || !resolved.bundleId.isEmpty {
+                if nameCache.count > 1024 {
+                    nameCache.removeAll(keepingCapacity: true)
+                }
                 nameCache[rawName] = resolved
             }
             lock.unlock()
@@ -172,11 +186,14 @@ final class AppResolver: @unchecked Sendable {
 
         func storeAndReturn(_ result: String, cacheInNameMap: Bool = false) -> String {
             lock.lock()
-            if displayCache.count > 4096 {
+            if displayCache.count > 2048 {
                 displayCache.removeAll(keepingCapacity: true)
             }
             displayCache[dKey] = result
             if cacheInNameMap && result != rawName && nameCache[rawName] == nil {
+                if nameCache.count > 1024 {
+                    nameCache.removeAll(keepingCapacity: true)
+                }
                 nameCache[rawName] = ResolvedProcessInfo(rawName: rawName, displayName: result, bundleId: bundleId, path: path)
             }
             lock.unlock()
@@ -205,12 +222,15 @@ final class AppResolver: @unchecked Sendable {
 
     @MainActor
     func icon(rawName: String, bundleId: String = "", path: String = "") -> NSImage {
-        let cacheKey = "\(rawName)|\(bundleId)|\(path)"
-        lock.lock()
-        if let cached = iconCache[cacheKey] {
-            lock.unlock()
+        let cacheKey = "\(rawName)|\(bundleId)|\(path)" as NSString
+        if let cached = iconCache.object(forKey: cacheKey) {
             return cached
         }
+        if bundleId.isEmpty && path.isEmpty, let byName = rawNameIconCache[rawName] {
+            iconCache.setObject(byName, forKey: cacheKey)
+            return byName
+        }
+        lock.lock()
         let knownInfo = nameCache[rawName]
         lock.unlock()
 
@@ -220,7 +240,6 @@ final class AppResolver: @unchecked Sendable {
         var img: NSImage?
         if !effectivePath.isEmpty,
            let appURL = Self.outermostAppBundleURL(fromPath: effectivePath),
-           FileManager.default.isReadableFile(atPath: appURL.path),
            FileManager.default.isReadableFile(atPath: appURL.appendingPathComponent("Contents/Info.plist").path) {
             img = NSWorkspace.shared.icon(forFile: appURL.path)
         }
@@ -232,25 +251,32 @@ final class AppResolver: @unchecked Sendable {
         }
 
         if img == nil {
+            let now = Date().timeIntervalSince1970
+            if now - cachedRunningBundlesAt > 30 || cachedRunningBundles.isEmpty {
+                cachedRunningBundlesAt = now
+                cachedRunningBundles = NSWorkspace.shared.runningApplications.compactMap { app in
+                    guard let rawBundleURL = app.bundleURL,
+                          let outerURL = Self.outermostAppBundleURL(fromPath: rawBundleURL.path) ?? (rawBundleURL.pathExtension == "app" ? rawBundleURL : nil) else {
+                        return nil
+                    }
+                    let exeLower = app.executableURL?.lastPathComponent.lowercased() ?? ""
+                    let locLower = app.localizedName?.lowercased() ?? ""
+                    return (exeLower, locLower, outerURL.path)
+                }
+            }
             let rawLower = rawName.lowercased()
             let dispLower = Self.friendlyDisplayName(rawName: rawName, bundleName: nil).lowercased()
-            for app in NSWorkspace.shared.runningApplications {
-                let exeLower = app.executableURL?.lastPathComponent.lowercased() ?? ""
-                let locLower = app.localizedName?.lowercased() ?? ""
-                let matched = (!exeLower.isEmpty && (exeLower == rawLower || exeLower.hasPrefix(rawLower) || rawLower.hasPrefix(exeLower)))
-                    || (!locLower.isEmpty && locLower == dispLower)
-                if matched,
-                   let rawBundleURL = app.bundleURL,
-                   let outerURL = Self.outermostAppBundleURL(fromPath: rawBundleURL.path) ?? (rawBundleURL.pathExtension == "app" ? rawBundleURL : nil),
-                   FileManager.default.isReadableFile(atPath: outerURL.appendingPathComponent("Contents/Info.plist").path) {
-                    img = NSWorkspace.shared.icon(forFile: outerURL.path)
+            for entry in cachedRunningBundles {
+                let matched = (!entry.exeLower.isEmpty && (entry.exeLower == rawLower || entry.exeLower.hasPrefix(rawLower) || rawLower.hasPrefix(entry.exeLower)))
+                    || (!entry.locLower.isEmpty && entry.locLower == dispLower)
+                if matched, FileManager.default.isReadableFile(atPath: entry.bundlePath + "/Contents/Info.plist") {
+                    img = NSWorkspace.shared.icon(forFile: entry.bundlePath)
                     break
                 }
             }
         }
 
         if img == nil {
-            // 针对未带完整路径的历史记录，按常见安装目录补充查找 .app Bundle（如 WeType 输入法、Codex/ChatGPT 等）
             let disp = Self.friendlyDisplayName(rawName: rawName, bundleName: nil)
             let candidatePaths = [
                 "/Applications/\(rawName).app",
@@ -278,9 +304,11 @@ final class AppResolver: @unchecked Sendable {
         }
         resolvedIcon.size = NSSize(width: 32, height: 32)
 
-        lock.lock()
-        iconCache[cacheKey] = resolvedIcon
-        lock.unlock()
+        iconCache.setObject(resolvedIcon, forKey: cacheKey)
+        if rawNameIconCache.count > 512 {
+            rawNameIconCache.removeAll(keepingCapacity: true)
+        }
+        rawNameIconCache[rawName] = resolvedIcon
         return resolvedIcon
     }
 
@@ -311,7 +339,9 @@ final class AppResolver: @unchecked Sendable {
         var visiblePixels = 0
         var nonBlackPixels = 0
         let totalPixels = px * px
-        for i in 0..<totalPixels {
+        let sampleStride = 8
+        let sampledCount = totalPixels / sampleStride
+        for i in stride(from: 0, to: totalPixels, by: sampleStride) {
             let r = Int(ptr[i * 4])
             let g = Int(ptr[i * 4 + 1])
             let b = Int(ptr[i * 4 + 2])
@@ -323,8 +353,8 @@ final class AppResolver: @unchecked Sendable {
                 }
             }
         }
-        // 至少 5% 像素可见且至少 2.5% 像素非纯黑（排除 IconServices 失败时绘制的全黑 0,0,0,255 方块）
-        guard visiblePixels > (totalPixels / 20), nonBlackPixels > (totalPixels / 40) else { return nil }
+        // 至少 5% 采样像素可见且至少 2.5% 非纯黑（排除 IconServices 失败时绘制的全黑方块）
+        guard visiblePixels > (sampledCount / 20), nonBlackPixels > (sampledCount / 40) else { return nil }
 
         rep.size = NSSize(width: 32, height: 32)
         let out = NSImage(size: NSSize(width: 32, height: 32))

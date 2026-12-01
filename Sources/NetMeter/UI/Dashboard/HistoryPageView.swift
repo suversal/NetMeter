@@ -20,6 +20,8 @@ struct HistoryPageView: View {
     @State private var heatmapCells: [HeatmapCell]
     @State private var hoveredRow: PeriodTrafficRow?
     @State private var hoveredHeatCell: HeatmapCell?
+    @State private var drilldownSnapshot: Database.TimeMachineDrilldownSnapshot? = nil
+    @State private var isLoadingDrilldown: Bool = false
     @State private var sortOrder: [KeyPathComparator<PeriodTrafficRow>] = [
         .init(\.key, order: .reverse)
     ]
@@ -70,6 +72,20 @@ struct HistoryPageView: View {
                 summaryCardsRow
                 chartCard
                 heatmapCard
+
+                if let snap = drilldownSnapshot {
+                    TimeMachineDrilldownCard(
+                        appState: appState,
+                        snapshot: snap,
+                        isLoading: isLoadingDrilldown,
+                        onClose: {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                drilldownSnapshot = nil
+                            }
+                        }
+                    )
+                }
+
                 tableCard
             }
             .padding(DS.Space.md)
@@ -99,59 +115,57 @@ struct HistoryPageView: View {
 
     private var headerControls: some View {
         HStack(spacing: DS.Space.sm) {
-            Picker("", selection: $granularity) {
-                ForEach(Granularity.allCases) { g in
-                    Text(g.rawValue).tag(g)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 140)
+            DSSegmentedControl(
+                selection: $granularity,
+                options: Granularity.allCases.map { DSSegmentedOption($0, $0.rawValue) }
+            )
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Button {
                     pageOffset += 1
                 } label: {
                     Image(systemName: "chevron.left")
-                        .frame(width: 24, height: 22)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .frame(width: 26, height: 26)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
                 }
-                .dsTooltip("更早周期", id: "hist_prev", preferredEdge: .bottom)
+                .buttonStyle(.plain)
+                .dsTooltip("上一周期", id: "hist_prev", preferredEdge: .bottom)
 
                 Text(verbatim: rangeTitle)
-                    .font(DS.Typography.monoSmall)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 6)
 
                 Button {
                     if pageOffset > 0 { pageOffset -= 1 }
                 } label: {
                     Image(systemName: "chevron.right")
-                        .frame(width: 24, height: 22)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(pageOffset == 0 ? .tertiary : .primary)
+                        .frame(width: 26, height: 26)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
                 }
+                .buttonStyle(.plain)
                 .disabled(pageOffset == 0)
-                .dsTooltip("更新周期", id: "hist_next", preferredEdge: .bottom)
+                .dsTooltip("下一周期", id: "hist_next", preferredEdge: .bottom)
 
                 if pageOffset > 0 {
                     Button("回到最新") {
                         pageOffset = 0
                     }
-                    .font(DS.Typography.secondary)
+                    .buttonStyle(.plain)
+                    .font(DS.Typography.secondaryMedium)
+                    .foregroundStyle(DS.Colors.download)
+                    .padding(.leading, 4)
                 }
             }
 
             Spacer()
-
-            // A6 历史页「生成报告」按钮
-            Button {
-                appState.sharedTimeRange = granularity == .monthly ? .billingCycle : .last30Days
-                appState.selectedDashboardSection = .report
-            } label: {
-                Label("生成报告", systemImage: "doc.richtext")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
         }
     }
 
@@ -163,11 +177,11 @@ struct HistoryPageView: View {
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: DS.Space.sm), count: 3), spacing: DS.Space.sm) {
             DSCard(padding: DS.Space.md, hoverable: true) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("所选区间公网上传合计")
+                    Text("区间公网上传合计")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     DSMetricBytesText(bytes: sum.wanUp, size: 21, color: DS.Colors.upload, prefix: "↑")
-                    Text(verbatim: "公网下载 \(Fmt.bytes(sum.wanDown)) · 空闲上传 \(Fmt.bytes(sum.idleWanUp))")
+                    Text(verbatim: "公网下载 \(Fmt.bytes(sum.wanDown)) · 空闲 \(Fmt.bytes(sum.idleWanUp))")
                         .font(DS.Typography.secondary)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -178,11 +192,11 @@ struct HistoryPageView: View {
 
             DSCard(padding: DS.Space.md, hoverable: true) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(granularity == .daily ? "活跃日均公网上传" : "活跃月均公网上传")
+                    Text(granularity == .daily ? "活跃日均上传" : "活跃月均上传")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     DSMetricBytesText(bytes: avgWanUp, size: 21, color: DS.Colors.upload, prefix: "↑")
-                    Text(verbatim: "局域网合计 ↑ \(Fmt.bytes(sum.lanUp)) · 未归类 ↑ \(Fmt.bytes(sum.unclassifiedUp))")
+                    Text(verbatim: "局域网 ↑ \(Fmt.bytes(sum.lanUp)) · 未归类 ↑ \(Fmt.bytes(sum.unclassifiedUp))")
                         .font(DS.Typography.secondary)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -194,21 +208,22 @@ struct HistoryPageView: View {
             DSCard(padding: DS.Space.md, hoverable: true) {
                 VStack(alignment: .leading, spacing: 4) {
                     if let peak = peakRow, (peak.bucket.wanUp > 0 || peak.bucket.wanDown > 0) {
-                        Text(verbatim: granularity == .daily ? "峰值日 (\(peak.key))" : "峰值月 (\(peak.key))")
+                        Text(verbatim: granularity == .daily ? "最高单日 (\(peak.key))" : "最高单月 (\(peak.key))")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         DSMetricBytesText(bytes: peak.bucket.wanUp, size: 21, color: DS.Colors.upload, prefix: "↑")
-                        Text(verbatim: "当日下载 \(Fmt.bytes(peak.bucket.wanDown)) · 网卡总上传 \(Fmt.bytes(peak.bucket.totalUp))")
+                        let subPrefix = granularity == .daily ? "当日下载" : "当月下载"
+                        Text(verbatim: "\(subPrefix) \(Fmt.bytes(peak.bucket.wanDown)) · 总上传 \(Fmt.bytes(peak.bucket.totalUp))")
                             .font(DS.Typography.secondary)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else {
-                        Text("峰值记录")
+                        Text("最高记录")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         DSMetricBytesText(bytes: 0, size: 21, color: .secondary)
-                        Text("所选区间暂无公网流量")
+                        Text("所选区间暂无流量记录")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                     }
@@ -222,18 +237,22 @@ struct HistoryPageView: View {
         DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
                 HStack {
-                    Text("\(granularity.rawValue)公网上/下行对比")
+                    Text("\(granularity.rawValue)公网流量趋势")
                         .font(DS.Typography.sectionTitle)
+                        .lineLimit(1)
+                    Text("点击柱状图查看对应时段明细")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
                         .lineLimit(1)
                     Spacer()
                     HStack(spacing: DS.Space.sm) {
                         HStack(spacing: 4) {
                             Circle().fill(DS.Colors.upload).frame(width: 7, height: 7)
-                            Text("公网上传").font(DS.Typography.secondary).foregroundStyle(.secondary)
+                            Text("上传").font(DS.Typography.secondary).foregroundStyle(.secondary)
                         }
                         HStack(spacing: 4) {
                             Circle().fill(DS.Colors.download).frame(width: 7, height: 7)
-                            Text("公网下载").font(DS.Typography.secondary).foregroundStyle(.secondary)
+                            Text("下载").font(DS.Typography.secondary).foregroundStyle(.secondary)
                         }
                     }
                     .fixedSize()
@@ -303,6 +322,11 @@ struct HistoryPageView: View {
                                         hoveredRow = nil
                                     }
                                 }
+                                .onTapGesture {
+                                    if let hr = hoveredRow {
+                                        triggerPeriodDrilldown(hr)
+                                    }
+                                }
 
                             if let hr = hoveredRow, let plotFrame = proxy.plotFrame {
                                 let plotRect = geo[plotFrame]
@@ -338,10 +362,10 @@ struct HistoryPageView: View {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("最近 4 周 7×24 公网上传热力图")
+                        Text("近 4 周时段分布热力图")
                             .font(DS.Typography.sectionTitle)
                             .lineLimit(1)
-                        Text("按星期与整点时段聚合近 28 天公网上传，快速识别凌晨定时备份或周期性同步规律")
+                        Text("按星期与小时汇总近 28 天公网上传，点击任意热力格可查看对应时段的主要应用与访问去向")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -403,6 +427,9 @@ struct HistoryPageView: View {
                                             hoveredHeatCell = nil
                                         }
                                     }
+                                    .onTapGesture {
+                                        triggerHeatmapCellDrilldown(cell)
+                                    }
                             }
                         }
                     }
@@ -448,68 +475,54 @@ struct HistoryPageView: View {
     }
 
     private var tableCard: some View {
-        DSCard(padding: 0) {
+        let dynamicHeight = CGFloat(min(14, max(4, sortedTableRows.count))) * 34 + 34
+        return DSCard(padding: 0) {
             Table(sortedTableRows, sortOrder: $sortOrder) {
-                TableColumn("日期", value: \.key) { r in
+                TableColumn(granularity == .daily ? "日期" : "月份", value: \.key) { r in
                     Text(verbatim: r.key)
                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
                 }
                 .width(min: 86, ideal: 102, max: 140)
 
                 TableColumn("公网 ↑", value: \.bucket.wanUp) { r in
-                    Text(verbatim: Fmt.bytes(r.bucket.wanUp))
-                        .font(.system(size: 11.5, weight: r.bucket.wanUp > 0 ? .semibold : .regular, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(r.bucket.wanUp > 0 ? DS.Colors.upload : .secondary)
+                    DSTableBytesText(bytes: r.bucket.wanUp, color: DS.Colors.upload)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .width(min: 70, ideal: 88, max: 145)
 
                 TableColumn("公网 ↓", value: \.bucket.wanDown) { r in
-                    Text(verbatim: Fmt.bytes(r.bucket.wanDown))
-                        .font(DS.Typography.monoSmall)
-                        .monospacedDigit()
-                        .foregroundStyle(r.bucket.wanDown > 0 ? DS.Colors.download : .secondary)
+                    DSTableBytesText(bytes: r.bucket.wanDown, color: DS.Colors.download, weight: .medium)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .width(min: 70, ideal: 88, max: 145)
 
-                TableColumn("空闲时 ↑", value: \.bucket.idleWanUp) { r in
-                    Text(verbatim: Fmt.bytes(r.bucket.idleWanUp))
-                        .font(DS.Typography.monoSmall)
-                        .monospacedDigit()
-                        .foregroundStyle(r.bucket.idleWanUp > 0 ? DS.Colors.statusNotice : .secondary)
+                TableColumn("空闲 ↑", value: \.bucket.idleWanUp) { r in
+                    DSTableBytesText(bytes: r.bucket.idleWanUp, color: DS.Colors.statusNotice, weight: .medium)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .width(min: 68, ideal: 84, max: 135)
 
-                TableColumn("局域网 ↑↓") { r in
-                    Text(verbatim: Fmt.bytes(r.bucket.lanUp &+ r.bucket.lanDown))
-                        .font(DS.Typography.monoSmall)
-                        .monospacedDigit()
-                        .foregroundStyle((r.bucket.lanUp &+ r.bucket.lanDown) > 0 ? DS.Colors.lan : .secondary)
+                TableColumn("局域网") { r in
+                    DSTableBytesText(bytes: r.bucket.lanUp &+ r.bucket.lanDown, color: DS.Colors.lan, weight: .medium)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .width(min: 72, ideal: 90, max: 145)
 
                 TableColumn("未归类 ↑", value: \.bucket.unclassifiedUp) { r in
-                    Text(verbatim: Fmt.bytes(r.bucket.unclassifiedUp))
-                        .font(DS.Typography.monoSmall)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                    DSTableBytesText(bytes: r.bucket.unclassifiedUp, color: .secondary, weight: .regular)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .width(min: 68, ideal: 84, max: 135)
 
-                TableColumn("网卡总上传", value: \.bucket.totalUp) { r in
-                    Text(verbatim: Fmt.bytes(r.bucket.totalUp))
-                        .font(DS.Typography.monoSmall)
-                        .monospacedDigit()
+                TableColumn("接口总上传", value: \.bucket.totalUp) { r in
+                    DSTableBytesText(bytes: r.bucket.totalUp, color: .primary, weight: .medium)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .width(min: 76, ideal: 94, max: 155)
             }
-            .frame(height: 240)
+            .environment(\.defaultMinListRowHeight, 34)
+            .frame(height: dynamicHeight)
             .clipShape(RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
         }
     }
@@ -599,6 +612,72 @@ struct HistoryPageView: View {
             appState.collector.flushPendingAsync { runQuery() }
         } else {
             runQuery()
+        }
+    }
+
+    private func triggerPeriodDrilldown(_ row: PeriodTrafficRow) {
+        let cal = Calendar.current
+        let startDate = Date(timeIntervalSince1970: TimeInterval(row.startTs))
+        let endTs: Int = {
+            if granularity == .daily {
+                return row.startTs + 86400
+            } else {
+                let nextMonth = cal.date(byAdding: .month, value: 1, to: startDate) ?? startDate.addingTimeInterval(30 * 86400)
+                return Int(nextMonth.timeIntervalSince1970)
+            }
+        }()
+
+        let title = "\(row.key) 流量明细"
+        isLoadingDrilldown = true
+        drilldownSnapshot = Database.TimeMachineDrilldownSnapshot(
+            id: "hist_row_\(row.key)",
+            title: title,
+            subtitle: "正在加载该周期内的应用与访问去向…",
+            bucket: row.bucket,
+            topApps: [],
+            topDestinations: []
+        )
+
+        appState.db.queryTimeMachineSlotAsync(
+            slotId: "hist_row_\(row.key)",
+            title: title,
+            subtitle: granularity == .daily ? "当日主要公网应用与访问去向" : "当月累计主要公网应用与访问去向",
+            from: row.startTs,
+            to: endTs,
+            locationFilter: appState.locationFilter,
+            categoryOverrides: appState.settings.appCategoryOverrides
+        ) { snap in
+            withAnimation(.easeOut(duration: 0.16)) {
+                drilldownSnapshot = snap
+                isLoadingDrilldown = false
+            }
+        }
+    }
+
+    private func triggerHeatmapCellDrilldown(_ cell: HeatmapCell) {
+        let wdName = Self.weekdayLabels[min(6, max(0, cell.weekday))]
+        let title = String(format: "%@ %02d:00–%02d:59 流量明细", wdName, cell.hour, cell.hour)
+        isLoadingDrilldown = true
+        drilldownSnapshot = Database.TimeMachineDrilldownSnapshot(
+            id: "heat_\(cell.weekday)_\(cell.hour)",
+            title: title,
+            subtitle: "正在汇总近 4 周同时段的流量记录…",
+            bucket: TrafficBucket(wanUp: cell.wanUpBytes),
+            topApps: [],
+            topDestinations: []
+        )
+
+        appState.db.queryHeatmapCellDrilldownAsync(
+            weekday: cell.weekday,
+            hour: cell.hour,
+            weekdayName: wdName,
+            locationFilter: appState.locationFilter,
+            categoryOverrides: appState.settings.appCategoryOverrides
+        ) { snap in
+            withAnimation(.easeOut(duration: 0.16)) {
+                drilldownSnapshot = snap
+                isLoadingDrilldown = false
+            }
         }
     }
 }

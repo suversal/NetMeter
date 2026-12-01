@@ -10,10 +10,10 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .graphAndDualLine: return "微缩频谱 + 双行速率（iStat 风格）"
-        case .dualLine: return "双行速率（↑ 上传 / ↓ 下载）"
-        case .wanUploadOnly: return "仅公网上传速率"
-        case .iconOnly: return "仅显示图标"
+        case .graphAndDualLine: return "实时频谱 + 双行速率"
+        case .dualLine: return "双行速率（上传与下载）"
+        case .wanUploadOnly: return "仅上传速率"
+        case .iconOnly: return "仅图标"
         }
     }
 }
@@ -26,8 +26,8 @@ enum BandwidthUnitFormat: String, Codable, CaseIterable, Identifiable, Sendable 
 
     var title: String {
         switch self {
-        case .bytesPerSec: return "字节每秒 (MB/s, KB/s)"
-        case .bitsPerSec: return "比特每秒 (Mbps, Kbps)"
+        case .bytesPerSec: return "字节/秒 (MB/s)"
+        case .bitsPerSec: return "比特/秒 (Mbps)"
         }
     }
 
@@ -47,8 +47,8 @@ enum PopoverChartStyle: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .centeredBars: return "居中镜像频谱"
-        case .smoothArea: return "平滑面积曲线"
+        case .centeredBars: return "双向频谱"
+        case .smoothArea: return "平滑曲线"
         }
     }
 }
@@ -62,7 +62,7 @@ enum AccentPalette: String, Codable, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .classicOrangeBlue: return "经典橙蓝"
-        case .istatPinkBlue: return "iStat 霓虹粉蓝"
+        case .istatPinkBlue: return "霓虹粉蓝"
         }
     }
 }
@@ -75,7 +75,7 @@ enum PopoverTabSelection: String, Codable, CaseIterable, Identifiable, Sendable 
 
     var title: String {
         switch self {
-        case .liveNetwork: return "网络与实时"
+        case .liveNetwork: return "实时监控"
         case .reconcile: return "流量对账"
         }
     }
@@ -90,7 +90,7 @@ enum PopoverProcessSortMode: String, Codable, CaseIterable, Identifiable, Sendab
     var title: String {
         switch self {
         case .liveRate: return "实时网速"
-        case .todayWanTotal: return "今日公网"
+        case .todayWanTotal: return "今日累计"
         }
     }
 }
@@ -119,8 +119,8 @@ enum RateScopeMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .totalInterface: return "网卡总计（含局域网）"
-        case .wanOnly: return "仅公网"
+        case .totalInterface: return "全部流量（含局域网）"
+        case .wanOnly: return "仅公网流量"
         }
     }
 }
@@ -135,10 +135,10 @@ enum FlowRefreshMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .adaptive: return "智能自适应（活跃 2 秒 / 空闲 5 秒）"
-        case .fast3s: return "高频（每 3 秒）"
-        case .standard5s: return "标准（每 5 秒）"
-        case .eco10s: return "节能（每 10 秒）"
+        case .adaptive: return "智能自适应（推荐）"
+        case .fast3s: return "高频（3 秒）"
+        case .standard5s: return "标准（5 秒）"
+        case .eco10s: return "节能（10 秒）"
         }
     }
 
@@ -213,6 +213,13 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var pingPreset: PingTargetPreset = .gateway
     var customPingHost: String = "1.1.1.1"
 
+    // 手机热点防偷跑看门狗与单次会话提醒阈值
+    var hotspotGuardEnabled: Bool = true
+    var hotspotSessionAlertMB: Double = 200.0
+
+    // 在程序坞 (Dock) 与 Command+Tab 应用切换器中显示完整应用图标（默认开启）
+    var showInDock: Bool = true
+
     var clampedPopoverTopCount: Int {
         min(15, max(3, popoverTopCount))
     }
@@ -265,5 +272,8 @@ struct AppSettingsData: Codable, Equatable, Sendable {
         maskPublicIPs = (try? c.decodeIfPresent(Bool.self, forKey: .maskPublicIPs)) ?? false
         pingPreset = (try? c.decodeIfPresent(PingTargetPreset.self, forKey: .pingPreset)) ?? .gateway
         customPingHost = (try? c.decodeIfPresent(String.self, forKey: .customPingHost)) ?? "1.1.1.1"
+        hotspotGuardEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hotspotGuardEnabled)) ?? true
+        hotspotSessionAlertMB = (try? c.decodeIfPresent(Double.self, forKey: .hotspotSessionAlertMB)) ?? 200.0
+        showInDock = (try? c.decodeIfPresent(Bool.self, forKey: .showInDock)) ?? true
     }
 }

@@ -95,21 +95,21 @@ enum LANClassifier {
 
     static func parseFlow(_ flow: String) -> ParsedFlow? {
         let spaceIdx = flow.firstIndex(of: " ")
-        let proto: String
-        let rest: String
+        let proto: Substring
+        let rest: Substring
         if let idx = spaceIdx {
-            proto = String(flow[..<idx])
-            rest = String(flow[flow.index(after: idx)...])
+            proto = flow[..<idx]
+            rest = flow[flow.index(after: idx)...]
         } else {
             proto = "ip"
-            rest = flow
+            rest = flow[...]
         }
 
-        let parts = rest.components(separatedBy: "<->")
-        guard parts.count == 2 else { return nil }
-        let isV6 = detectIsIPv6(proto: proto, endpointSample: rest)
-        let (localHost, localPort) = splitEndpoint(parts[0], isV6: isV6)
-        let rawRemote = parts[1]
+        guard let arrowRange = rest.range(of: "<->") else { return nil }
+        let localPart = String(rest[..<arrowRange.lowerBound])
+        let rawRemote = String(rest[arrowRange.upperBound...])
+        let isV6 = detectIsIPv6(proto: String(proto), endpointSample: String(rest))
+        let (localHost, localPort) = splitEndpoint(localPart, isV6: isV6)
         if rawRemote.hasPrefix("*") {
             return ParsedFlow(
                 proto: proto.uppercased(),
@@ -158,6 +158,11 @@ enum LANClassifier {
 
     static func isLAN(flow: String, customRules: [CIDRRule] = []) -> Bool {
         guard let parsed = parseFlow(flow) else { return false }
+        return isLAN(parsed: parsed, customRules: customRules)
+    }
+
+    static func isLAN(parsed: ParsedFlow?, customRules: [CIDRRule] = []) -> Bool {
+        guard let parsed else { return false }
         if parsed.isWildcard || parsed.remoteAddress.hasPrefix("*") { return true }
         return isLANAddress(parsed.remoteAddress, isV6: parsed.isIPv6, customRules: customRules)
     }

@@ -13,6 +13,9 @@ struct AppsPageView: View {
 
     @State private var allRows: [AppUsageRow]
     @State private var proxyAttrRows: [ProxyAttributionRow] = []
+    @State private var topLevelSortedRows: [AppUsageRow]
+    @State private var displayedRows: [AppUsageRow]
+    @State private var proxyHasKidsSet: Set<String> = []
     @State private var expandedProxyProcesses: Set<String> = ["verge-mihomo", "mihomo", "clash", "clash-meta", "sing-box", "xray", "v2ray"]
     @State private var selectedRowID: AppUsageRow.ID? = nil
     @State private var showInspector: Bool
@@ -34,6 +37,8 @@ struct AppsPageView: View {
         self.appState = appState
         _showInspector = State(initialValue: appState.dashboardWindowWidth >= 1100 || initialHoveredDetailIndex != nil)
         _allRows = State(initialValue: initialRows)
+        _topLevelSortedRows = State(initialValue: initialRows)
+        _displayedRows = State(initialValue: initialRows)
         _detailSeries = State(initialValue: initialDetailSeries)
         _hoveredDetailIndex = State(initialValue: initialHoveredDetailIndex)
     }
@@ -116,15 +121,25 @@ struct AppsPageView: View {
         return children.sorted { ($0.wanUp &+ $0.wanDown) > ($1.wanUp &+ $1.wanDown) }
     }
 
-    private var topLevelSortedRows: [AppUsageRow] {
+    private func recomputeDisplayedRows() {
         let q = appState.sharedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var list = allRows
+        var kidsByProxy: [String: [AppUsageRow]] = [:]
+        var hasKids = Set<String>()
+        for r in allRows where ProxyDetector.isProxyCore(r.process) {
+            let kids = proxyChildren(for: r.process, parentRow: r)
+            if !kids.isEmpty {
+                kidsByProxy[r.process] = kids
+                hasKids.insert(r.process)
+            }
+        }
+        proxyHasKidsSet = hasKids
 
+        var list = allRows
         if let cat = selectedCategoryFilter {
             list = list.filter { row in
                 if row.category == cat { return true }
-                if ProxyDetector.isProxyCore(row.process) {
-                    return proxyChildren(for: row.process, parentRow: row).contains { $0.category == cat }
+                if let kids = kidsByProxy[row.process] {
+                    return kids.contains { $0.category == cat }
                 }
                 return false
             }
@@ -146,22 +161,22 @@ struct AppsPageView: View {
                 return false
             }
         }
-        return list.sorted(using: sortOrder)
-    }
 
-    private var displayedRows: [AppUsageRow] {
+        let sortedTop = list.sorted(using: sortOrder)
+        topLevelSortedRows = sortedTop
+
         var result: [AppUsageRow] = []
-        for row in topLevelSortedRows {
+        result.reserveCapacity(sortedTop.count + 16)
+        for row in sortedTop {
             result.append(row)
-            if ProxyDetector.isProxyCore(row.process), expandedProxyProcesses.contains(row.process) {
-                var kids = proxyChildren(for: row.process, parentRow: row)
+            if expandedProxyProcesses.contains(row.process), var kids = kidsByProxy[row.process] {
                 if let cat = selectedCategoryFilter, row.category != cat {
                     kids = kids.filter { $0.category == cat }
                 }
                 result.append(contentsOf: kids)
             }
         }
-        return result
+        displayedRows = result
     }
 
     private var selectedRow: AppUsageRow? {
@@ -173,33 +188,35 @@ struct AppsPageView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            categoryFilterBar
-            Divider()
+        DSInspectorSplitView(isPresented: $showInspector, inspectorWidth: 236) {
+            VStack(spacing: 0) {
+                categoryFilterBar
+                if appState.sharedTimeRange == .custom {
+                    Divider().opacity(0.5)
+                    customDateSubbar
+                }
+                Divider()
 
-            if displayedRows.isEmpty {
-                DSEmptyStateView(
-                    symbol: "square.stack.3d.up",
-                    title: "所选条件下暂无应用流量记录",
-                    message: "可切换全部分类或调整右上角时间范围与位置过滤器查看更多历史应用记录。",
-                    actionTitle: (selectedCategoryFilter != nil || !appState.sharedSearchText.isEmpty) ? "重置筛选" : nil,
-                    action: (selectedCategoryFilter != nil || !appState.sharedSearchText.isEmpty) ? {
-                        selectedCategoryFilter = nil
-                        appState.sharedSearchText = ""
-                    } : nil
-                )
-                .frame(maxHeight: .infinity)
-            } else {
-                tablePane
-                    .environment(\.defaultMinListRowHeight, 44)
+                if displayedRows.isEmpty {
+                    DSEmptyStateView(
+                        symbol: "square.stack.3d.up",
+                        title: "暂无应用流量记录",
+                        message: "当前筛选条件下未记录到应用流量。可切换分类或调整右上角时间范围查看历史记录。",
+                        actionTitle: (selectedCategoryFilter != nil || !appState.sharedSearchText.isEmpty) ? "清除筛选" : nil,
+                        action: (selectedCategoryFilter != nil || !appState.sharedSearchText.isEmpty) ? {
+                            selectedCategoryFilter = nil
+                            appState.sharedSearchText = ""
+                        } : nil
+                    )
+                    .frame(maxHeight: .infinity)
+                } else {
+                    tablePane
+                        .environment(\.defaultMinListRowHeight, 44)
+                }
             }
-        }
-        .inspector(isPresented: $showInspector) {
+        } inspector: {
             inspectorPane
                 .foregroundStyle(DS.Colors.primaryText(colorScheme))
-                .background(DS.Colors.inspectorSurface(colorScheme))
-                .environment(\.colorScheme, colorScheme)
-                .inspectorColumnWidth(min: 224, ideal: 242, max: 285)
         }
         .confirmationDialog(
             "确认退出「\(selectedRow?.displayName ?? "")」？",
@@ -211,13 +228,14 @@ struct AppsPageView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将通过 macOS 标准 NSRunningApplication.terminate 请求该应用正常保存并退出。")
+            Text("将请求该应用正常保存数据并退出。")
         }
         .onAppear {
             showInspector = appState.dashboardWindowWidth >= 1100
-            reloadAppRows(flushFirst: false)
-            appState.collector.flushPendingAsync {
+            if allRows.isEmpty {
                 reloadAppRows(flushFirst: false)
+            } else {
+                recomputeDisplayedRows()
             }
             if let focus = appState.focusedAppProcess {
                 focusTargetProcess(focus)
@@ -227,6 +245,10 @@ struct AppsPageView: View {
         .onChange(of: appState.dashboardWindowWidth) { _, newW in
             showInspector = newW >= 1100
         }
+        .onChange(of: selectedCategoryFilter) { _, _ in recomputeDisplayedRows() }
+        .onChange(of: expandedProxyProcesses) { _, _ in recomputeDisplayedRows() }
+        .onChange(of: sortOrder) { _, _ in recomputeDisplayedRows() }
+        .onChange(of: appState.sharedSearchText) { _, _ in recomputeDisplayedRows() }
         .onChange(of: appState.focusedAppProcess) { _, newVal in
             if let newVal {
                 focusTargetProcess(newVal)
@@ -255,6 +277,7 @@ struct AppsPageView: View {
             selectedRowID = hit.id
         } else if let attr = proxyAttrRows.first(where: { $0.appProcess == proc || $0.displayName == proc }) {
             expandedProxyProcesses.insert(attr.proxyProcess)
+            recomputeDisplayedRows()
             selectedRowID = "proxy_child::\(attr.proxyProcess)::\(attr.mergeKey)"
         }
         if !showInspector { showInspector = true }
@@ -265,7 +288,7 @@ struct AppsPageView: View {
     private var categoryFilterBar: some View {
         HStack(spacing: DS.Space.xs) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 3) {
+                HStack(spacing: 5) {
                     categoryPill(title: "全部", symbol: "square.grid.2x2", tint: DS.Colors.download, isSelected: selectedCategoryFilter == nil) {
                         selectedCategoryFilter = nil
                     }
@@ -276,126 +299,177 @@ struct AppsPageView: View {
                     }
                 }
                 .padding(.vertical, 2)
+                .padding(.trailing, 14)
             }
-
-            if appState.sharedTimeRange == .custom {
-                DatePicker("从", selection: $customStart, displayedComponents: .date)
-                    .datePickerStyle(.compact)
-                    .font(DS.Typography.secondary)
-                DatePicker("至", selection: $customEnd, displayedComponents: .date)
-                    .datePickerStyle(.compact)
-                    .font(DS.Typography.secondary)
-            }
+            .mask(
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 18)
+                }
+            )
 
             Text(verbatim: "\(topLevelSortedRows.count) 项")
                 .font(DS.Typography.secondary)
                 .monospacedDigit()
                 .lineLimit(1)
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 38, alignment: .trailing)
+                .fixedSize()
 
             Button {
                 showInspector.toggle()
             } label: {
                 Image(systemName: "sidebar.trailing")
                     .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(showInspector ? DS.Colors.download : .secondary)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .fill(showInspector ? DS.Colors.download.opacity(0.14) : DS.Colors.subtleFill(colorScheme))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .strokeBorder(showInspector ? DS.Colors.download.opacity(0.32) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                    )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .dsTooltip(showInspector ? "收起右侧应用详情栏" : "展开右侧应用详情栏", id: "apps_inspector_toggle", preferredEdge: .bottom)
+            .buttonStyle(.plain)
+            .fixedSize()
+            .dsTooltip(showInspector ? "收起详情栏" : "展开详情栏", id: "apps_inspector_toggle", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
-        .frame(height: 38)
+        .frame(height: 40)
+    }
+
+    private var customDateSubbar: some View {
+        HStack(spacing: DS.Space.sm) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text("自定义时段")
+                .font(DS.Typography.secondaryMedium)
+                .foregroundStyle(.secondary)
+            DatePicker("从", selection: $customStart, displayedComponents: .date)
+                .datePickerStyle(.compact)
+                .font(DS.Typography.secondary)
+                .fixedSize()
+            DatePicker("至", selection: $customEnd, displayedComponents: .date)
+                .datePickerStyle(.compact)
+                .font(DS.Typography.secondary)
+                .fixedSize()
+            Spacer()
+        }
+        .padding(.horizontal, DS.Space.md)
+        .frame(height: 34)
+        .background(DS.Colors.subtleFill(colorScheme).opacity(0.5))
     }
 
     private func categoryPill(title: String, symbol: String, tint: Color, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 3) {
+            HStack(spacing: 3.5) {
                 Image(systemName: symbol)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .semibold))
                 Text(verbatim: title)
-                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                     .fixedSize()
             }
-            .foregroundStyle(isSelected ? tint : Color.primary.opacity(0.78))
-            .padding(.horizontal, 5.5)
-            .padding(.vertical, 4)
+            .foregroundStyle(isSelected ? tint : Color.secondary)
+            .padding(.horizontal, 8)
+            .frame(height: 26)
             .background(
-                isSelected ? tint.opacity(0.16) : DS.Colors.subtleFill(colorScheme),
+                isSelected ? tint.opacity(colorScheme == .dark ? 0.18 : 0.13) : DS.Colors.subtleFill(colorScheme),
                 in: Capsule()
             )
             .overlay(
-                Capsule().strokeBorder(isSelected ? tint.opacity(0.45) : Color.clear, lineWidth: 1)
+                Capsule().strokeBorder(isSelected ? tint.opacity(0.36) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
             )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - B4 标准 7 列表格（行高 44，主行图标 24，子行缩进 24 + 图标 18，数值列右对齐等宽）
+    // MARK: - B4 标准 7 列表格（行高 44，主行图标 24，子行缩进 24 + 图标 18，数值列分层排版）
 
     private var tablePane: some View {
         Table(displayedRows, selection: $selectedRowID, sortOrder: $sortOrder) {
             TableColumn("应用", value: \.displayName) { row in
                 appNameCell(row)
-                    .frame(height: 38)
+                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                    .clipped()
             }
-            .width(min: 148, ideal: 192, max: 320)
+            .width(min: 140, ideal: 164, max: 310)
 
-            TableColumn("分类标签") { row in
+            TableColumn("分类") { row in
                 DSCategoryBadge(category: row.category)
-                    .frame(height: 38, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                    .clipped()
             }
-            .width(min: 82, ideal: 88, max: 112)
+            .width(min: 94, ideal: 100, max: 124)
 
             TableColumn("公网 ↑", value: \.wanUp) { row in
-                Text(verbatim: (row.isProxyBreakdownChild ? "≈" : "") + Fmt.bytes(row.wanUp))
-                    .font(.system(size: 11.5, weight: (!row.isProxyBreakdownChild && row.wanUp > 0) ? .semibold : .regular, design: .monospaced))
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.82)
-                    .foregroundStyle(row.wanUp > 0 ? (row.isProxyBreakdownChild ? DS.Colors.upload.opacity(0.84) : DS.Colors.upload) : .secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
+                HStack(alignment: .firstTextBaseline, spacing: 1) {
+                    if row.isProxyBreakdownChild && row.wanUp > 0 {
+                        Text("≈")
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                    DSTableBytesText(
+                        bytes: row.wanUp,
+                        color: row.isProxyBreakdownChild ? DS.Colors.upload.opacity(0.84) : DS.Colors.upload,
+                        weight: row.isProxyBreakdownChild ? .medium : .semibold
+                    )
+                }
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
             }
-            .width(min: 62, ideal: 72, max: 108)
+            .width(min: 62, ideal: 70, max: 108)
 
             TableColumn("公网 ↓", value: \.wanDown) { row in
-                Text(verbatim: (row.isProxyBreakdownChild ? "≈" : "") + Fmt.bytes(row.wanDown))
-                    .font(DS.Typography.monoSmall)
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.82)
-                    .foregroundStyle(row.wanDown > 0 ? (row.isProxyBreakdownChild ? DS.Colors.download.opacity(0.84) : DS.Colors.download) : .secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
+                HStack(alignment: .firstTextBaseline, spacing: 1) {
+                    if row.isProxyBreakdownChild && row.wanDown > 0 {
+                        Text("≈")
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                    DSTableBytesText(
+                        bytes: row.wanDown,
+                        color: row.isProxyBreakdownChild ? DS.Colors.download.opacity(0.84) : DS.Colors.download,
+                        weight: .medium
+                    )
+                }
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
             }
-            .width(min: 62, ideal: 72, max: 108)
+            .width(min: 62, ideal: 70, max: 108)
 
-            TableColumn("空闲时 ↑", value: \.idleWanUp) { row in
-                Text(verbatim: row.idleWanUp > 0 ? ((row.isProxyBreakdownChild ? "≈" : "") + Fmt.bytes(row.idleWanUp)) : "0 B")
-                    .font(DS.Typography.monoSmall)
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.82)
-                    .foregroundStyle(row.idleWanUp > 0 ? DS.Colors.statusNotice : Color.secondary.opacity(0.6))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
+            TableColumn("空闲 ↑", value: \.idleWanUp) { row in
+                HStack(alignment: .firstTextBaseline, spacing: 1) {
+                    if row.isProxyBreakdownChild && row.idleWanUp > 0 {
+                        Text("≈")
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                    DSTableBytesText(bytes: row.idleWanUp, color: DS.Colors.statusNotice, weight: .medium)
+                }
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
             }
-            .width(min: 62, ideal: 72, max: 105)
+            .width(min: 58, ideal: 66, max: 102)
 
-            TableColumn("局域网 ↑↓", value: \.lanTotal) { row in
-                Text(verbatim: row.isProxyBreakdownChild ? "—" : Fmt.bytes(row.lanTotal))
-                    .font(DS.Typography.monoSmall)
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.82)
-                    .foregroundStyle(row.lanTotal > 0 ? DS.Colors.lan : .secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
+            TableColumn("局域网", value: \.lanTotal) { row in
+                if row.isProxyBreakdownChild {
+                    Text("—")
+                        .font(.system(size: 11.5, design: .rounded))
+                        .foregroundStyle(.quaternary)
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
+                } else {
+                    DSTableBytesText(bytes: row.lanTotal, color: DS.Colors.lan, weight: .medium)
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
+                }
             }
-            .width(min: 66, ideal: 76, max: 115)
+            .width(min: 58, ideal: 66, max: 104)
 
-            TableColumn("迷你趋势") { row in
+            TableColumn("趋势") { row in
                 rowSparklineCell(row)
+                    .padding(.trailing, 4)
                     .frame(height: 38)
             }
-            .width(min: 44, ideal: 50, max: 82)
+            .width(min: 44, ideal: 48, max: 76)
         }
     }
 
@@ -403,7 +477,7 @@ struct AppsPageView: View {
     private func appNameCell(_ row: AppUsageRow) -> some View {
         if row.isProxyBreakdownChild {
             HStack(spacing: 6) {
-                Spacer().frame(width: 24)
+                Spacer().frame(width: 22)
                 Image(nsImage: AppResolver.shared.icon(rawName: row.process, bundleId: row.bundleId, path: row.path))
                     .resizable()
                     .frame(width: 18, height: 18)
@@ -412,19 +486,23 @@ struct AppsPageView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if appState.firstSeenUploadAppNames.contains(row.displayName) {
+                    firstSeenBadge
+                        .fixedSize()
+                }
                 if row.isProxiedEstimate && !row.isUnattributedHistory {
                     Text("经代理")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(DS.Colors.download)
+                        .lineLimit(1)
                         .padding(.horizontal, 4.5)
                         .padding(.vertical, 1)
-                        .background(DS.Colors.download.opacity(0.14), in: Capsule())
+                        .background(DS.Colors.download.opacity(0.13), in: Capsule())
                         .fixedSize()
                 }
             }
         } else {
-            let isProxy = ProxyDetector.isProxyCore(row.process)
-            let hasKids = isProxy && !proxyChildren(for: row.process, parentRow: row).isEmpty
+            let hasKids = proxyHasKidsSet.contains(row.process)
             HStack(spacing: 7) {
                 if hasKids {
                     Button {
@@ -447,9 +525,15 @@ struct AppsPageView: View {
                     .frame(width: 24, height: 24)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: row.displayName)
-                        .font(DS.Typography.bodyMedium)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(verbatim: row.displayName)
+                            .font(DS.Typography.bodyMedium)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                        if appState.firstSeenUploadAppNames.contains(row.displayName) {
+                            firstSeenBadge
+                        }
+                    }
                     let subProc = row.memberProcesses.joined(separator: ", ")
                     if row.displayName != subProc {
                         Text(verbatim: subProc)
@@ -460,6 +544,16 @@ struct AppsPageView: View {
                 }
             }
         }
+    }
+
+    private var firstSeenBadge: some View {
+        Text("新活跃")
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(DS.Colors.statusNotice)
+            .lineLimit(1)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1)
+            .background(DS.Colors.statusNotice.opacity(0.14), in: Capsule())
     }
 
     @ViewBuilder
@@ -788,7 +882,7 @@ struct AppsPageView: View {
                                 .font(.system(size: 12, weight: .semibold))
 
                             if liveConns.isEmpty {
-                                Text("当前无活跃套接字连接")
+                                Text("当前无活跃连接")
                                     .font(DS.Typography.secondary)
                                     .foregroundStyle(.tertiary)
                                     .padding(.vertical, 4)
@@ -909,6 +1003,7 @@ struct AppsPageView: View {
             ) { rows, attrs in
                 allRows = rows
                 proxyAttrRows = attrs
+                recomputeDisplayedRows()
                 if selectedRowID == nil || !displayedRows.contains(where: { $0.id == selectedRowID }) {
                     selectedRowID = topLevelSortedRows.first?.id
                 }

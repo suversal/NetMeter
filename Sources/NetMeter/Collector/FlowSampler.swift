@@ -145,21 +145,55 @@ final class FlowSampler: @unchecked Sendable {
         var curProcToken = ""
         var curRawName = ""
         var curPid: Int32? = nil
+        var fieldBuffer: [Substring] = []
+        fieldBuffer.reserveCapacity(8)
+
+        @inline(__always)
+        func trimASCII(_ sub: Substring) -> Substring {
+            var s = sub.startIndex
+            var e = sub.endIndex
+            while s < e && (sub[s] == " " || sub[s] == "\t" || sub[s] == "\r") {
+                s = sub.index(after: s)
+            }
+            while e > s {
+                let prev = sub.index(before: e)
+                if sub[prev] == " " || sub[prev] == "\t" || sub[prev] == "\r" {
+                    e = prev
+                } else {
+                    break
+                }
+            }
+            return sub[s..<e]
+        }
 
         for line in lines.dropFirst() {
-            let cols = line.split(separator: ",", omittingEmptySubsequences: false).map {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            fieldBuffer.removeAll(keepingCapacity: true)
+            var segStart = line.startIndex
+            var idx = segStart
+            while idx < line.endIndex {
+                if line[idx] == "," {
+                    fieldBuffer.append(trimASCII(line[segStart..<idx]))
+                    segStart = line.index(after: idx)
+                    if fieldBuffer.count >= minCols { break }
+                }
+                idx = line.index(after: idx)
             }
-            guard cols.count >= minCols, !cols[0].isEmpty else { continue }
-            let firstCol = cols[0]
+            if fieldBuffer.count < minCols && segStart <= line.endIndex {
+                let tailEnd = line[segStart...].firstIndex(of: ",") ?? line.endIndex
+                fieldBuffer.append(trimASCII(line[segStart..<tailEnd]))
+            }
+            guard fieldBuffer.count >= minCols, !fieldBuffer[0].isEmpty else { continue }
+            let firstSub = fieldBuffer[0]
 
-            if firstCol.contains("<->") {
+            if firstSub.range(of: "<->") != nil {
                 guard !curProcToken.isEmpty else { continue }
-                let iface = cols[ifaceCol]
-                guard let bIn = UInt64(cols[inCol]), let bOut = UInt64(cols[outCol]) else { continue }
-                let state = cols[stateCol]
+                let ifaceSub = fieldBuffer[ifaceCol]
+                guard let bIn = UInt64(fieldBuffer[inCol]), let bOut = UInt64(fieldBuffer[outCol]) else { continue }
+                let stateSub = fieldBuffer[stateCol]
+                let iface = String(ifaceSub)
 
                 if Counters.isCounted(iface) {
+                    let firstCol = String(firstSub)
                     let key = "\(curProcToken)|\(firstCol)"
                     if var existing = physicalMap[key] {
                         existing.bytesIn &+= bIn
@@ -172,32 +206,35 @@ final class FlowSampler: @unchecked Sendable {
                             pid: curPid,
                             iface: iface,
                             flow: firstCol,
-                            state: state,
+                            state: String(stateSub),
                             bytesIn: bIn,
                             bytesOut: bOut
                         )
                     }
-                } else if ProxyDetector.isProxyCore(curRawName), iface == "lo0" || iface.isEmpty {
-                    if let parsed = LANClassifier.parseFlow(firstCol),
+                } else if ProxyDetector.isProxyCore(curRawName), ifaceSub == "lo0" || ifaceSub.isEmpty {
+                    if discoveredProxyPorts.count < 32,
+                       stateSub.lowercased().hasPrefix("listen"),
+                       let parsed = LANClassifier.parseFlow(String(firstSub)),
                        !parsed.localPort.isEmpty, parsed.localPort != "*",
                        let pNum = Int(parsed.localPort), pNum >= 1024 && pNum < 49152 {
                         discoveredProxyPorts.insert(parsed.localPort)
                     }
                 } else if !ProxyDetector.isProxyCore(curRawName) && !ProxyDetector.isProxyControllerGUI(curRawName) {
-                    if iface.hasPrefix("utun") || iface == "lo0" {
+                    if ifaceSub.hasPrefix("utun") || ifaceSub == "lo0" {
                         rawCandidateProxyFlows.append(ConnSnapshot(
                             procToken: curProcToken,
                             rawName: curRawName,
                             pid: curPid,
                             iface: iface,
-                            flow: firstCol,
-                            state: state,
+                            flow: String(firstSub),
+                            state: String(stateSub),
                             bytesIn: bIn,
                             bytesOut: bOut
                         ))
                     }
                 }
             } else {
+                let firstCol = String(firstSub)
                 curProcToken = firstCol
                 let split = AppResolver.splitNettopProcess(firstCol)
                 curRawName = split.rawName
@@ -243,9 +280,9 @@ final class FlowSampler: @unchecked Sendable {
 
             seenHistory[key] = SeenEntry(bytesIn: snap.bytesIn, bytesOut: snap.bytesOut, lastSeenTs: nowTs)
 
-            let isLanFlow = LANClassifier.isLAN(flow: snap.flow, customRules: customRules)
-            let resolved = AppResolver.shared.resolve(rawName: snap.rawName, pid: snap.pid)
             let parsedFlow = LANClassifier.parseFlow(snap.flow)
+            let isLanFlow = LANClassifier.isLAN(parsed: parsedFlow, customRules: customRules)
+            let resolved = AppResolver.shared.resolve(rawName: snap.rawName, pid: snap.pid)
 
             if isBaselineEstablished && (dIn > 0 || dOut > 0) {
                 var rec = procRecords[snap.rawName] ?? Database.ProcessDeltaRecord(
@@ -317,7 +354,7 @@ final class FlowSampler: @unchecked Sendable {
                 let lowerAddr = parsed.remoteAddress.lowercased()
                 let isFakeIPv6 = lowerAddr.hasPrefix("fdfe:dcba:") || lowerAddr.hasPrefix("2001:2:") || lowerAddr.hasPrefix("fc00:")
                 let isFakeIPv4 = parsed.remoteAddress.hasPrefix("198.18.") || parsed.remoteAddress.hasPrefix("198.19.")
-                if isFakeIPv6 || !LANClassifier.isLAN(flow: snap.flow, customRules: customRules) {
+                if isFakeIPv6 || !LANClassifier.isLAN(parsed: parsed, customRules: customRules) {
                     isProxyClient = true
                     if !isFakeIPv4 && !isFakeIPv6 {
                         realPublicHint = parsed.remoteAddress
@@ -381,9 +418,19 @@ final class FlowSampler: @unchecked Sendable {
 
         if seenHistory.count > 2500 {
             seenHistory = seenHistory.filter { nowTs - $0.value.lastSeenTs < 900 }
+            if seenHistory.count > 2000 {
+                let dropCount = seenHistory.count - 1600
+                let oldestKeys = seenHistory.sorted { $0.value.lastSeenTs < $1.value.lastSeenTs }.prefix(dropCount).map(\.key)
+                for k in oldestKeys { seenHistory.removeValue(forKey: k) }
+            }
         }
         if proxyClientHistory.count > 2500 {
             proxyClientHistory = proxyClientHistory.filter { nowTs - $0.value.lastSeenTs < 900 }
+            if proxyClientHistory.count > 2000 {
+                let dropCount = proxyClientHistory.count - 1600
+                let oldestKeys = proxyClientHistory.sorted { $0.value.lastSeenTs < $1.value.lastSeenTs }.prefix(dropCount).map(\.key)
+                for k in oldestKeys { proxyClientHistory.removeValue(forKey: k) }
+            }
         }
 
         isBaselineEstablished = true

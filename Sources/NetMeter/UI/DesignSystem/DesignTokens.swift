@@ -131,29 +131,85 @@ enum DS {
             LinearGradient(colors: [download.opacity(0.30), download.opacity(0.02)], startPoint: .top, endPoint: .bottom)
         }
 
-        // 表面与边框色（深色模式采用抬升半透明表面，绝不用纯黑块）
+        // 表面与边框色（深色模式采用抬升半透明表面与顶边微高光，绝不用均质生硬灰块）
         static func cardSurface(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color(white: 0.165, opacity: 0.88)
-                : Color(white: 1.0, opacity: 0.94)
+                ? Color(red: 0.162, green: 0.166, blue: 0.182, opacity: 0.90)
+                : Color(white: 1.0, opacity: 0.96)
+        }
+
+        static func cardSurfaceGradient(_ scheme: ColorScheme) -> LinearGradient {
+            if scheme == .dark {
+                return LinearGradient(
+                    colors: [
+                        Color(red: 0.180, green: 0.185, blue: 0.204, opacity: 0.92),
+                        Color(red: 0.148, green: 0.152, blue: 0.168, opacity: 0.90)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                return LinearGradient(
+                    colors: [
+                        Color(white: 1.0, opacity: 0.99),
+                        Color(red: 0.985, green: 0.988, blue: 0.995, opacity: 0.95)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
         }
 
         static func cardHoverSurface(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color(white: 0.195, opacity: 0.92)
+                ? Color(red: 0.202, green: 0.208, blue: 0.228, opacity: 0.95)
                 : Color(white: 1.0, opacity: 1.0)
         }
 
         static func cardBorder(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color.white.opacity(0.09)
-                : Color.black.opacity(0.07)
+                ? Color.white.opacity(0.095)
+                : Color.black.opacity(0.065)
+        }
+
+        static func cardBorderGradient(_ scheme: ColorScheme, hovered: Bool = false) -> LinearGradient {
+            if scheme == .dark {
+                return LinearGradient(
+                    colors: [
+                        Color.white.opacity(hovered ? 0.22 : 0.15),
+                        Color.white.opacity(hovered ? 0.09 : 0.05)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                return LinearGradient(
+                    colors: [
+                        Color.black.opacity(hovered ? 0.11 : 0.065),
+                        Color.black.opacity(hovered ? 0.14 : 0.085)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
+
+        static func controlTrack(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color.black.opacity(0.28)
+                : Color.black.opacity(0.055)
+        }
+
+        static func controlThumb(_ scheme: ColorScheme) -> Color {
+            scheme == .dark
+                ? Color(red: 0.245, green: 0.252, blue: 0.278, opacity: 0.98)
+                : Color.white
         }
 
         static func subtleFill(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color.white.opacity(0.055)
-                : Color.black.opacity(0.04)
+                ? Color.white.opacity(0.058)
+                : Color.black.opacity(0.042)
         }
 
         static func primaryText(_ scheme: ColorScheme) -> Color {
@@ -223,7 +279,7 @@ enum DS {
         }
 
         static func metricUnit(size: CGFloat) -> Font {
-            .system(size: max(10, round(size * 0.56)), weight: .medium, design: .rounded)
+            .system(size: max(10, round(size * 0.50)), weight: .medium, design: .rounded)
         }
     }
 }
@@ -303,5 +359,70 @@ struct DSMetricRateText: View {
         .lineLimit(1)
         .minimumScaleFactor(0.75)
         .frame(height: ceil(size * 1.22))
+    }
+}
+
+/// 表格专用数值/单位分层排版组件：数字突出、单位降阶变灰、零值静默化为「—」，消除满屏等宽报表的工科嘈杂感
+struct DSTableBytesText: View {
+    let bytes: UInt64
+    var color: Color = .primary
+    var fontSize: CGFloat = 12
+    var weight: Font.Weight = .semibold
+    var mutedWhenZero: Bool = true
+
+    var body: some View {
+        if mutedWhenZero && bytes == 0 {
+            Text("—")
+                .font(.system(size: fontSize - 0.5, weight: .regular, design: .rounded))
+                .foregroundStyle(.quaternary)
+                .lineLimit(1)
+        } else {
+            let sp = MetricTextSplitter.splitBytes(bytes)
+            HStack(alignment: .firstTextBaseline, spacing: 2.5) {
+                Text(verbatim: sp.number)
+                    .font(.system(size: fontSize, weight: weight, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(color)
+                if !sp.unit.isEmpty {
+                    Text(verbatim: sp.unit)
+                        .font(.system(size: max(9.5, fontSize - 2), weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+        }
+    }
+}
+
+struct DSTableRateText: View {
+    let bytesPerSec: Double
+    var color: Color = .primary
+    var fontSize: CGFloat = 11.5
+    var weight: Font.Weight = .semibold
+    var mutedWhenZero: Bool = true
+
+    var body: some View {
+        if mutedWhenZero && bytesPerSec < 1.0 {
+            Text("—")
+                .font(.system(size: fontSize - 0.5, weight: .regular, design: .rounded))
+                .foregroundStyle(.quaternary)
+                .lineLimit(1)
+        } else {
+            let sp = MetricTextSplitter.splitFormatted(Fmt.menuRate(bytesPerSec))
+            HStack(alignment: .firstTextBaseline, spacing: 2.5) {
+                Text(verbatim: sp.number)
+                    .font(.system(size: fontSize, weight: weight, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(color)
+                if !sp.unit.isEmpty {
+                    Text(verbatim: sp.unit)
+                        .font(.system(size: max(9.5, fontSize - 2), weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+        }
     }
 }

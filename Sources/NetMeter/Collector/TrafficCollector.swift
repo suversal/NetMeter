@@ -42,6 +42,7 @@ struct CollectorLiveSnapshot: Sendable {
 final class TrafficCollector: @unchecked Sendable {
     private let db: Database
     private let queue = DispatchQueue(label: "com.local.netmeter.collector", qos: .utility)
+    private let flowQueue = DispatchQueue(label: "com.local.netmeter.flow", qos: .utility)
     private let interfaceSampler = InterfaceSampler()
     private let flowSampler = FlowSampler()
     private let eventDetector = UploadEventDetector()
@@ -55,7 +56,7 @@ final class TrafficCollector: @unchecked Sendable {
 
     private var currentLocation = NetworkLocationRecord(
         locationId: "loc_home_default",
-        name: "家里（默认）",
+        name: "家庭网络",
         ssid: "",
         gatewayMAC: "",
         interfaceName: "en0",
@@ -114,8 +115,17 @@ final class TrafficCollector: @unchecked Sendable {
                 savedBootTime: baseline.bootTime,
                 savedIfLast: baseline.ifLast
             )
-            self.flowSampler.establishInitialBaseline(customRules: self.customRules)
+            let rulesSnap = self.customRules
+            self.isFlowSampling = true
             self.lastFlowSampleAt = Date()
+            self.flowQueue.async { [weak self] in
+                guard let self else { return }
+                self.flowSampler.establishInitialBaseline(customRules: rulesSnap)
+                self.queue.async { [weak self] in
+                    self?.isFlowSampling = false
+                    self?.lastFlowSampleAt = Date()
+                }
+            }
 
             if gap.gapUp > 0 || gap.gapDown > 0 {
                 let now = Date()
@@ -264,51 +274,65 @@ final class TrafficCollector: @unchecked Sendable {
 
         if !isFlowSampling && elapsedFlow >= (targetFlowInterval - 0.15) {
             isFlowSampling = true
-            var flowRes = flowSampler.sample(
-                customRules: customRules,
-                maxNewConnUpBudget: windowIfUpBudget,
-                maxNewConnDownBudget: windowIfDownBudget
-            )
-            clampFlowToInterfaceBudget(&flowRes, budgetUp: windowIfUpBudget, budgetDown: windowIfDownBudget)
+            let snapBudgetUp = windowIfUpBudget
+            let snapBudgetDown = windowIfDownBudget
             windowIfUpBudget = 0
             windowIfDownBudget = 0
+            let rulesSnap = customRules
+            let curTotalUpRate = ifRes.totalUpRate
+            let curTotalDownRate = ifRes.totalDownRate
 
-            lastFlowSampleAt = flowRes.now
-            let safeDt = max(0.25, flowRes.dt)
-            cachedLiveProxyRates = flowRes.proxyClientDeltas.values.map { item in
-                let disp = AppResolver.shared.displayName(for: item.process, bundleId: item.bundleId, path: item.path)
-                return LiveProcessRateItem(
-                    process: item.process,
-                    displayName: disp,
-                    bundleId: item.bundleId,
-                    path: item.path,
-                    upRate: Double(item.upBytes) / safeDt,
-                    downRate: Double(item.downBytes) / safeDt,
-                    isProxied: true
+            // 在独立 flowQueue 异步执行 nettop 采样，使物理网卡 1~2s 定时器保持严格匀速、零队列阻塞
+            flowQueue.async { [weak self] in
+                guard let self else { return }
+                let rawFlow = self.flowSampler.sample(
+                    customRules: rulesSnap,
+                    maxNewConnUpBudget: snapBudgetUp,
+                    maxNewConnDownBudget: snapBudgetDown
                 )
-            }
-            let (eventApps, eventDests) = recordFlowDeltaLocked(flowRes, isIdle: isIdle)
+                self.queue.async { [weak self] in
+                    guard let self else { return }
+                    var flowRes = rawFlow
+                    let totalBudgetUp = snapBudgetUp &+ self.windowIfUpBudget
+                    let totalBudgetDown = snapBudgetDown &+ self.windowIfDownBudget
+                    self.clampFlowToInterfaceBudget(&flowRes, budgetUp: totalBudgetUp, budgetDown: totalBudgetDown)
+                    self.lastFlowSampleAt = flowRes.now
+                    let safeDt = max(0.25, flowRes.dt)
+                    self.cachedLiveProxyRates = flowRes.proxyClientDeltas.values.map { item in
+                        let disp = AppResolver.shared.displayName(for: item.process, bundleId: item.bundleId, path: item.path)
+                        return LiveProcessRateItem(
+                            process: item.process,
+                            displayName: disp,
+                            bundleId: item.bundleId,
+                            path: item.path,
+                            upRate: Double(item.upBytes) / safeDt,
+                            downRate: Double(item.downBytes) / safeDt,
+                            isProxied: true
+                        )
+                    }
+                    let idleNow = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
+                    let (eventApps, eventDests) = self.recordFlowDeltaLocked(flowRes, isIdle: idleNow)
 
-            let effectiveWanRate = min(latestWanUpRate, max(ifRes.totalUpRate, latestWanUpRate))
-            let prevOngoing = latestOngoingEvent
-            latestOngoingEvent = eventDetector.processSample(
-                now: flowRes.now,
-                locationId: currentLocation.locationId,
-                wanUpRateBps: effectiveWanRate,
-                wanUpDeltaBytes: flowRes.wanUpDelta,
-                isIdle: isIdle,
-                thresholdMbps: settings.eventThresholdMbps,
-                minDurationSeconds: settings.eventMinDurationSeconds,
-                appSlices: eventApps,
-                destSlices: eventDests,
-                db: db
-            )
-            isFlowSampling = false
-            // 若新产生了确认事件或事件刚刚结束，触发一次刷库通知使「事件」徽标实时更新
-            if (prevOngoing == nil && latestOngoingEvent != nil) || (prevOngoing != nil && latestOngoingEvent == nil) {
-                flushLocked()
-                emitSnapshotLocked(totalUpRate: ifRes.totalUpRate, totalDownRate: ifRes.totalDownRate, isIdle: isIdle, didFlush: true)
-                return
+                    let effectiveWanRate = min(self.latestWanUpRate, max(curTotalUpRate, self.latestWanUpRate))
+                    let prevOngoing = self.latestOngoingEvent
+                    self.latestOngoingEvent = self.eventDetector.processSample(
+                        now: flowRes.now,
+                        locationId: self.currentLocation.locationId,
+                        wanUpRateBps: effectiveWanRate,
+                        wanUpDeltaBytes: flowRes.wanUpDelta,
+                        isIdle: idleNow,
+                        thresholdMbps: self.settings.eventThresholdMbps,
+                        minDurationSeconds: self.settings.eventMinDurationSeconds,
+                        appSlices: eventApps,
+                        destSlices: eventDests,
+                        db: self.db
+                    )
+                    self.isFlowSampling = false
+                    if (prevOngoing == nil && self.latestOngoingEvent != nil) || (prevOngoing != nil && self.latestOngoingEvent == nil) {
+                        self.flushLocked()
+                        self.emitSnapshotLocked(totalUpRate: curTotalUpRate, totalDownRate: curTotalDownRate, isIdle: idleNow, didFlush: true)
+                    }
+                }
             }
         }
 
@@ -510,28 +534,29 @@ final class TrafficCollector: @unchecked Sendable {
             let norm = DestinationAnalyzer.normalizeDestination(remoteIP: d.remoteIP, ptrHost: ptr)
 
             if d.isProxyCore {
-                // 将代理服务器上的流量关联到当前活跃客户端进程，若客户端有真实非 Fake-IP 去向则优先展示
+                // 消除 M×N 笛卡尔积膨胀：
+                // 1) 若活跃客户端暴露了真实非 Fake-IP 公网目标且分摊增量 ≥ 512B，则精准记录该真实去向；
+                // 2) 对于不透明的加密代理节点出口，仅关联到当前占比第 1 的主力客户端（或代理核心自身），杜绝后台微流量守护进程交叉乘积制造数万碎片行
                 let activeClients = !res.proxyClientDeltas.isEmpty
                     ? res.proxyClientDeltas
                     : (recentProxyClientSlices.last?.clients ?? [:])
-                let clientSumUp = activeClients.values.reduce(UInt64(0)) { $0 &+ $1.upBytes }
-                if clientSumUp > 0 && d.wanUp > 0 {
-                    for (_, cli) in activeClients where cli.upBytes > 0 {
-                        let shareUp = UInt64(Double(d.wanUp) * Double(cli.upBytes) / Double(clientSumUp))
-                        let shareDown = UInt64(Double(d.wanDown) * Double(cli.upBytes) / Double(clientSumUp))
-                        guard shareUp > 0 || shareDown > 0 else { continue }
-                        let (effDest, effSvc, effProxied): (String, String, Bool)
-                        if !cli.remoteHintIP.isEmpty {
-                            let cPtr = ReverseDNSResolver.shared.cachedHostname(for: cli.remoteHintIP, enabled: settings.reverseDNSEnabled)
-                            let cNorm = DestinationAnalyzer.normalizeDestination(remoteIP: cli.remoteHintIP, ptrHost: cPtr)
-                            effDest = cNorm.destKey
-                            effSvc = cNorm.serviceName
-                            effProxied = cPtr == nil && cNorm.serviceName.isEmpty
-                        } else {
-                            effDest = "\(norm.destKey) (代理节点)"
-                            effSvc = norm.serviceName
-                            effProxied = true
-                        }
+                let clientSumTotal = activeClients.values.reduce(UInt64(0)) { $0 &+ $1.upBytes &+ $1.downBytes }
+                var attributedUp: UInt64 = 0
+                var attributedDown: UInt64 = 0
+
+                if clientSumTotal > 0 {
+                    for (_, cli) in activeClients where !cli.remoteHintIP.isEmpty && (cli.upBytes > 0 || cli.downBytes > 0) {
+                        let weight = Double(cli.upBytes &+ cli.downBytes) / Double(clientSumTotal)
+                        let shareUp = UInt64(Double(d.wanUp) * weight)
+                        let shareDown = UInt64(Double(d.wanDown) * weight)
+                        guard (shareUp &+ shareDown) >= 512 else { continue }
+
+                        let cPtr = ReverseDNSResolver.shared.cachedHostname(for: cli.remoteHintIP, enabled: settings.reverseDNSEnabled)
+                        let cNorm = DestinationAnalyzer.normalizeDestination(remoteIP: cli.remoteHintIP, ptrHost: cPtr)
+                        let effDest = cNorm.destKey
+                        let effSvc = cNorm.serviceName
+                        let effProxied = cPtr == nil && cNorm.serviceName.isEmpty
+
                         let mapKey = "\(effDest)|\(cli.process)"
                         var curD = destMap[mapKey] ?? Database.DestinationDeltaRecord(
                             destKey: effDest,
@@ -545,28 +570,39 @@ final class TrafficCollector: @unchecked Sendable {
                         curD.wanDown &+= shareDown
                         curD.seenTs = nowTs
                         destMap[mapKey] = curD
+                        attributedUp &+= shareUp
+                        attributedDown &+= shareDown
 
                         if shareUp > 0 {
                             eventDests.append(UploadEventDestSlice(destKey: effDest, serviceName: effSvc, bytes: shareUp, isProxied: effProxied))
                         }
                     }
-                } else {
+                }
+
+                let remUp = d.wanUp > attributedUp ? (d.wanUp - attributedUp) : 0
+                let remDown = d.wanDown > attributedDown ? (d.wanDown - attributedDown) : 0
+                if (remUp &+ remDown) >= 256 {
                     let proxyDest = "\(norm.destKey) (代理节点)"
-                    let mapKey = "\(proxyDest)|\(d.process)"
+                    let topOpaqueClient = activeClients.values
+                        .filter { $0.remoteHintIP.isEmpty && ($0.upBytes &+ $0.downBytes) >= 1024 }
+                        .max(by: { ($0.upBytes &+ $0.downBytes) < ($1.upBytes &+ $1.downBytes) })
+                    let ownerProc = topOpaqueClient?.process ?? d.process
+                    let ownerBundle = topOpaqueClient?.bundleId ?? d.bundleId
+                    let mapKey = "\(proxyDest)|\(ownerProc)"
                     var curD = destMap[mapKey] ?? Database.DestinationDeltaRecord(
                         destKey: proxyDest,
                         serviceName: norm.serviceName,
                         isProxied: true,
-                        appProcess: d.process,
-                        bundleId: d.bundleId,
+                        appProcess: ownerProc,
+                        bundleId: ownerBundle,
                         seenTs: nowTs
                     )
-                    curD.wanUp &+= d.wanUp
-                    curD.wanDown &+= d.wanDown
+                    curD.wanUp &+= remUp
+                    curD.wanDown &+= remDown
                     curD.seenTs = nowTs
                     destMap[mapKey] = curD
-                    if d.wanUp > 0 {
-                        eventDests.append(UploadEventDestSlice(destKey: proxyDest, serviceName: norm.serviceName, bytes: d.wanUp, isProxied: true))
+                    if remUp > 0 {
+                        eventDests.append(UploadEventDestSlice(destKey: proxyDest, serviceName: norm.serviceName, bytes: remUp, isProxied: true))
                     }
                 }
             } else {

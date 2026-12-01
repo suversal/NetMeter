@@ -6,6 +6,8 @@ import UserNotifications
 final class AlertManager {
     private weak var appState: AppState?
     private var highUploadBeganAt: Date? = nil
+    private var hotspotHogBeganAt: Date? = nil
+    private var lastHotspotHogName: String = ""
     private var lastSentByCategory: [String: Date] = [:]
     private var lastDigestCheckAt: Date = .distantPast
     private var authRequested = false
@@ -62,9 +64,9 @@ final class AlertManager {
                 }
                 sendDebounced(
                     categoryKey: "sustained_wan_upload",
-                    title: "公网上传速率持续偏高",
+                    title: "上传速率持续偏高",
                     body: String(
-                        format: "公网上传已持续 %d 分钟超过 %.1f Mbps（当前 %.2f Mbps），请检查活跃上传应用。",
+                        format: "公网上传已连续 %d 分钟超过 %.1f Mbps（当前 %.1f Mbps），建议检查后台活跃应用。",
                         cfg.uploadAlertDurationMinutes,
                         cfg.uploadAlertThresholdMbps,
                         wanMbps
@@ -90,7 +92,7 @@ final class AlertManager {
             checkQuotaThreshold(
                 usedBytes: cycle.wanUp,
                 quotaGB: mUpGB,
-                scopeName: "本计费周期公网上传",
+                scopeName: "本周期公网上传",
                 keyPrefix: "cycle_wan_up_\(cycleKey)",
                 now: now
             )
@@ -100,7 +102,7 @@ final class AlertManager {
             checkQuotaThreshold(
                 usedBytes: cycle.wanDown,
                 quotaGB: mDownGB,
-                scopeName: "本计费周期公网下载",
+                scopeName: "本周期公网下载",
                 keyPrefix: "cycle_wan_down_\(cycleKey)",
                 now: now
             )
@@ -114,6 +116,49 @@ final class AlertManager {
                 keyPrefix: "day_wan_up_\(todayKey)",
                 now: now
             )
+        }
+
+        // 3. 手机热点防偷跑看门狗（会话总量预警 + 后台耗流大户检测）
+        evaluateHotspotGuard(appState: appState, cfg: cfg, now: now)
+    }
+
+    private func evaluateHotspotGuard(appState: AppState, cfg: AppSettingsData, now: Date) {
+        guard cfg.hotspotGuardEnabled && appState.isHotspotActive else {
+            hotspotHogBeganAt = nil
+            lastHotspotHogName = ""
+            return
+        }
+
+        let sessionTotal = appState.sessionUpBytes &+ appState.sessionDownBytes
+        let alertBytes = max(20.0, cfg.hotspotSessionAlertMB) * 1_000_000.0
+        let sessionStamp = Int(appState.sessionStartedAt.timeIntervalSince1970)
+        if Double(sessionTotal) >= alertBytes {
+            sendDebounced(
+                categoryKey: "hotspot_cap_\(sessionStamp)",
+                title: "个人热点用量提醒",
+                body: "本次热点连接已使用 \(Fmt.bytes(sessionTotal))（↑\(Fmt.bytes(appState.sessionUpBytes)) · ↓\(Fmt.bytes(appState.sessionDownBytes))），请留意套餐余量。",
+                now: now
+            )
+        }
+
+        if let hog = appState.hotspotHogCandidate {
+            if lastHotspotHogName != hog.displayName {
+                lastHotspotHogName = hog.displayName
+                hotspotHogBeganAt = now
+            }
+            let started = hotspotHogBeganAt ?? now
+            hotspotHogBeganAt = started
+            if now.timeIntervalSince(started) >= 16.0 {
+                sendDebounced(
+                    categoryKey: "hotspot_hog_\(hog.displayName)",
+                    title: "热点下检测到高流量应用",
+                    body: "「\(hog.displayName)」正在使用热点高速传输（\(Fmt.menuRate(hog.totalRate))），可在菜单栏中快捷退出。",
+                    now: now
+                )
+            }
+        } else {
+            hotspotHogBeganAt = nil
+            lastHotspotHogName = ""
         }
     }
 
@@ -139,13 +184,13 @@ final class AlertManager {
                     let tot = db.queryTotalsRaw(from: yStart, to: todayStart, locationFilter: locFilter)
                     let apps = db.queryAppUsageRaw(from: yStart, to: todayStart, locationFilter: locFilter, categoryOverrides: overrides)
                     let evs = db.queryUploadEventsRaw(from: yStart, to: todayStart, locationFilter: locFilter)
-                    let topName = apps.first?.displayName ?? "无公网上传应用"
+                    let topName = apps.first?.displayName ?? "无"
                     return (tot, topName, evs.count)
                 }, completion: { [weak self] res in
                     self?.deliverImmediateNotification(
                         identifier: "netmeter.daily.\(todayKey)",
-                        title: "NetMeter 昨日流量摘要",
-                        body: "昨日公网上传 \(Fmt.bytes(res.0.wanUp))（空闲期间 \(Fmt.bytes(res.0.idleWanUp))），头号来源：\(res.1)，突发上传事件 \(res.2) 次。"
+                        title: "昨日流量摘要",
+                        body: "昨日公网上传 \(Fmt.bytes(res.0.wanUp))（空闲 \(Fmt.bytes(res.0.idleWanUp))），主要应用：\(res.1)，高上传事件 \(res.2) 次。"
                     )
                 })
             }
@@ -162,13 +207,13 @@ final class AlertManager {
                     let tot = db.queryTotalsRaw(from: wStart, to: todayStart, locationFilter: locFilter)
                     let apps = db.queryAppUsageRaw(from: wStart, to: todayStart, locationFilter: locFilter, categoryOverrides: overrides)
                     let evs = db.queryUploadEventsRaw(from: wStart, to: todayStart, locationFilter: locFilter)
-                    let topName = apps.first?.displayName ?? "无公网上传应用"
+                    let topName = apps.first?.displayName ?? "无"
                     return (tot, topName, evs.count)
                 }, completion: { [weak self] res in
                     self?.deliverImmediateNotification(
                         identifier: "netmeter.weekly.\(todayKey)",
-                        title: "NetMeter 上周流量周报",
-                        body: "过去 7 天公网上传共 \(Fmt.bytes(res.0.wanUp))（下载 \(Fmt.bytes(res.0.wanDown))），头号应用：\(res.1)，共记录 \(res.2) 次上传突发。"
+                        title: "上周流量摘要",
+                        body: "近 7 日公网上传 \(Fmt.bytes(res.0.wanUp))、下载 \(Fmt.bytes(res.0.wanDown))，主要应用：\(res.1)，高上传事件 \(res.2) 次。"
                     )
                 })
             }
@@ -189,15 +234,15 @@ final class AlertManager {
         if ratio >= 1.0 {
             sendDebounced(
                 categoryKey: "\(keyPrefix)_100",
-                title: "\(scopeName)已达 100% 配额",
-                body: "\(scopeName)已使用 \(Fmt.bytes(usedBytes))，达到设定配额 \(String(format: "%.1f GB", quotaGB))（\(String(format: "%.0f%%", ratio * 100))）。",
+                title: "\(scopeName)已达配额上限",
+                body: "已使用 \(Fmt.bytes(usedBytes))，达配额 \(String(format: "%.1f GB", quotaGB))（\(String(format: "%.0f%%", ratio * 100))）。",
                 now: now
             )
         } else if ratio >= 0.8 {
             sendDebounced(
                 categoryKey: "\(keyPrefix)_80",
-                title: "\(scopeName)已达 80% 配额预警",
-                body: "\(scopeName)已使用 \(Fmt.bytes(usedBytes))（设定配额 \(String(format: "%.1f GB", quotaGB)) 的 \(String(format: "%.0f%%", ratio * 100))）。",
+                title: "\(scopeName)已达配额 80%",
+                body: "已使用 \(Fmt.bytes(usedBytes))，达配额 \(String(format: "%.1f GB", quotaGB)) 的 \(String(format: "%.0f%%", ratio * 100))。",
                 now: now
             )
         }

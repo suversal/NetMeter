@@ -22,7 +22,7 @@ struct DSVisualEffectView: NSViewRepresentable {
     }
 }
 
-/// B2 标准圆角卡片（12pt 圆角、1px 半透明描边、极淡阴影、可选克制 hover 抬升动效）
+/// B2 标准圆角卡片（12pt 圆角、顶边微高光渐变描边、极淡阴影、无亚像素文字抖动的悬停光泽过渡）
 struct DSCard<Content: View>: View {
     var padding: CGFloat
     var hoverable: Bool
@@ -46,22 +46,29 @@ struct DSCard<Content: View>: View {
             .padding(padding)
             .background(
                 RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                    .fill(hoverable && isHovered ? DS.Colors.cardHoverSurface(colorScheme) : DS.Colors.cardSurface(colorScheme))
+                    .fill(
+                        hoverable && isHovered
+                            ? AnyShapeStyle(DS.Colors.cardHoverSurface(colorScheme))
+                            : AnyShapeStyle(DS.Colors.cardSurfaceGradient(colorScheme))
+                    )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                    .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 1)
+                    .strokeBorder(
+                        DS.Colors.cardBorderGradient(colorScheme, hovered: hoverable && isHovered),
+                        lineWidth: 1
+                    )
             )
             .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.04),
-                radius: hoverable && isHovered ? 8 : 4,
+                color: colorScheme == .dark ? .clear : Color.black.opacity(0.035),
+                radius: 4,
                 x: 0,
-                y: hoverable && isHovered ? 3 : 1
+                y: 1.5
             )
-            .offset(y: (hoverable && isHovered) ? -1 : 0)
-            .animation(.easeOut(duration: 0.2), value: isHovered)
             .onHover { hovering in
-                if hoverable { isHovered = hovering }
+                if hoverable && isHovered != hovering {
+                    isHovered = hovering
+                }
             }
     }
 }
@@ -86,10 +93,15 @@ struct DSStatusDot: View {
     var size: CGFloat = 8
 
     var body: some View {
-        Circle()
-            .fill(level.color)
-            .frame(width: size, height: size)
-            .shadow(color: level.color.opacity(0.45), radius: 3, x: 0, y: 0)
+        ZStack {
+            Circle()
+                .fill(level.color.opacity(0.22))
+                .frame(width: size + 5, height: size + 5)
+            Circle()
+                .fill(level.color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size + 5, height: size + 5)
     }
 }
 
@@ -98,16 +110,195 @@ struct DSStatusBadge: View {
     var customText: String? = nil
 
     var body: some View {
-        HStack(spacing: 5) {
-            DSStatusDot(level: level, size: 7)
+        HStack(spacing: 4.5) {
+            DSStatusDot(level: level, size: 6.5)
             Text(verbatim: customText ?? level.rawValue)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(level.color)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(level.color.opacity(0.13), in: Capsule())
+        .background(level.color.opacity(0.12), in: Capsule())
+        .overlay(Capsule().strokeBorder(level.color.opacity(0.24), lineWidth: 0.8))
         .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// 统一精致分段选择器（替代突兀的系统亮蓝 Picker(.segmented)，与全站毛玻璃/微高光设计语言浑然一体）
+struct DSSegmentedOption<Value: Hashable>: Identifiable {
+    let value: Value
+    let label: String
+    var icon: String? = nil
+    var id: Value { value }
+
+    init(_ value: Value, _ label: String, icon: String? = nil) {
+        self.value = value
+        self.label = label
+        self.icon = icon
+    }
+}
+
+struct DSSegmentedControl<Value: Hashable>: View {
+    @Binding var selection: Value
+    let options: [DSSegmentedOption<Value>]
+    var height: CGFloat = 26
+    var fontSize: CGFloat = 11.5
+    var horizontalPadding: CGFloat = 10
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var segmentNS
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options) { opt in
+                let isSelected = (selection == opt.value)
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        selection = opt.value
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if let icon = opt.icon {
+                            Image(systemName: icon)
+                                .font(.system(size: fontSize - 1.5, weight: isSelected ? .semibold : .medium))
+                        }
+                        Text(verbatim: opt.label)
+                            .font(.system(size: fontSize, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                    .padding(.horizontal, horizontalPadding)
+                    .frame(height: height - 4)
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: DS.Radius.control - 2, style: .continuous)
+                                .fill(DS.Colors.controlThumb(colorScheme))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DS.Radius.control - 2, style: .continuous)
+                                        .strokeBorder(
+                                            colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                            lineWidth: 0.8
+                                        )
+                                )
+                                .shadow(
+                                    color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08),
+                                    radius: 2.5,
+                                    x: 0,
+                                    y: 1
+                                )
+                                .matchedGeometryEffect(id: "segActiveThumb", in: segmentNS)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .frame(height: height)
+        .background(
+            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                .fill(DS.Colors.controlTrack(colorScheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+        )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// 统一筛选胶囊按钮（26pt 标准高度、微描边选中态）
+struct DSFilterPill: View {
+    let title: String
+    var icon: String? = nil
+    let isSelected: Bool
+    var tint: Color = DS.Colors.download
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isSelected ? tint : Color.secondary)
+            .padding(.horizontal, 9.5)
+            .frame(height: 26)
+            .background(
+                Capsule()
+                    .fill(isSelected ? tint.opacity(colorScheme == .dark ? 0.18 : 0.13) : DS.Colors.subtleFill(colorScheme))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isSelected ? tint.opacity(0.36) : DS.Colors.cardBorder(colorScheme),
+                        lineWidth: 0.8
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// 纯 SwiftUI 右侧详情分栏容器：严格位于 unifiedToolbar 下方内容区内，根除 macOS Liquid Glass 下系统 .inspector 自动向透明标题栏注入深灰色 NSToolbar 分隔胶囊底座的渲染瑕疵
+struct DSInspectorSplitView<MainContent: View, InspectorContent: View>: View {
+    @Binding var isPresented: Bool
+    var inspectorWidth: CGFloat = 252
+    let mainContent: MainContent
+    let inspectorContent: InspectorContent
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(
+        isPresented: Binding<Bool>,
+        inspectorWidth: CGFloat = 252,
+        @ViewBuilder main: () -> MainContent,
+        @ViewBuilder inspector: () -> InspectorContent
+    ) {
+        self._isPresented = isPresented
+        self.inspectorWidth = inspectorWidth
+        self.mainContent = main()
+        self.inspectorContent = inspector()
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            mainContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if isPresented {
+                Divider()
+                inspectorContent
+                    .frame(width: inspectorWidth)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .background(DS.Colors.inspectorSurface(colorScheme))
+            }
+        }
+    }
+}
+
+/// 轻量说明图标（收纳冗长技术口径注脚至悬浮气泡，保持卡片界面清爽精致）
+struct DSInfoTipIcon: View {
+    let text: String
+    let id: String
+    var preferredEdge: DSTooltipPreferredEdge = .top
+
+    var body: some View {
+        Image(systemName: "info.circle")
+            .font(.system(size: 11.5, weight: .regular))
+            .foregroundStyle(.tertiary)
+            .frame(width: 16, height: 16)
+            .contentShape(Rectangle())
+            .dsTooltip(text, id: id, preferredEdge: preferredEdge)
     }
 }
 
@@ -159,6 +350,7 @@ struct DSProgressRing: View {
     var size: CGFloat = 38
     var lineWidth: CGFloat = 4.5
     var tint: Color = DS.Colors.upload
+    var showPercentageText: Bool = true
 
     var body: some View {
         let clamped = min(max(progress, 0), 1.0)
@@ -170,10 +362,12 @@ struct DSProgressRing: View {
                 .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .animation(.easeOut(duration: 0.25), value: clamped)
-            Text(String(format: "%.0f%%", min(999, progress * 100)))
-                .font(.system(size: 9, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+            if showPercentageText {
+                Text(String(format: "%.0f%%", min(999, progress * 100)))
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(width: size, height: size)
     }
@@ -363,7 +557,7 @@ struct DSPlotFloatingTooltip<Content: View>: View {
 /// A1/B5 诊断结论悬浮完整预览卡（不改变父视图尺寸、高不透明度毛玻璃衬底、完整展示多句结论与全部规则明细）
 struct DSInsightPreviewOverlayCard: View {
     let insight: DailyInsightSummary
-    var footerHint: String? = "点击卡片可打开主窗口概览"
+    var footerHint: String? = "点击打开概览"
     var maxHeight: CGFloat = 360
     @Environment(\.colorScheme) private var colorScheme
 
@@ -410,7 +604,7 @@ struct DSInsightPreviewOverlayCard: View {
         VStack(alignment: .leading, spacing: DS.Space.xs + 2) {
             HStack(spacing: DS.Space.xs) {
                 DSStatusBadge(level: insight.level)
-                Text("今日上行诊断详情")
+                Text("今日流量洞察")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -739,9 +933,14 @@ struct DSCenteredMirroredRateChart: View {
                         switch phase {
                         case .active(let loc):
                             let ratio = min(0.999, max(0.0, loc.x / max(1, plotW)))
-                            hoveredSlotIndex = min(slotList.count - 1, max(0, Int(ratio * Double(slotList.count))))
+                            let newIdx = min(slotList.count - 1, max(0, Int(ratio * Double(slotList.count))))
+                            if hoveredSlotIndex != newIdx {
+                                hoveredSlotIndex = newIdx
+                            }
                         case .ended:
-                            hoveredSlotIndex = nil
+                            if hoveredSlotIndex != nil {
+                                hoveredSlotIndex = nil
+                            }
                         }
                     }
 
@@ -966,38 +1165,56 @@ private struct DSInstantTooltipModifier: ViewModifier {
 
     @Environment(\.dsTooltipController) private var controller
     @Environment(\.dsTooltipSpaceName) private var spaceName
+    @State private var isHovered: Bool = false
     @State private var anchorRect: CGRect = .zero
 
     func body(content: Content) -> some View {
         content
-            .background(
-                GeometryReader { proxy in
-                    let rect = proxy.frame(in: .named(spaceName))
-                    Color.clear
-                        .onAppear {
-                            anchorRect = rect
-                        }
-                        .onChange(of: rect) { _, newRect in
-                            anchorRect = newRect
-                            controller?.updateAnchorIfActive(id: id, rect: newRect)
-                        }
+            .background {
+                if isHovered && !text.isEmpty {
+                    GeometryReader { proxy in
+                        let rect = proxy.frame(in: .named(spaceName))
+                        Color.clear
+                            .onAppear {
+                                anchorRect = rect
+                                controller?.setHovering(
+                                    true,
+                                    item: DSTooltipItem(
+                                        id: id,
+                                        text: text,
+                                        anchorRect: rect,
+                                        preferredEdge: preferredEdge
+                                    )
+                                )
+                            }
+                            .onChange(of: rect) { _, newRect in
+                                anchorRect = newRect
+                                controller?.updateAnchorIfActive(id: id, rect: newRect)
+                            }
+                    }
                 }
-            )
+            }
             .onHover { hovering in
-                controller?.setHovering(
-                    hovering,
-                    item: DSTooltipItem(
-                        id: id,
-                        text: text,
-                        anchorRect: anchorRect,
-                        preferredEdge: preferredEdge
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
+                if !hovering {
+                    controller?.setHovering(
+                        false,
+                        item: DSTooltipItem(
+                            id: id,
+                            text: text,
+                            anchorRect: anchorRect,
+                            preferredEdge: preferredEdge
+                        )
                     )
-                )
+                }
             }
             .onChange(of: text) { _, newText in
                 controller?.updateTextIfActive(id: id, text: newText)
             }
             .onDisappear {
+                isHovered = false
                 controller?.clearIfMatches(id: id)
             }
     }

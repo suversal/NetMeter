@@ -3,13 +3,68 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// 高频实时速率与瞬时会话独立可观察状态（单次采样合并为 1 次 objectWillChange，彻底隔离主窗口表格/图表免受每 1~2 秒全局广播重排）
+@MainActor
+final class LiveRateState: ObservableObject {
+    var totalUpRate: Double = 0
+    var totalDownRate: Double = 0
+    var wanUpRate: Double = 0
+    var wanDownRate: Double = 0
+    var lanUpRate: Double = 0
+    var lanDownRate: Double = 0
+    var rateHistory: [RatePoint] = []
+    var liveTopProcesses: [LiveProcessRateItem] = []
+    var sessionUpBytes: UInt64 = 0
+    var sessionDownBytes: UInt64 = 0
+
+    func applyTick(
+        totalUp: Double,
+        totalDown: Double,
+        wanUp: Double,
+        wanDown: Double,
+        lanUp: Double,
+        lanDown: Double,
+        history: [RatePoint],
+        topProcesses: [LiveProcessRateItem]?,
+        sessionUp: UInt64,
+        sessionDown: UInt64
+    ) {
+        objectWillChange.send()
+        totalUpRate = totalUp
+        totalDownRate = totalDown
+        wanUpRate = wanUp
+        wanDownRate = wanDown
+        lanUpRate = lanUp
+        lanDownRate = lanDown
+        rateHistory = history
+        if let topProcesses {
+            liveTopProcesses = topProcesses
+        }
+        sessionUpBytes = sessionUp
+        sessionDownBytes = sessionDown
+    }
+
+    func notifyManualMutation() {
+        objectWillChange.send()
+    }
+}
+
 /// UI 响应式状态中心（v3：统一管理网络位置过滤、A1 今日洞察、A2 事件徽标、A3 空闲状态、A4 去向徽标、A5 分类统计与 A10 快捷命令面板）
 @MainActor
 final class AppState: ObservableObject {
     let db: Database
     let collector: TrafficCollector
+    let live = LiveRateState()
     let diagnostics = NetworkDiagnosticsService()
-    private var diagnosticsCancellable: AnyCancellable? = nil
+    let speedTest = SpeedTestService()
+    let networkControl = NetworkControlService()
+    let toolbox = NetworkToolboxService()
+    let ipAudit = IPPrivacyAuditService()
+    let networkDoctor = NetworkDoctorService()
+    @Published var requestedToolboxTab: ToolboxPageView.ToolKind? = nil
+    private var geoBadgesCancellable: AnyCancellable? = nil
+    private var speedTestCancellable: AnyCancellable? = nil
+    private var deadProxyCancellable: AnyCancellable? = nil
 
     @Published var settings: AppSettingsData {
         didSet {
@@ -22,6 +77,12 @@ final class AppState: ObservableObject {
             refreshAggregatedStatsAsync()
             onMenuBarNeedsRefresh?()
             onHotKeySettingsChanged?()
+            if settings.showInDock != oldValue.showInDock {
+                NSApp.setActivationPolicy(settings.showInDock ? .regular : .accessory)
+                if settings.showInDock {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            }
             if settings.popoverTopCount != oldValue.popoverTopCount {
                 onPopoverSizeNeedsRefresh?()
             }
@@ -35,13 +96,16 @@ final class AppState: ObservableObject {
 
     var menuUpRate: Double = 0
     var menuDownRate: Double = 0
+    var menuWanUpRate: Double = 0
+    var menuRateHistory: [RatePoint] = []
     @Published var isUploadAlertActive: Bool = false
 
     var isPopoverVisible: Bool = false {
         didSet {
             diagnostics.setPopoverVisible(isPopoverVisible)
             if isPopoverVisible && !oldValue {
-                applyLatestSnapshotToPublishedUI()
+                applyLatestSnapshotToPublishedUI(forceDerivedRefresh: true)
+                networkControl.refreshAllAsync(preferredBSD: networkSummary.interfaceName)
             }
         }
     }
@@ -49,7 +113,8 @@ final class AppState: ObservableObject {
     var isDashboardVisible: Bool = false {
         didSet {
             if isDashboardVisible && !oldValue {
-                applyLatestSnapshotToPublishedUI()
+                applyLatestSnapshotToPublishedUI(forceDerivedRefresh: true)
+                networkControl.refreshAllAsync(preferredBSD: networkSummary.interfaceName)
                 collector.flushPendingAsync { [weak self] in
                     self?.refreshAggregatedStatsAsync()
                 }
@@ -57,14 +122,39 @@ final class AppState: ObservableObject {
         }
     }
 
-    // 实时速率与网络位置
-    @Published var totalUpRate: Double = 0
-    @Published var totalDownRate: Double = 0
-    @Published var wanUpRate: Double = 0
-    @Published var wanDownRate: Double = 0
-    @Published var lanUpRate: Double = 0
-    @Published var lanDownRate: Double = 0
-    @Published var rateHistory: [RatePoint] = []
+    // 实时速率透传访问器（底层存储于独立 LiveRateState，修改时不触发 AppState 全局重绘）
+    var totalUpRate: Double {
+        get { live.totalUpRate }
+        set { guard live.totalUpRate != newValue else { return }; live.notifyManualMutation(); live.totalUpRate = newValue }
+    }
+    var totalDownRate: Double {
+        get { live.totalDownRate }
+        set { guard live.totalDownRate != newValue else { return }; live.notifyManualMutation(); live.totalDownRate = newValue }
+    }
+    var wanUpRate: Double {
+        get { live.wanUpRate }
+        set { guard live.wanUpRate != newValue else { return }; live.notifyManualMutation(); live.wanUpRate = newValue }
+    }
+    var wanDownRate: Double {
+        get { live.wanDownRate }
+        set { guard live.wanDownRate != newValue else { return }; live.notifyManualMutation(); live.wanDownRate = newValue }
+    }
+    var lanUpRate: Double {
+        get { live.lanUpRate }
+        set { guard live.lanUpRate != newValue else { return }; live.notifyManualMutation(); live.lanUpRate = newValue }
+    }
+    var lanDownRate: Double {
+        get { live.lanDownRate }
+        set { guard live.lanDownRate != newValue else { return }; live.notifyManualMutation(); live.lanDownRate = newValue }
+    }
+    var rateHistory: [RatePoint] {
+        get { live.rateHistory }
+        set { live.notifyManualMutation(); live.rateHistory = newValue }
+    }
+    var liveTopProcesses: [LiveProcessRateItem] {
+        get { live.liveTopProcesses }
+        set { live.notifyManualMutation(); live.liveTopProcesses = newValue }
+    }
     @Published var isUserIdle: Bool = false
 
     @Published var networkSummary: NetworkSummary = .placeholder
@@ -82,7 +172,6 @@ final class AppState: ObservableObject {
     @Published var billingCycleBucket: TrafficBucket = TrafficBucket()
     @Published var topWanUploadApps: [AppUsageRow] = []
     @Published var topWanDownloadApps: [AppUsageRow] = []
-    @Published var liveTopProcesses: [LiveProcessRateItem] = []
     @Published var allTodayRealApps: [AppUsageRow] = []
     @Published var todayCategoryBreakdown: [(category: AppCategory, wanUp: UInt64)] = []
     @Published var todayProxyAttributions: [ProxyAttributionRow] = []
@@ -98,13 +187,16 @@ final class AppState: ObservableObject {
     @Published var activeConnections: [ActiveConnection] = []
     @Published var rdnsVersionTick: Int = 0
     @Published var dbFlushGeneration: Int = 0
+    @Published var geoBadgesVersionTick: Int = 0
 
     // 全局统一导航、工具栏与命令面板状态（B1 & A10）
     @Published var selectedDashboardSection: DashboardSection = .overview {
         didSet {
             guard selectedDashboardSection != oldValue else { return }
-            if (selectedDashboardSection == .connections || selectedDashboardSection == .apps),
-               let snap = latestSnapshot {
+            if selectedDashboardSection == .overview {
+                recomputeLiveDerivedPublishedState(updateLiveTopProcesses: false)
+            } else if (selectedDashboardSection == .connections || selectedDashboardSection == .apps),
+                      let snap = latestSnapshot {
                 activeConnections = Array(snap.activeConnections.prefix(250))
             }
         }
@@ -115,6 +207,25 @@ final class AppState: ObservableObject {
     @Published var isCommandPalettePresented: Bool = false
     @Published var focusedAppProcess: String? = nil
     @Published var dashboardWindowWidth: CGFloat = 1180
+    @Published var connectionsViewMode: ConnectionsViewMode = .activeSockets
+
+    // 手机热点防偷跑看门狗、单次连接会话记账与新外联标记
+    @Published var isHotspotActive: Bool = false
+    @Published var sessionStartedAt: Date = Date()
+    var sessionUpBytes: UInt64 {
+        get { live.sessionUpBytes }
+        set { guard live.sessionUpBytes != newValue else { return }; live.notifyManualMutation(); live.sessionUpBytes = newValue }
+    }
+    var sessionDownBytes: UInt64 {
+        get { live.sessionDownBytes }
+        set { guard live.sessionDownBytes != newValue else { return }; live.notifyManualMutation(); live.sessionDownBytes = newValue }
+    }
+    @Published var hotspotHogCandidate: LiveProcessRateItem? = nil
+    @Published var firstSeenUploadAppNames: Set<String> = []
+
+    private var sessionLocationId: String = ""
+    private var sessionBaselineUp: UInt64? = nil
+    private var sessionBaselineDown: UInt64? = nil
 
     var onMenuBarNeedsRefresh: (() -> Void)?
     var onPopoverSizeNeedsRefresh: (() -> Void)?
@@ -134,6 +245,9 @@ final class AppState: ObservableObject {
     private var lastDBRefreshDayKey: String = ""
     private var lastDerivedPendingToday = TrafficBucket()
     private var lastDerivedOngoingEvent: UploadEventRecord? = nil
+    private var lastDerivedRefreshTimestamp: TimeInterval = 0
+    private var pendingSessionUpBytes: UInt64 = 0
+    private var pendingSessionDownBytes: UInt64 = 0
 
     init(db: Database) {
         let loadedSettings = db.loadSettings()
@@ -145,9 +259,24 @@ final class AppState: ObservableObject {
         self.sinceDate = initialBaseline.since
         self.collector = TrafficCollector(db: db, initialSettings: loadedSettings)
         self.diagnostics.configure(preset: loadedSettings.pingPreset, customHost: loadedSettings.customPingHost)
-        self.diagnosticsCancellable = self.diagnostics.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+        self.geoBadgesCancellable = self.diagnostics.$remoteGeoBadges
+            .dropFirst()
+            .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.isDashboardVisible,
+                      (self.selectedDashboardSection == .destinations || self.selectedDashboardSection == .connections) else { return }
+                self.geoBadgesVersionTick &+= 1
+            }
+        self.speedTestCancellable = self.speedTest.objectWillChange.sink { [weak self] _ in
+            guard let self, self.isDashboardVisible && self.selectedDashboardSection == .overview else { return }
+            self.objectWillChange.send()
         }
+        self.deadProxyCancellable = self.networkControl.$deadProxyAlert
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, self.isDashboardVisible else { return }
+                self.objectWillChange.send()
+            }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let info = NetworkInfoReader.current()
@@ -179,6 +308,7 @@ final class AppState: ObservableObject {
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             self?.diagnostics.refreshNetworkAndIPs(force: false)
+            self?.networkControl.refreshAllAsync()
         }
     }
 
@@ -253,6 +383,10 @@ final class AppState: ObservableObject {
         diagnostics.updateDiscoveredProxyPorts(snap.discoveredProxyPorts)
         diagnostics.notifyLocalIPMaybeChanged(snap.networkSummary.localIP)
 
+        menuWanUpRate = snap.wanUpRate
+        if settings.menuBarMode == .graphAndDualLine {
+            menuRateHistory = snap.rateHistory
+        }
         switch settings.rateScope {
         case .totalInterface:
             menuUpRate = snap.totalUpRate
@@ -271,27 +405,35 @@ final class AppState: ObservableObject {
         let pendToday = filteredPendingBucket(from: snap)
         let liveToday = mergedBucket(base: dbTodayBase, pending: pendToday)
         let liveCycle = mergedBucket(base: dbCycleBase, pending: pendToday)
+        updateSessionAndHotspotState(from: snap)
         onAlertCheckRequested?(snap.wanUpRate, liveToday, liveCycle)
 
         if isPopoverVisible || isDashboardVisible {
-            applySnapshotToPublishedProperties(snap)
+            applySnapshotToPublishedProperties(snap, forceDerivedRefresh: didFlush)
         }
     }
 
-    func applyLatestSnapshotToPublishedUI() {
+    func applyLatestSnapshotToPublishedUI(forceDerivedRefresh: Bool = false) {
         if let snap = latestSnapshot {
-            applySnapshotToPublishedProperties(snap)
+            applySnapshotToPublishedProperties(snap, forceDerivedRefresh: forceDerivedRefresh)
         }
     }
 
-    private func applySnapshotToPublishedProperties(_ snap: CollectorLiveSnapshot) {
-        if totalUpRate != snap.totalUpRate { totalUpRate = snap.totalUpRate }
-        if totalDownRate != snap.totalDownRate { totalDownRate = snap.totalDownRate }
-        if wanUpRate != snap.wanUpRate { wanUpRate = snap.wanUpRate }
-        if wanDownRate != snap.wanDownRate { wanDownRate = snap.wanDownRate }
-        if lanUpRate != snap.lanUpRate { lanUpRate = snap.lanUpRate }
-        if lanDownRate != snap.lanDownRate { lanDownRate = snap.lanDownRate }
-        rateHistory = snap.rateHistory
+    private func applySnapshotToPublishedProperties(_ snap: CollectorLiveSnapshot, forceDerivedRefresh: Bool = false) {
+        let topProcs = isPopoverVisible ? buildLiveTopProcesses(from: snap) : nil
+        live.applyTick(
+            totalUp: snap.totalUpRate,
+            totalDown: snap.totalDownRate,
+            wanUp: snap.wanUpRate,
+            wanDown: snap.wanDownRate,
+            lanUp: snap.lanUpRate,
+            lanDown: snap.lanDownRate,
+            history: snap.rateHistory,
+            topProcesses: topProcs,
+            sessionUp: pendingSessionUpBytes,
+            sessionDown: pendingSessionDownBytes
+        )
+
         if isUserIdle != snap.isUserIdle { isUserIdle = snap.isUserIdle }
         if activeLocation != snap.activeLocation { activeLocation = snap.activeLocation }
         if networkSummary != snap.networkSummary { networkSummary = snap.networkSummary }
@@ -307,16 +449,27 @@ final class AppState: ObservableObject {
         if activeConnectionsCount != snap.activeConnections.count {
             activeConnectionsCount = snap.activeConnections.count
         }
-        if selectedDashboardSection == .connections || selectedDashboardSection == .apps || activeConnections.isEmpty {
-            activeConnections = Array(snap.activeConnections.prefix(250))
+        if (selectedDashboardSection == .connections && isDashboardVisible) || activeConnections.isEmpty {
+            let capped = Array(snap.activeConnections.prefix(250))
+            if activeConnections != capped {
+                activeConnections = capped
+            }
         }
-        liveTopProcesses = buildLiveTopProcesses(from: snap)
 
+        let needsDerivedForVisibleUI = isPopoverVisible || (isDashboardVisible && selectedDashboardSection == .overview)
+        let nowTs = snap.timestamp.timeIntervalSince1970
         let curPend = filteredPendingBucket(from: snap)
-        if curPend != lastDerivedPendingToday || snap.ongoingEvent != lastDerivedOngoingEvent || allTodayRealApps.isEmpty {
+        let eventChanged = snap.ongoingEvent != lastDerivedOngoingEvent
+        let shouldRecomputeDerived = forceDerivedRefresh
+            || eventChanged
+            || allTodayRealApps.isEmpty
+            || (needsDerivedForVisibleUI && curPend != lastDerivedPendingToday && (nowTs - lastDerivedRefreshTimestamp >= 6.0))
+
+        if shouldRecomputeDerived {
             lastDerivedPendingToday = curPend
             lastDerivedOngoingEvent = snap.ongoingEvent
-            recomputeLiveDerivedPublishedState()
+            lastDerivedRefreshTimestamp = nowTs
+            recomputeLiveDerivedPublishedState(updateLiveTopProcesses: false)
         }
     }
 
@@ -401,7 +554,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func recomputeLiveDerivedPublishedState() {
+    private func recomputeLiveDerivedPublishedState(updateLiveTopProcesses: Bool = true) {
         let pendToday = filteredPendingBucket(from: latestSnapshot)
         let pendProcs = filteredPendingProcs(from: latestSnapshot)
         let pendAttrs = filteredPendingProxyAttrs(from: latestSnapshot)
@@ -413,21 +566,17 @@ final class AppState: ObservableObject {
         let liveAttrs = mergedProxyAttributions(base: dbTodayProxyAttrBase, pending: pendAttrs)
         todayProxyAttributions = liveAttrs
 
-        let realRankedApps = buildRealAppUploadRanking(
+        let ranked = buildRealAppRankings(
             baseProcs: dbTodayProcsBase,
             pendingProcs: pendProcs,
             proxyAttrs: liveAttrs
         )
+        let realRankedApps = ranked.byUpload
         allTodayRealApps = realRankedApps
         topWanUploadApps = Array(realRankedApps.prefix(20))
+        topWanDownloadApps = Array(ranked.byDownload.prefix(20))
 
-        let realDownRankedApps = buildRealAppDownloadRanking(
-            baseProcs: dbTodayProcsBase,
-            pendingProcs: pendProcs,
-            proxyAttrs: liveAttrs
-        )
-        topWanDownloadApps = Array(realDownRankedApps.prefix(20))
-        if let snap = latestSnapshot {
+        if updateLiveTopProcesses, let snap = latestSnapshot {
             liveTopProcesses = buildLiveTopProcesses(from: snap)
         }
 
@@ -443,6 +592,19 @@ final class AppState: ObservableObject {
             catMap[cat, default: 0] &+= app.wanUp
         }
         todayCategoryBreakdown = catMap.map { ($0.key, $0.value) }.sorted { $0.wanUp > $1.wanUp }
+
+        // 标记近 7 日未出现过、今日首次产生 ≥ 1 MB 公网上传的新冒头应用（需至少有 1 天历史基线，避免首装满屏全标）
+        if dbPrior7DaysActive >= 1 && !dbPrior7DaysUploadNames.isEmpty {
+            var newlySeen: Set<String> = []
+            for app in realRankedApps where app.wanUp >= 1_000_000 {
+                if !dbPrior7DaysUploadNames.contains(app.displayName) && !dbPrior7DaysUploadNames.contains(app.process) {
+                    newlySeen.insert(app.displayName)
+                }
+            }
+            firstSeenUploadAppNames = newlySeen
+        } else {
+            firstSeenUploadAppNames = []
+        }
 
         // A1 评估今日洞察结论
         dailyInsight = InsightsEngine.evaluate(
@@ -507,12 +669,13 @@ final class AppState: ObservableObject {
         return map.values.sorted { $0.estWanUp > $1.estWanUp }
     }
 
-    private func buildRealAppUploadRanking(
+    private func buildRealAppRankings(
         baseProcs: [AppUsageRow],
         pendingProcs: [String: Database.ProcessDeltaRecord],
         proxyAttrs: [ProxyAttributionRow]
-    ) -> [AppUsageRow] {
+    ) -> (byUpload: [AppUsageRow], byDownload: [AppUsageRow]) {
         var rawByKey: [String: AppUsageRow] = [:]
+        rawByKey.reserveCapacity(baseProcs.count + pendingProcs.count)
         for r in baseProcs {
             let key = ProxyDetector.isProxyCore(r.process) ? "proxy::\(r.process)" : "app::\(r.displayName)"
             if var cur = rawByKey[key] {
@@ -555,135 +718,43 @@ final class AppState: ObservableObject {
             }
         }
 
-        var displayMap: [String: AppUsageRow] = [:]
-        for (_, row) in rawByKey where !ProxyDetector.isProxyCore(row.process) {
-            displayMap[row.displayName] = row
-        }
-
-        var attributedSumByProxy: [String: UInt64] = [:]
-        for attr in proxyAttrs {
-            attributedSumByProxy[attr.proxyProcess, default: 0] &+= attr.estWanUp
-            guard attr.appProcess != "__proxy_direct__", attr.estWanUp > 0 else { continue }
-
-            if var existing = displayMap[attr.displayName] {
-                existing.wanUp &+= attr.estWanUp
-                existing.wanDown &+= attr.estWanDown
-                existing.idleWanUp &+= attr.estIdleWanUp
-                existing.isProxiedEstimate = true
-                if existing.bundleId.isEmpty && !attr.bundleId.isEmpty { existing.bundleId = attr.bundleId }
-                if existing.path.isEmpty && !attr.path.isEmpty { existing.path = attr.path }
-                displayMap[attr.displayName] = existing
+        var sharedAppsMap: [String: AppUsageRow] = [:]
+        sharedAppsMap.reserveCapacity(rawByKey.count)
+        var proxyCores: [AppUsageRow] = []
+        for (_, row) in rawByKey {
+            if ProxyDetector.isProxyCore(row.process) {
+                proxyCores.append(row)
             } else {
-                let cat = AppCategoryCatalog.classify(process: attr.appProcess, displayName: attr.displayName, bundleId: attr.bundleId, overrides: settings.appCategoryOverrides)
-                displayMap[attr.displayName] = AppUsageRow(
-                    process: attr.appProcess,
-                    displayName: attr.displayName,
-                    bundleId: attr.bundleId,
-                    path: attr.path,
-                    category: cat,
-                    wanUp: attr.estWanUp,
-                    wanDown: attr.estWanDown,
-                    lanUp: 0,
-                    lanDown: 0,
-                    idleWanUp: attr.estIdleWanUp,
-                    isProxiedEstimate: true
-                )
+                sharedAppsMap[row.displayName] = row
             }
         }
 
-        for (_, proxyRow) in rawByKey where ProxyDetector.isProxyCore(proxyRow.process) && proxyRow.wanUp > 0 {
-            let proc = proxyRow.process
-            let selfDirectUp = proxyAttrs
-                .filter { $0.proxyProcess == proc && $0.appProcess == "__proxy_direct__" }
-                .reduce(UInt64(0)) { $0 &+ $1.estWanUp }
-            let realClientAttrUp = (attributedSumByProxy[proc] ?? 0) > selfDirectUp
-                ? ((attributedSumByProxy[proc] ?? 0) - selfDirectUp)
-                : 0
-            let residualUp = proxyRow.wanUp > realClientAttrUp ? (proxyRow.wanUp - realClientAttrUp) : 0
-            if residualUp > 0 {
-                var r = proxyRow
-                r.wanUp = residualUp
-                if realClientAttrUp > 0 {
-                    r.displayName = "\(proxyRow.displayName)（未归因/自身）"
-                }
-                displayMap["proxy_res::\(proc)"] = r
-            }
-        }
-
-        return displayMap.values
-            .filter { $0.wanUp > 0 }
-            .sorted { $0.wanUp > $1.wanUp }
-    }
-
-    private func buildRealAppDownloadRanking(
-        baseProcs: [AppUsageRow],
-        pendingProcs: [String: Database.ProcessDeltaRecord],
-        proxyAttrs: [ProxyAttributionRow]
-    ) -> [AppUsageRow] {
-        var rawByKey: [String: AppUsageRow] = [:]
-        for r in baseProcs {
-            let key = ProxyDetector.isProxyCore(r.process) ? "proxy::\(r.process)" : "app::\(r.displayName)"
-            if var cur = rawByKey[key] {
-                cur.wanUp &+= r.wanUp
-                cur.wanDown &+= r.wanDown
-                cur.lanUp &+= r.lanUp
-                cur.lanDown &+= r.lanDown
-                cur.idleWanUp &+= r.idleWanUp
-                rawByKey[key] = cur
-            } else {
-                rawByKey[key] = r
-            }
-        }
-        for (proc, rec) in pendingProcs {
-            let disp = AppResolver.shared.displayName(for: proc, bundleId: rec.bundleId, path: rec.path)
-            let key = ProxyDetector.isProxyCore(proc) ? "proxy::\(proc)" : "app::\(disp)"
-            if var cur = rawByKey[key] {
-                cur.wanUp &+= rec.wanUp
-                cur.wanDown &+= rec.wanDown
-                cur.lanUp &+= rec.lanUp
-                cur.lanDown &+= rec.lanDown
-                cur.idleWanUp &+= rec.idleWanUp
-                if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
-                if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
-                rawByKey[key] = cur
-            } else {
-                let cat = AppCategoryCatalog.classify(process: proc, displayName: disp, bundleId: rec.bundleId, overrides: settings.appCategoryOverrides)
-                rawByKey[key] = AppUsageRow(
-                    process: proc,
-                    displayName: disp,
-                    bundleId: rec.bundleId,
-                    path: rec.path,
-                    category: cat,
-                    wanUp: rec.wanUp,
-                    wanDown: rec.wanDown,
-                    lanUp: rec.lanUp,
-                    lanDown: rec.lanDown,
-                    idleWanUp: rec.idleWanUp
-                )
-            }
-        }
-
-        var displayMap: [String: AppUsageRow] = [:]
-        for (_, row) in rawByKey where !ProxyDetector.isProxyCore(row.process) {
-            displayMap[row.displayName] = row
-        }
-
+        var attributedUpSumByProxy: [String: UInt64] = [:]
         var attributedDownSumByProxy: [String: UInt64] = [:]
-        for attr in proxyAttrs {
-            attributedDownSumByProxy[attr.proxyProcess, default: 0] &+= attr.estWanDown
-            guard attr.appProcess != "__proxy_direct__", attr.estWanDown > 0 else { continue }
+        var selfDirectUpByProxy: [String: UInt64] = [:]
+        var selfDirectDownByProxy: [String: UInt64] = [:]
 
-            if var existing = displayMap[attr.displayName] {
+        for attr in proxyAttrs {
+            attributedUpSumByProxy[attr.proxyProcess, default: 0] &+= attr.estWanUp
+            attributedDownSumByProxy[attr.proxyProcess, default: 0] &+= attr.estWanDown
+            if attr.appProcess == "__proxy_direct__" {
+                selfDirectUpByProxy[attr.proxyProcess, default: 0] &+= attr.estWanUp
+                selfDirectDownByProxy[attr.proxyProcess, default: 0] &+= attr.estWanDown
+                continue
+            }
+            guard attr.estWanUp > 0 || attr.estWanDown > 0 else { continue }
+
+            if var existing = sharedAppsMap[attr.displayName] {
                 existing.wanUp &+= attr.estWanUp
                 existing.wanDown &+= attr.estWanDown
                 existing.idleWanUp &+= attr.estIdleWanUp
                 existing.isProxiedEstimate = true
                 if existing.bundleId.isEmpty && !attr.bundleId.isEmpty { existing.bundleId = attr.bundleId }
                 if existing.path.isEmpty && !attr.path.isEmpty { existing.path = attr.path }
-                displayMap[attr.displayName] = existing
+                sharedAppsMap[attr.displayName] = existing
             } else {
                 let cat = AppCategoryCatalog.classify(process: attr.appProcess, displayName: attr.displayName, bundleId: attr.bundleId, overrides: settings.appCategoryOverrides)
-                displayMap[attr.displayName] = AppUsageRow(
+                sharedAppsMap[attr.displayName] = AppUsageRow(
                     process: attr.appProcess,
                     displayName: attr.displayName,
                     bundleId: attr.bundleId,
@@ -699,28 +770,44 @@ final class AppState: ObservableObject {
             }
         }
 
-        for (_, proxyRow) in rawByKey where ProxyDetector.isProxyCore(proxyRow.process) && proxyRow.wanDown > 0 {
+        var uploadList = sharedAppsMap.values.filter { $0.wanUp > 0 }
+        var downloadList = sharedAppsMap.values.filter { $0.wanDown > 0 }
+
+        for proxyRow in proxyCores {
             let proc = proxyRow.process
-            let selfDirectDown = proxyAttrs
-                .filter { $0.proxyProcess == proc && $0.appProcess == "__proxy_direct__" }
-                .reduce(UInt64(0)) { $0 &+ $1.estWanDown }
-            let realClientAttrDown = (attributedDownSumByProxy[proc] ?? 0) > selfDirectDown
-                ? ((attributedDownSumByProxy[proc] ?? 0) - selfDirectDown)
-                : 0
-            let residualDown = proxyRow.wanDown > realClientAttrDown ? (proxyRow.wanDown - realClientAttrDown) : 0
-            if residualDown > 0 {
-                var r = proxyRow
-                r.wanDown = residualDown
-                if realClientAttrDown > 0 {
-                    r.displayName = "\(proxyRow.displayName)（未归因/自身）"
+            if proxyRow.wanUp > 0 {
+                let selfDirectUp = selfDirectUpByProxy[proc] ?? 0
+                let totalAttrUp = attributedUpSumByProxy[proc] ?? 0
+                let realClientAttrUp = totalAttrUp > selfDirectUp ? (totalAttrUp - selfDirectUp) : 0
+                let residualUp = proxyRow.wanUp > realClientAttrUp ? (proxyRow.wanUp - realClientAttrUp) : 0
+                if residualUp > 0 {
+                    var r = proxyRow
+                    r.wanUp = residualUp
+                    if realClientAttrUp > 0 {
+                        r.displayName = "\(proxyRow.displayName)（代理自身）"
+                    }
+                    uploadList.append(r)
                 }
-                displayMap["proxy_down_res::\(proc)"] = r
+            }
+            if proxyRow.wanDown > 0 {
+                let selfDirectDown = selfDirectDownByProxy[proc] ?? 0
+                let totalAttrDown = attributedDownSumByProxy[proc] ?? 0
+                let realClientAttrDown = totalAttrDown > selfDirectDown ? (totalAttrDown - selfDirectDown) : 0
+                let residualDown = proxyRow.wanDown > realClientAttrDown ? (proxyRow.wanDown - realClientAttrDown) : 0
+                if residualDown > 0 {
+                    var r = proxyRow
+                    r.wanDown = residualDown
+                    if realClientAttrDown > 0 {
+                        r.displayName = "\(proxyRow.displayName)（代理自身）"
+                    }
+                    downloadList.append(r)
+                }
             }
         }
 
-        return displayMap.values
-            .filter { $0.wanDown > 0 }
-            .sorted { $0.wanDown > $1.wanDown }
+        uploadList.sort { $0.wanUp > $1.wanUp }
+        downloadList.sort { $0.wanDown > $1.wanDown }
+        return (uploadList, downloadList)
     }
 
     private func buildLiveTopProcesses(from snap: CollectorLiveSnapshot) -> [LiveProcessRateItem] {
@@ -774,7 +861,7 @@ final class AppState: ObservableObject {
         let remUp = max(0, proxyCoreUp - proxiedUpSum)
         let remDown = max(0, proxyCoreDown - proxiedDownSum)
         if (remUp > 10 || remDown > 10), let pc = sampleProxyConn {
-            let disp = proxiedUpSum + proxiedDownSum > 10 ? "\(pc.displayName)（自身）" : pc.displayName
+            let disp = proxiedUpSum + proxiedDownSum > 10 ? "\(pc.displayName)（代理自身）" : pc.displayName
             byDisplay["proxy::\(pc.process)"] = LiveProcessRateItem(
                 process: pc.process,
                 displayName: disp,
@@ -848,5 +935,102 @@ final class AppState: ObservableObject {
             focusedAppProcess = focusProcess
         }
         onOpenDashboardRequested?(section, focusProcess)
+    }
+
+    // MARK: - 单次网络连接会话流量计 & 手机热点防偷跑辅助
+
+    private static func sumCumulative64(_ map: [String: IfStat]) -> (up: UInt64, down: UInt64) {
+        var u: UInt64 = 0
+        var d: UInt64 = 0
+        for (iface, st) in map where Counters.isCounted(iface) {
+            u &+= st.obytes
+            d &+= st.ibytes
+        }
+        return (u, d)
+    }
+
+    private func updateSessionAndHotspotState(from snap: CollectorLiveSnapshot) {
+        let loc = snap.activeLocation
+        let net = snap.networkSummary
+        let hotspotDetected = loc.name.contains("热点")
+            || loc.ssid.localizedCaseInsensitiveContains("iphone")
+            || loc.ssid.localizedCaseInsensitiveContains("android")
+            || loc.ssid.localizedCaseInsensitiveContains("hotspot")
+            || net.localIP.hasPrefix("172.20.10.")
+            || net.interfaceName.hasPrefix("pdp_ip")
+
+        if isHotspotActive != hotspotDetected {
+            isHotspotActive = hotspotDetected
+        }
+
+        let cum = Self.sumCumulative64(snap.cumulative64)
+        if loc.locationId != "loc_offline" && loc.locationId != sessionLocationId {
+            sessionLocationId = loc.locationId
+            sessionStartedAt = snap.timestamp
+            sessionBaselineUp = cum.up
+            sessionBaselineDown = cum.down
+            pendingSessionUpBytes = 0
+            pendingSessionDownBytes = 0
+            networkControl.handleActiveNetworkContext(ssid: loc.ssid, isHotspot: hotspotDetected)
+        } else if let bUp = sessionBaselineUp, let bDown = sessionBaselineDown {
+            pendingSessionUpBytes = cum.up >= bUp ? (cum.up - bUp) : 0
+            pendingSessionDownBytes = cum.down >= bDown ? (cum.down - bDown) : 0
+        } else {
+            sessionBaselineUp = cum.up
+            sessionBaselineDown = cum.down
+        }
+
+        if hotspotDetected {
+            let candidates = buildLiveTopProcesses(from: snap).filter { item in
+                guard item.totalRate >= 250_000 else { return false }
+                if item.process == "NetMeter" || ProxyDetector.isProxyCore(item.process) { return false }
+                let cat = AppCategoryCatalog.classify(
+                    process: item.process,
+                    displayName: item.displayName,
+                    bundleId: item.bundleId,
+                    overrides: settings.appCategoryOverrides
+                )
+                // 云同步、系统更新/守护进程满 250 KB/s 即预警；普通应用满 800 KB/s 提示
+                if cat == .cloudSync || cat == .systemService || item.process == "softwareupdated" {
+                    return true
+                }
+                return item.totalRate >= 800_000
+            }
+            if hotspotHogCandidate != candidates.first {
+                hotspotHogCandidate = candidates.first
+            }
+        } else if hotspotHogCandidate != nil {
+            hotspotHogCandidate = nil
+        }
+    }
+
+    func resetCurrentSessionMeter() {
+        if let snap = latestSnapshot {
+            let cum = Self.sumCumulative64(snap.cumulative64)
+            sessionBaselineUp = cum.up
+            sessionBaselineDown = cum.down
+        }
+        sessionStartedAt = Date()
+        pendingSessionUpBytes = 0
+        pendingSessionDownBytes = 0
+        sessionUpBytes = 0
+        sessionDownBytes = 0
+    }
+
+    @discardableResult
+    func quitProcessGracefully(_ item: LiveProcessRateItem) -> Bool {
+        if !item.bundleId.isEmpty {
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: item.bundleId)
+            var terminatedAny = false
+            for app in running where app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                if app.terminate() { terminatedAny = true }
+            }
+            if terminatedAny { return true }
+        }
+        if let conn = latestSnapshot?.activeConnections.first(where: { $0.process == item.process || $0.displayName == item.displayName }),
+           let pid = conn.pid, pid > 1 {
+            return ListeningPortsScanner.terminateProcess(pid: pid, force: false)
+        }
+        return false
     }
 }

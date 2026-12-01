@@ -71,13 +71,31 @@ struct NetworkInterfaceDetail: Equatable, Sendable {
     var wifiDetail: WiFiRadioDetail? = nil
 }
 
+struct LinkHopMetric: Equatable, Sendable {
+    var title: String
+    var detail: String
+    var latencyMs: Double? = nil
+    var level: InsightLevel
+}
+
+struct SegmentedLinkHealth: Equatable, Sendable {
+    var score: Int = 100
+    var overallLevel: InsightLevel = .normal
+    var summaryLabel: String = "正在检测网络质量…"
+    var physicalHop: LinkHopMetric = LinkHopMetric(title: "本地连接", detail: "检测中", level: .normal)
+    var gatewayHop: LinkHopMetric = LinkHopMetric(title: "路由器", detail: "—", level: .normal)
+    var internetHop: LinkHopMetric = LinkHopMetric(title: "互联网", detail: "—", level: .normal)
+    var dnsHop: LinkHopMetric = LinkHopMetric(title: "DNS 解析", detail: "—", level: .normal)
+    var captivePortalDetected: Bool = false
+}
+
 struct LocalInterfaceAddress: Identifiable, Equatable, Sendable {
     var id: String { "\(bsdName)|\(address)" }
     let bsdName: String             // 如 "en0", "en1"
     let interfaceLabel: String      // 如 "有线 en0", "Wi‑Fi en1"
     let address: String             // 完整 IPv4 或 IPv6
     let isIPv6: Bool
-    let kindBadge: String           // 如 "内网 IPv4", "电信公网 IPv6", "内网 ULA"
+    let kindBadge: String           // 如 "内网 IPv4", "电信公网 IPv6", "内网 IPv6"
     let flag: String                // 公网 IPv6 时带 "🇨🇳" 等
     let isPublic: Bool
 }
@@ -91,6 +109,9 @@ private actor GeoIPMemoryCache {
     }
 
     func set(_ ip: String, badge: GeoIPBadge) {
+        if cache.count >= 1024 {
+            cache.removeAll(keepingCapacity: true)
+        }
         cache[ip] = badge
     }
 }
@@ -142,11 +163,21 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published var pingTimedOut: Bool = false
     @Published var pingHistoryMs: [Double?] = Array(repeating: nil, count: 12)
     @Published var activePingDisplayTarget: String = "网关"
+    @Published var jitterMs: Double? = nil
+    @Published var packetLossPercent: Double = 0
+    @Published var linkHealth: SegmentedLinkHealth = SegmentedLinkHealth()
+    @Published var remoteGeoBadges: [String: GeoIPBadge] = [:]
 
     private let workerQueue = DispatchQueue(label: "com.local.netmeter.diagnostics", qos: .utility)
     private var pingTimer: DispatchSourceTimer? = nil
     private var isPopoverOpen: Bool = false
     private var isPinging: Bool = false
+    private var isProbingLinkHealth: Bool = false
+    private var pingTickCounter: Int = 0
+    private var recordedPingSamples: [Double?] = []
+    private var lastCaptiveCheckIP: String = ""
+    private var cachedCaptivePortalDetected: Bool = false
+    private var inFlightGeoKeys: Set<String> = []
     private var lastKnownLocalIP: String = ""
     private var hasFetchedInitialIPs: Bool = false
     private var extraHintProxyPorts: [Int] = []
@@ -159,11 +190,16 @@ final class NetworkDiagnosticsService: ObservableObject {
         currentPreset = preset
         currentCustomHost = customHost.trimmingCharacters(in: .whitespacesAndNewlines)
         updateActivePingDisplayTarget()
-        if changed && isPopoverOpen {
-            pingHistoryMs = Array(repeating: nil, count: 12)
-            latestPingMs = nil
-            pingTimedOut = false
-            triggerSinglePing()
+        if changed {
+            recordedPingSamples.removeAll()
+            jitterMs = nil
+            packetLossPercent = 0
+            if isPopoverOpen {
+                pingHistoryMs = Array(repeating: nil, count: 12)
+                latestPingMs = nil
+                pingTimedOut = false
+                triggerSinglePing()
+            }
         }
     }
 
@@ -208,6 +244,26 @@ final class NetworkDiagnosticsService: ObservableObject {
         if ethernetDetail != snap.ethernetDetail { ethernetDetail = snap.ethernetDetail }
         if activeTunnels != snap.tunnels { activeTunnels = snap.tunnels }
         updateActivePingDisplayTarget()
+    }
+
+    /// 供主窗口「IP 体检」直接打开时调用：确保本机网卡快照与物理直连/代理公网 IP 已完成首轮探测，避免直连出口显示「待检测」
+    func ensurePublicIPsReady() async {
+        if localAddresses.isEmpty {
+            let snap = await Task.detached(priority: .userInitiated) {
+                Self.readHardwareAndAddressesSync()
+            }.value
+            applyHardwareSnapshot(snap)
+        }
+        if !directPublicIP.contains(".") && !isRefreshingIPs {
+            refreshNetworkAndIPs(force: false)
+        }
+        // 等待正在进行的公网 IP 探测收敛（上限 4.2 秒，不阻塞后续超时降级）
+        for _ in 0..<28 {
+            if !isRefreshingIPs && (directPublicIP.contains(".") || directPublicIP == "获取失败") {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
     }
 
     func refreshNetworkAndIPs(force: Bool) {
@@ -318,14 +374,20 @@ final class NetworkDiagnosticsService: ObservableObject {
 
     private func startPingTimer() {
         stopPingTimer()
+        pingTickCounter = 0
         triggerSinglePing()
+        refreshLinkHealthAsync()
         let timer = DispatchSource.makeTimerSource(queue: workerQueue)
         timer.schedule(deadline: .now() + .milliseconds(2500), repeating: .milliseconds(2500), leeway: .milliseconds(200))
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isPopoverOpen else { return }
+                self.pingTickCounter &+= 1
                 self.refreshHardwareStatusAsync()
                 self.triggerSinglePing()
+                if self.pingTickCounter % 2 == 0 {
+                    self.refreshLinkHealthAsync()
+                }
             }
         }
         timer.resume()
@@ -360,15 +422,48 @@ final class NetworkDiagnosticsService: ObservableObject {
                     hist.removeFirst(hist.count - 12)
                 }
                 self.pingHistoryMs = hist
+
+                self.recordedPingSamples.append(ms)
+                if self.recordedPingSamples.count > 24 {
+                    self.recordedPingSamples.removeFirst(self.recordedPingSamples.count - 24)
+                }
+                self.recomputeJitterAndLoss()
             }
         }
     }
 
-    private nonisolated static func runSinglePingSync(host: String) -> Double? {
+    private func recomputeJitterAndLoss() {
+        let total = recordedPingSamples.count
+        guard total > 0 else {
+            packetLossPercent = 0
+            jitterMs = nil
+            return
+        }
+        let failed = recordedPingSamples.filter { $0 == nil }.count
+        packetLossPercent = Double(failed) / Double(total) * 100.0
+
+        let valid = recordedPingSamples.compactMap { $0 }
+        if valid.count >= 2 {
+            var diffSum: Double = 0
+            for i in 1..<valid.count {
+                diffSum += abs(valid[i] - valid[i - 1])
+            }
+            jitterMs = diffSum / Double(valid.count - 1)
+        } else {
+            jitterMs = nil
+        }
+    }
+
+    private nonisolated static func runSinglePingSync(host: String, boundInterface: String? = nil, waitMs: Int = 1000) -> Double? {
+        var args = ["-n", "-c", "1", "-W", "\(waitMs)"]
+        if let bsd = boundInterface, !bsd.isEmpty {
+            args += ["-b", bsd]
+        }
+        args.append(host)
         guard let out = SafeProcessRunner.run(
             executable: "/sbin/ping",
-            arguments: ["-n", "-c", "1", "-W", "1000", host],
-            timeout: 1.6
+            arguments: args,
+            timeout: Double(waitMs) / 1000.0 + 0.6
         ), !out.timedOut, out.status == 0,
         let text = String(data: out.stdout, encoding: .utf8) else {
             return nil
@@ -1408,6 +1503,482 @@ final class NetworkDiagnosticsService: ObservableObject {
         var len = socklen_t(MemoryLayout<Int32>.size)
         getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
         return soError == 0
+    }
+
+    // MARK: - 4-Hop Segmented Link Health (Physical -> Gateway -> Internet -> DNS + Captive Portal)
+
+    func refreshLinkHealthAsync() {
+        guard !isProbingLinkHealth else { return }
+        isProbingLinkHealth = true
+
+        let hw = hardwareStatus
+        let wDetail = wifiDetail
+        let eDetail = ethernetDetail
+        let curJitter = jitterMs
+        let curLoss = packetLossPercent
+        let localIP = eDetail.isConnected ? eDetail.ipv4Address : wDetail.ipv4Address
+        let needCaptiveCheck = !localIP.isEmpty && localIP != lastCaptiveCheckIP
+        let prevCaptive = cachedCaptivePortalDetected
+
+        workerQueue.async { [weak self] in
+            let health = Self.probeSegmentedLinkHealthSync(
+                hw: hw,
+                wifi: wDetail,
+                ethernet: eDetail,
+                jitterMs: curJitter,
+                lossPct: curLoss,
+                checkCaptive: needCaptiveCheck,
+                previousCaptive: prevCaptive
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isProbingLinkHealth = false
+                if needCaptiveCheck {
+                    self.lastCaptiveCheckIP = localIP
+                    self.cachedCaptivePortalDetected = health.captivePortalDetected
+                }
+                if self.linkHealth != health {
+                    self.linkHealth = health
+                }
+            }
+        }
+    }
+
+    private nonisolated static func probeSegmentedLinkHealthSync(
+        hw: InterfaceHardwareStatus,
+        wifi: NetworkInterfaceDetail,
+        ethernet: NetworkInterfaceDetail,
+        jitterMs: Double?,
+        lossPct: Double,
+        checkCaptive: Bool,
+        previousCaptive: Bool
+    ) -> SegmentedLinkHealth {
+        var score = 100
+
+        // 1. 本地连接跳
+        let primaryBSD: String
+        let physHop: LinkHopMetric
+        if ethernet.isConnected {
+            primaryBSD = ethernet.bsdName
+            let spd = ethernet.linkSpeedText.isEmpty ? "全双工" : ethernet.linkSpeedText
+            physHop = LinkHopMetric(title: "有线连接", detail: spd, latencyMs: nil, level: .normal)
+        } else if wifi.isConnected {
+            primaryBSD = wifi.bsdName
+            let rssi = wifi.wifiDetail?.rssiDbm ?? -55
+            let snr = wifi.wifiDetail?.snrDb ?? 35
+            let lvl: InsightLevel
+            if snr >= 26 && rssi >= -67 {
+                lvl = .normal
+            } else if snr >= 15 && rssi >= -77 {
+                lvl = .notice
+                score -= 14
+            } else {
+                lvl = .anomaly
+                score -= 32
+            }
+            physHop = LinkHopMetric(title: "Wi‑Fi 信号", detail: "\(rssi)dBm · SNR \(snr)dB", latencyMs: nil, level: lvl)
+        } else {
+            return SegmentedLinkHealth(
+                score: 0,
+                overallLevel: .anomaly,
+                summaryLabel: "当前未连接网络",
+                physicalHop: LinkHopMetric(title: "本地连接", detail: "未连接", level: .anomaly),
+                gatewayHop: LinkHopMetric(title: "路由器", detail: "不可达", level: .anomaly),
+                internetHop: LinkHopMetric(title: "互联网", detail: "不可达", level: .anomaly),
+                dnsHop: LinkHopMetric(title: "DNS 解析", detail: "不可达", level: .anomaly),
+                captivePortalDetected: false
+            )
+        }
+
+        // 2. 路由器跳
+        let gwIP = hw.gatewayIP
+        let gwHop: LinkHopMetric
+        if gwIP.isEmpty {
+            gwHop = LinkHopMetric(title: "路由器", detail: "未获取网关", level: .notice)
+            score -= 12
+        } else if let gwMs = runSinglePingSync(host: gwIP, waitMs: 750) {
+            let lvl: InsightLevel = gwMs < 20 ? .normal : (gwMs <= 75 ? .notice : .anomaly)
+            if lvl == .notice { score -= 12 }
+            if lvl == .anomaly { score -= 28 }
+            gwHop = LinkHopMetric(
+                title: "路由器",
+                detail: gwMs < 10 ? String(format: "%.1f ms", gwMs) : String(format: "%.0f ms", gwMs),
+                latencyMs: gwMs,
+                level: lvl
+            )
+        } else {
+            gwHop = LinkHopMetric(title: "路由器", detail: "无响应", level: .notice)
+            score -= 6
+        }
+
+        // 3. 互联网跳（优先绑定物理网卡 Ping 223.5.5.5）
+        let wanMs = runSinglePingSync(host: "223.5.5.5", boundInterface: primaryBSD, waitMs: 900)
+            ?? runSinglePingSync(host: "223.5.5.5", waitMs: 900)
+        let wanHop: LinkHopMetric
+        if let ms = wanMs {
+            let lvl: InsightLevel = ms < 65 ? .normal : (ms <= 160 ? .notice : .anomaly)
+            if lvl == .notice { score -= 14 }
+            if lvl == .anomaly { score -= 30 }
+            wanHop = LinkHopMetric(title: "互联网", detail: String(format: "%.0f ms", ms), latencyMs: ms, level: lvl)
+        } else {
+            wanHop = LinkHopMetric(title: "互联网", detail: "连接超时", level: .anomaly)
+            score -= 40
+        }
+
+        // 4. DNS 解析耗时跳（原生 UDP Socket 毫秒级计时）
+        let preferredDNS = (ethernet.isConnected ? ethernet.dnsServers.first : wifi.dnsServers.first) ?? "223.5.5.5"
+        let dnsMs = measureUDPDNSLatencyMs(domain: "www.apple.com", dnsServer: preferredDNS, interfaceBSD: primaryBSD)
+            ?? measureUDPDNSLatencyMs(domain: "www.qq.com", dnsServer: "223.5.5.5", interfaceBSD: primaryBSD)
+        let dnsHop: LinkHopMetric
+        if let ms = dnsMs {
+            let lvl: InsightLevel = ms < 45 ? .normal : (ms <= 135 ? .notice : .anomaly)
+            if lvl == .notice { score -= 10 }
+            if lvl == .anomaly { score -= 22 }
+            dnsHop = LinkHopMetric(title: "DNS 解析", detail: String(format: "%.0f ms", ms), latencyMs: ms, level: lvl)
+        } else {
+            dnsHop = LinkHopMetric(title: "DNS 解析", detail: "解析失败", level: .anomaly)
+            score -= 25
+        }
+
+        // 5. 结合连续抖动与丢包扣分
+        if lossPct >= 10 {
+            score -= 30
+        } else if lossPct > 0 {
+            score -= 14
+        }
+        if let j = jitterMs {
+            if j > 35 { score -= 18 }
+            else if j > 15 { score -= 8 }
+        }
+
+        // 6. 门户网页认证检测（Captive Portal）
+        let captive: Bool
+        if checkCaptive {
+            captive = detectCaptivePortalSync(interfaceBSD: primaryBSD)
+        } else {
+            captive = previousCaptive
+        }
+        if captive {
+            score = min(score, 45)
+        }
+
+        let finalScore = min(100, max(0, score))
+        let overallLevel: InsightLevel = finalScore >= 80 ? .normal : (finalScore >= 55 ? .notice : .anomaly)
+        let summary: String = {
+            if captive {
+                return "需要登录 Wi‑Fi 认证页面"
+            }
+            if wanHop.level == .anomaly && physHop.level == .normal {
+                return "内网连接正常，外部互联网无法访问"
+            }
+            if physHop.level == .anomaly {
+                return "Wi‑Fi 信号较弱或受干扰，建议靠近路由器"
+            }
+            if gwHop.level == .anomaly {
+                return "路由器响应较慢，建议检查局域网负载"
+            }
+            if dnsHop.level == .anomaly {
+                return "域名解析较慢，建议更换公共 DNS"
+            }
+            if lossPct > 0 || (jitterMs ?? 0) > 20 {
+                return "网络略有波动，通话或会议可能偶有卡顿"
+            }
+            return "网络连接极佳 · 通话、游戏与超清视频流畅"
+        }()
+
+        return SegmentedLinkHealth(
+            score: finalScore,
+            overallLevel: overallLevel,
+            summaryLabel: summary,
+            physicalHop: physHop,
+            gatewayHop: gwHop,
+            internetHop: wanHop,
+            dnsHop: dnsHop,
+            captivePortalDetected: captive
+        )
+    }
+
+    private nonisolated static func measureUDPDNSLatencyMs(domain: String, dnsServer: String, interfaceBSD: String) -> Double? {
+        guard !dnsServer.contains(":") else { return nil }
+        let labels = domain.split(separator: ".").map(String.init)
+        guard !labels.isEmpty else { return nil }
+
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        let ifIndex = if_nametoindex(interfaceBSD)
+        if ifIndex > 0 {
+            var boundIdx = ifIndex
+            _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &boundIdx, socklen_t(MemoryLayout<UInt32>.size))
+        }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 850_000)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var packet: [UInt8] = [0x5A, 0x31, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        for label in labels {
+            packet.append(UInt8(label.utf8.count))
+            packet.append(contentsOf: label.utf8)
+        }
+        packet.append(0x00)
+        packet.append(contentsOf: [0x00, 0x01, 0x00, 0x01])
+
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = UInt16(53).bigEndian
+        guard inet_pton(AF_INET, dnsServer, &dst.sin_addr) == 1 else { return nil }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let sent = packet.withUnsafeBytes { rawBuf -> Int in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return withUnsafePointer(to: &dst) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, base, packet.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == packet.count else { return nil }
+
+        var resp = [UInt8](repeating: 0, count: 512)
+        let n = recv(fd, &resp, resp.count, 0)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        guard n >= 12, resp[0] == 0x5A, resp[1] == 0x31, (resp[2] & 0x80) != 0 else { return nil }
+        return max(0.5, elapsedMs)
+    }
+
+    private nonisolated static func detectCaptivePortalSync(interfaceBSD: String) -> Bool {
+        var args = ["-s", "-L", "--max-redirs", "0", "--max-time", "2.2"]
+        if !interfaceBSD.isEmpty {
+            args += ["--interface", interfaceBSD, "--noproxy", "*"]
+        }
+        args += ["-w", "\n%{http_code}", "http://captive.apple.com/hotspot-detect.html"]
+        guard let out = SafeProcessRunner.run(executable: "/usr/bin/curl", arguments: args, timeout: 2.8),
+              !out.timedOut, out.status == 0,
+              let text = String(data: out.stdout, encoding: .utf8) else {
+            return false
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard let codeLine = lines.last else { return false }
+        if codeLine.hasPrefix("30") {
+            return true
+        }
+        if codeLine == "200" && !text.contains("Success") {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Public Remote Target GeoIP Batch Resolver (for Connections & Destinations 3D Grouping)
+
+    func cachedGeoBadge(for rawTarget: String) -> GeoIPBadge? {
+        let key = Self.normalizeGeoLookupKey(rawTarget)
+        guard !key.isEmpty else { return nil }
+        if let mem = remoteGeoBadges[key] {
+            return mem
+        }
+        if let instant = Self.offlineGeoHeuristic(for: key) {
+            return instant
+        }
+        return nil
+    }
+
+    func prefetchGeoBadges(for rawTargets: [String]) {
+        var toFetch: [String] = []
+        var offlineUpdates: [String: GeoIPBadge] = [:]
+        for raw in rawTargets {
+            let key = Self.normalizeGeoLookupKey(raw)
+            guard !key.isEmpty, remoteGeoBadges[key] == nil, !inFlightGeoKeys.contains(key) else { continue }
+            if let offline = Self.offlineGeoHeuristic(for: key) {
+                offlineUpdates[key] = offline
+                continue
+            }
+            if Self.isValidIPLiteral(key) {
+                inFlightGeoKeys.insert(key)
+                toFetch.append(key)
+            }
+            if toFetch.count >= 12 { break }
+        }
+        if !offlineUpdates.isEmpty {
+            var next = remoteGeoBadges
+            if next.count > 1024 { next.removeAll(keepingCapacity: true) }
+            for (k, v) in offlineUpdates { next[k] = v }
+            remoteGeoBadges = next
+        }
+        guard !toFetch.isEmpty else { return }
+
+        Task.detached(priority: .utility) { [weak self] in
+            var resolvedPairs: [(String, GeoIPBadge)] = []
+            for ip in toFetch {
+                if let cached = await GeoIPMemoryCache.shared.get(ip) {
+                    resolvedPairs.append((ip, cached))
+                }
+            }
+            let cachedKeys = Set(resolvedPairs.map(\.0))
+            let uncachedIPs = toFetch.filter { !cachedKeys.contains($0) }
+
+            if !uncachedIPs.isEmpty,
+               let batchURL = URL(string: "http://ip-api.com/batch?lang=zh-CN&fields=status,query,countryCode,country,regionName,isp"),
+               let bodyData = try? JSONSerialization.data(withJSONObject: uncachedIPs) {
+                var req = URLRequest(url: batchURL, timeoutInterval: 3.5)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = bodyData
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    for item in arr {
+                        guard (item["status"] as? String) == "success",
+                              let q = item["query"] as? String else { continue }
+                        let cc = ((item["countryCode"] as? String) ?? "").uppercased()
+                        let country = (item["country"] as? String) ?? ""
+                        let region = (item["regionName"] as? String) ?? ""
+                        let isp = (item["isp"] as? String) ?? ""
+                        let badge = Self.buildConciseGeoBadge(countryCode: cc, country: country, region: region, isp: isp)
+                        await GeoIPMemoryCache.shared.set(q, badge: badge)
+                        resolvedPairs.append((q, badge))
+                    }
+                }
+            }
+
+            let pairs = resolvedPairs
+            let fetchedSet = toFetch
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for k in fetchedSet { self.inFlightGeoKeys.remove(k) }
+                guard !pairs.isEmpty else { return }
+                var next = self.remoteGeoBadges
+                if next.count > 1024 { next.removeAll(keepingCapacity: true) }
+                for (ip, badge) in pairs {
+                    next[ip] = badge
+                }
+                self.remoteGeoBadges = next
+            }
+        }
+    }
+
+    nonisolated static func normalizeGeoLookupKey(_ rawTarget: String) -> String {
+        var s = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let r = s.range(of: " (代理节点)") {
+            s = String(s[..<r.lowerBound])
+        }
+        if s.hasSuffix(".0/24") {
+            s = String(s.dropLast(5)) + ".1"
+        } else if s.hasSuffix("::/48") {
+            s = String(s.dropLast(5)) + "::1"
+        }
+        return s
+    }
+
+    nonisolated static func offlineGeoHeuristic(for key: String) -> GeoIPBadge? {
+        if key.hasPrefix("240e:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国电信") }
+        if key.hasPrefix("2408:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国联通") }
+        if key.hasPrefix("2409:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国移动") }
+        if key.hasPrefix("240a:") { return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国广电") }
+
+        // 国内常见域名后缀与互联网服务离线直判
+        if key.hasSuffix(".cn")
+            || key.contains("qq.com") || key.contains("weixin") || key.contains("wechat")
+            || key.contains("baidu") || key.contains("aliyun") || key.contains("alicdn") || key.contains("taobao")
+            || key.contains("feishu") || key.contains("bytedance") || key.contains("douyin")
+            || key.contains("bilibili") || key.contains("hdslb") || key.contains("163.com") || key.contains("126.net")
+            || key.contains("jd.com") || key.contains("xiaomi") || key.contains("huawei") || key.contains("ipw.cn") {
+            return GeoIPBadge(flag: "🇨🇳", shortLabel: "中国大陆")
+        }
+        if key.hasSuffix(".hk") { return GeoIPBadge(flag: "🇭🇰", shortLabel: "中国香港") }
+        if key.hasSuffix(".jp") { return GeoIPBadge(flag: "🇯🇵", shortLabel: "日本") }
+        if key.hasSuffix(".sg") { return GeoIPBadge(flag: "🇸🇬", shortLabel: "新加坡") }
+        if key.hasSuffix(".uk") { return GeoIPBadge(flag: "🇬🇧", shortLabel: "英国") }
+        if key.hasSuffix(".de") { return GeoIPBadge(flag: "🇩🇪", shortLabel: "德国") }
+
+        // 常见全球云/AI/开发域名离线地理归属直判（仅返回地区名称，避免与右侧服务品牌徽标同列重复）
+        if key.contains("icloud") || key.contains("apple.com") || key.contains("mzstatic") || key.contains("cdn-apple") {
+            return GeoIPBadge(flag: "🇺🇸", shortLabel: "美国")
+        }
+        if key.contains("github") || key.contains("githubusercontent") {
+            return GeoIPBadge(flag: "🇺🇸", shortLabel: "美国")
+        }
+        if key.contains("google") || key.contains("1e100.net") || key.contains("gstatic") || key.contains("youtube") {
+            return GeoIPBadge(flag: "🇺🇸", shortLabel: "美国")
+        }
+        if key.contains("openai") || key.contains("chatgpt") || key.contains("anthropic") || key.contains("claude") {
+            return GeoIPBadge(flag: "🇺🇸", shortLabel: "美国")
+        }
+        if key.contains("microsoft") || key.contains("onedrive") || key.contains("azure") || key.contains("live.com") || key.contains("office") {
+            return GeoIPBadge(flag: "🇺🇸", shortLabel: "美国")
+        }
+        if key.contains("cloudflare") {
+            return GeoIPBadge(flag: "🌐", shortLabel: "全球节点")
+        }
+        if key.contains("akamai") || key.contains("fastly") || key.contains("cloudfront") {
+            return GeoIPBadge(flag: "🌐", shortLabel: "全球节点")
+        }
+        if key.contains("telegram") {
+            return GeoIPBadge(flag: "🇸🇬", shortLabel: "新加坡")
+        }
+        return nil
+    }
+
+    // MARK: - One-Click Markdown Network Diagnostic Snapshot
+
+    @MainActor
+    static func copyDiagnosticSnapshotToClipboard(appState: AppState) -> String {
+        let diag = appState.diagnostics
+        let masked = appState.settings.maskPublicIPs
+        let d = diag.detail(for: diag.primaryInterfaceKind)
+        let h = diag.linkHealth
+        let nowStr = Fmt.fullDateTimeFormatter.string(from: Date())
+
+        var lines: [String] = []
+        lines.append("## NetMeter 网络诊断报告 (\(nowStr))")
+        lines.append("")
+        lines.append("### 1. 网络质量评估")
+        lines.append("- **网络评分**: \(h.score)/100 (\(h.overallLevel.rawValue)) — \(h.summaryLabel)")
+        lines.append("- **\(h.physicalHop.title)**: \(h.physicalHop.detail)")
+        lines.append("- **\(h.gatewayHop.title)**: \(h.gatewayHop.detail)")
+        lines.append("- **\(h.internetHop.title)**: \(h.internetHop.detail)")
+        lines.append("- **\(h.dnsHop.title)**: \(h.dnsHop.detail)")
+        if let ping = diag.latestPingMs {
+            let jit = diag.jitterMs != nil ? String(format: "%.1f ms", diag.jitterMs!) : "—"
+            lines.append(String(format: "- **实时延迟 / 抖动 / 丢包**: %.1f ms / 抖动 %@ / 丢包 %.0f%%", ping, jit, diag.packetLossPercent))
+        }
+        if let st = appState.speedTest.latestResult {
+            lines.append(String(format: "- **最近测速 & 负载响应**: ↓ %.1f Mbps / ↑ %.1f Mbps · %d RPM (%@)", st.downloadMbps, st.uploadMbps, st.responsivenessRPM, st.bufferbloatGrade))
+        }
+
+        lines.append("")
+        lines.append("### 2. 网络接口与出口地址")
+        lines.append("- **当前网络**: \(appState.activeLocation?.name ?? appState.networkSummary.networkTitle) (`\(d.bsdName)` · MTU \(d.mtu))")
+        if let w = d.wifiDetail, d.kind == .wifi {
+            lines.append("- **Wi‑Fi 连接**: \(w.phyModeText) · 速率 \(w.txRateText) · 频段 \(w.channelText) · \(w.securityText)")
+        }
+        lines.append("- **本机内网 IP**: `\(Fmt.maskIP(d.ipv4Address, masked: masked))` (掩码 `\(d.subnetMask)` · 网关 `\(Fmt.maskIP(d.routerIP, masked: masked))`)")
+        lines.append("- **DNS 服务器**: `\(d.dnsServers.joined(separator: ", "))`")
+        lines.append("- **宽带直连公网**: `\(Fmt.maskIP(diag.directPublicIP, masked: masked))` \(diag.directGeoBadge?.displayText ?? "")")
+        lines.append("- **代理出口地址**: `\(Fmt.maskIP(diag.proxyPublicIP, masked: masked))` \(diag.proxyGeoBadge?.displayText ?? "")")
+
+        lines.append("")
+        lines.append("### 3. 今日流量统计")
+        let t = appState.todayBucket
+        lines.append("- **公网流量**: ↑ \(Fmt.bytes(t.wanUp)) / ↓ \(Fmt.bytes(t.wanDown))（空闲时段上传 \(Fmt.bytes(t.idleWanUp))）")
+        lines.append("- **局域网流量**: ↑ \(Fmt.bytes(t.lanUp)) / ↓ \(Fmt.bytes(t.lanDown))")
+        lines.append("- **系统与未归类**: ↑ \(Fmt.bytes(t.unclassifiedUp))")
+        lines.append("- **今日流量洞察**: [\(appState.dailyInsight.level.rawValue)] \(appState.dailyInsight.headline)")
+
+        if !appState.topWanUploadApps.isEmpty {
+            lines.append("")
+            lines.append("### 4. 今日公网上传 Top 应用")
+            for (idx, app) in appState.topWanUploadApps.prefix(5).enumerated() {
+                let tag = app.isProxiedEstimate ? " (经代理)" : ""
+                lines.append("\(idx + 1). **\(app.displayName)**\(tag): ↑ \(Fmt.bytes(app.wanUp)) / ↓ \(Fmt.bytes(app.wanDown))")
+            }
+        }
+
+        let markdown = lines.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(markdown, forType: .string)
+        return markdown
     }
 
     // MARK: - Quick System Launchers

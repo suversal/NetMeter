@@ -27,13 +27,14 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
             let contentView = DashboardView(appState: appState)
             let hosting = NSHostingController(rootView: contentView)
             let win = NSWindow(contentViewController: hosting)
-            win.title = "NetMeter 3.0 — 家庭上行流量对账"
+            win.title = "NetMeter — 流量监控与宽带对账"
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            win.toolbar = nil
             win.titlebarAppearsTransparent = true
             win.titleVisibility = .hidden
             win.isMovableByWindowBackground = false
             win.setContentSize(NSSize(width: 1180, height: 760))
-            win.minSize = NSSize(width: 1020, height: 650)
+            win.minSize = NSSize(width: 980, height: 640)
             win.isReleasedWhenClosed = false
             win.delegate = self
             win.center()
@@ -48,11 +49,20 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         if let w = window?.contentLayoutRect.width, w > 0 {
-            appState.dashboardWindowWidth = w
+            let bucketW: CGFloat = w < 1080 ? 1020 : (w < 1100 ? 1090 : 1180)
+            if appState.dashboardWindowWidth != bucketW {
+                appState.dashboardWindowWidth = bucketW
+            }
         }
     }
 
     func windowWillClose(_ notification: Notification) {
         appState.isDashboardVisible = false
+        // 关闭主窗口后异步释放重型 8 页签 SwiftUI + Swift Charts 视图树与 Metal 纹理，大幅降低后台常驻内存
+        let closingWin = window
+        window = nil
+        DispatchQueue.main.async {
+            closingWin?.contentViewController = nil
+        }
     }
 }

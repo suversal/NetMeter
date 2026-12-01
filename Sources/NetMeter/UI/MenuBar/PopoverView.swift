@@ -8,6 +8,9 @@ import SwiftUI
 /// + 常驻底部 iStat 快捷图标栏
 struct PopoverView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject private var live: LiveRateState
+    @ObservedObject private var diagnostics: NetworkDiagnosticsService
+    @ObservedObject private var networkControl: NetworkControlService
     @ObservedObject var hoverCoordinator: InterfaceHoverCoordinator
     var onDismissPopover: () -> Void
 
@@ -54,7 +57,7 @@ struct PopoverView: View {
 
         let unclamped = max(tab1TotalRaw, tab2TotalRaw)
         let screenVisibleH = NSScreen.main?.visibleFrame.height ?? 900
-        let maxSafeLowerH = max(252, floor(screenVisibleH - 310))
+        let maxSafeLowerH = max(252, floor(screenVisibleH - 344))
         let finalLower = min(unclamped, maxSafeLowerH)
 
         return LowerTabMetrics(
@@ -74,6 +77,9 @@ struct PopoverView: View {
         initialInsightHovered: Bool = false
     ) {
         self.appState = appState
+        self._live = ObservedObject(wrappedValue: appState.live)
+        self._diagnostics = ObservedObject(wrappedValue: appState.diagnostics)
+        self._networkControl = ObservedObject(wrappedValue: appState.networkControl)
         _hoverCoordinator = ObservedObject(wrappedValue: hoverCoordinator ?? InterfaceHoverCoordinator())
         self.onDismissPopover = onDismissPopover
         _hoveredRatePoint = State(initialValue: initialHoveredPoint)
@@ -113,6 +119,14 @@ struct PopoverView: View {
             VStack(spacing: 7) {
                 lightHeaderRow
 
+                if let dead = networkControl.deadProxyAlert {
+                    popoverDeadProxyBanner(dead)
+                }
+
+                if appState.isHotspotActive && appState.settings.hotspotGuardEnabled {
+                    hotspotSessionGuardBanner
+                }
+
                 if !appState.nettopAvailable {
                     degradedBanner
                 }
@@ -130,6 +144,7 @@ struct PopoverView: View {
                 }
                 .frame(height: metrics.lowerHeight, alignment: .top)
 
+                popoverQuickControlBar
                 footerQuickActionBar
             }
             .padding(DS.Space.sm)
@@ -187,7 +202,8 @@ struct PopoverView: View {
                 if showTopCountPicker && !isInsightHovered {
                     GeometryReader { geo in
                         let cardTopOffset: CGFloat = {
-                            let upperBase: CGFloat = appState.nettopAvailable ? 266 : 299
+                            let hotspotExtra: CGFloat = (appState.isHotspotActive && appState.settings.hotspotGuardEnabled) ? 33 : 0
+                            let upperBase: CGFloat = (appState.nettopAvailable ? 266 : 299) + hotspotExtra
                             if appState.settings.popoverSelectedTab == .liveNetwork {
                                 return upperBase + networkCardFixedHeight + 6 + 30
                             } else {
@@ -300,12 +316,68 @@ struct PopoverView: View {
         .frame(height: 24)
     }
 
+    private var hotspotSessionGuardBanner: some View {
+        let hog = appState.hotspotHogCandidate
+        let tint: Color = hog != nil ? DS.Colors.statusAnomaly : DS.Colors.statusNotice
+
+        return HStack(spacing: 6) {
+            Image(systemName: "personalhotspot")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(tint)
+
+            if let hog {
+                Text(verbatim: "热点高流量：\(hog.displayName) \(Fmt.menuRate(hog.totalRate))")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    _ = appState.quitProcessGracefully(hog)
+                } label: {
+                    Text("退出")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(DS.Colors.statusAnomaly, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text(verbatim: "个人热点 ↑\(Fmt.bytes(appState.sessionUpBytes)) · ↓\(Fmt.bytes(appState.sessionDownBytes))")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    appState.resetCurrentSessionMeter()
+                } label: {
+                    Text("清零")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .dsTooltip("清零本次热点流量统计", id: "pop_hotspot_reset")
+            }
+        }
+        .padding(.horizontal, DS.Space.xs + 2)
+        .frame(height: 26)
+        .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                .strokeBorder(tint.opacity(0.34), lineWidth: 0.8)
+        )
+    }
+
     private var degradedBanner: some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(DS.Colors.statusNotice)
                 .font(.system(size: 10.5))
-            Text("无法获取应用级数据，当前仅显示物理网卡总量")
+            Text("暂无法按应用统计，当前仅显示总流量")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -377,7 +449,7 @@ struct PopoverView: View {
                         HStack(spacing: 3) {
                             Image(systemName: isMirrored ? "chart.bar.xaxis" : "waveform.path.ecg")
                                 .font(.system(size: 9.5, weight: .semibold))
-                            Text(isMirrored ? "频谱" : "面积")
+                            Text(isMirrored ? "频谱" : "曲线")
                                 .font(.system(size: 9.5, weight: .medium))
                         }
                         .foregroundStyle(.secondary)
@@ -386,7 +458,7 @@ struct PopoverView: View {
                         .background(Color.primary.opacity(0.07), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .dsTooltip("切换居中镜像频谱图 / 平滑面积图", id: "pop_chart_style")
+                    .dsTooltip("切换图表样式", id: "pop_chart_style")
 
                     HStack(spacing: 2) {
                         scopePill(title: "公网", mode: .wanOnly)
@@ -433,13 +505,13 @@ struct PopoverView: View {
 
                 // 60s 窗口峰值速率单行展示
                 HStack {
-                    Text(verbatim: "峰值上传: \(Fmt.menuRate(peaks.up))")
+                    Text(verbatim: "峰值上传 \(Fmt.menuRate(peaks.up))")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
                         .foregroundStyle(DS.Colors.upload.opacity(0.9))
                     Spacer(minLength: 4)
-                    Text(verbatim: "峰值下载: \(Fmt.menuRate(peaks.down))")
+                    Text(verbatim: "峰值下载 \(Fmt.menuRate(peaks.down))")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
@@ -769,8 +841,9 @@ struct PopoverView: View {
 
                 Divider().opacity(0.6)
 
-                // 实时 PING 延迟监测行（点击目标胶囊快速切换预设：网关 -> 223.5.5.5 -> 自定义）
-                HStack(spacing: 5) {
+                // 实时 PING 延迟 + 抖动丢包监测行（悬停唤出侧边四段式链路健康 & 原生测速面板）
+                let isPingHovered = (hoverCoordinator.activeAnchor == .pingRow)
+                HStack(spacing: 4) {
                     DSStatusDot(level: pingLevel, size: 6.5)
                     Button {
                         cyclePingPreset()
@@ -789,21 +862,49 @@ struct PopoverView: View {
                         .background(Color.primary.opacity(0.065), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .dsTooltip("点击切换 PING 目标（默认网关 / 223.5.5.5 / 自定义）", id: "pop_ping_target")
 
                     Spacer(minLength: 2)
+
+                    if appState.diagnostics.packetLossPercent > 0 {
+                        Text(String(format: "丢%.0f%%", appState.diagnostics.packetLossPercent))
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(DS.Colors.statusAnomaly)
+                            .fixedSize()
+                    } else if let j = appState.diagnostics.jitterMs {
+                        Text(String(format: "±%.0f", j))
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
 
                     Text(verbatim: pingLatencyText(pingMs: pingMs, timedOut: appState.diagnostics.pingTimedOut))
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
                         .foregroundStyle(pingLevel.color)
-                        .frame(width: 48, alignment: .trailing)
+                        .frame(minWidth: 40, alignment: .trailing)
 
                     pingSparkBars(history: appState.diagnostics.pingHistoryMs)
-                        .frame(width: 46, height: 12)
+                        .frame(width: 44, height: 12)
                 }
-                .frame(height: 16)
+                .padding(.horizontal, 5)
+                .frame(height: 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isPingHovered ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(isPingHovered ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1)
+                )
+                .padding(.horizontal, -3)
+                .background(anchorGeometryTracker(.pingRow))
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    hoverCoordinator.setTriggerHover(anchor: .pingRow, target: .linkHealth, hovering: hovering)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -1166,7 +1267,7 @@ struct PopoverView: View {
                             isStandbyZero: isIdleStandby
                         )
                     } else {
-                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "当前无瞬时活跃传输进程" : nil)
+                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "当前无活跃网络传输" : nil)
                     }
                 } else {
                     if slot < appState.topWanUploadApps.count {
@@ -1182,7 +1283,7 @@ struct PopoverView: View {
                             isStandbyZero: false
                         )
                     } else {
-                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "今日暂无公网传输应用记录" : nil)
+                        emptyProcessPlaceholderRow(slot: slot, emptyHint: slot == 0 ? "今日暂无公网流量记录" : nil)
                     }
                 }
             }
@@ -1191,7 +1292,7 @@ struct PopoverView: View {
         return DSCard(padding: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
-                    Text("进程流量")
+                    Text("活跃应用")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
@@ -1263,6 +1364,16 @@ struct PopoverView: View {
                     .font(.system(size: 10.5, weight: isStandbyZero ? .regular : .medium))
                     .foregroundStyle(isStandbyZero ? Color.primary.opacity(0.82) : Color.primary)
                     .lineLimit(1)
+
+                if appState.firstSeenUploadAppNames.contains(displayName) {
+                    Text("新活跃")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(DS.Colors.statusNotice)
+                        .padding(.horizontal, 3.5)
+                        .padding(.vertical, 0.5)
+                        .background(DS.Colors.statusNotice.opacity(0.14), in: Capsule())
+                        .fixedSize()
+                }
 
                 if isProxied {
                     Text("代理")
@@ -1377,9 +1488,9 @@ struct PopoverView: View {
                 .buttonStyle(.plain)
                 .popover(isPresented: $showUnclassifiedPopover, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("局域网与未归类说明")
+                        Text("流量统计说明")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("局域网传输（如 SMB 共享）不经过外网；「未归类」含 App 未运行期间补算的物理网卡计数、内网高速下载回传的纯 TCP ACK 确认帧及协议帧头开销。")
+                        Text("局域网传输（如 NAS 共享、隔空投送）仅在内网流转，不计入宽带账单；「未归类」包含应用未运行期间的流量差额及底层网络协议开销。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1663,6 +1774,201 @@ struct PopoverView: View {
         )
     }
 
+    // MARK: - 5b. 常驻高频网络控制快捷条（DNS 快切 · 系统代理一键开关 · 刷新缓存 · 工具箱）
+
+    private func popoverDeadProxyBanner(_ dead: DeadProxyAlert) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "bolt.trianglebadge.exclamationmark.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(DS.Colors.statusAnomaly)
+            Text(verbatim: "系统代理 (\(dead.endpoint)) 无响应，可能断网")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                networkControl.disableDeadProxyImmediately()
+            } label: {
+                Text("一键关闭")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(DS.Colors.statusAnomaly, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(DS.Colors.statusAnomaly.opacity(colorScheme == .dark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(DS.Colors.statusAnomaly.opacity(0.40), lineWidth: 0.8)
+        )
+    }
+
+    private var popoverQuickControlBar: some View {
+        let proxyOn = networkControl.proxySnapshot.anyEnabled
+        let dnsFlushed = (copiedFieldTag == "pop_dns_flushed")
+
+        return HStack(spacing: 4) {
+            // 1. DNS 快切下拉胶囊
+            Menu {
+                ForEach(networkControl.allDNSPresets) { preset in
+                    Button {
+                        networkControl.applyDNSPreset(preset)
+                    } label: {
+                        Text(verbatim: "\(preset.name) (\(preset.servers.first ?? "自动"))")
+                    }
+                }
+                Divider()
+                Button("并发测速与管理 DNS…") {
+                    onDismissPopover()
+                    appState.openDashboard(section: .networkControl)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DS.Colors.download)
+                    Text(verbatim: networkControl.activePresetLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .menuStyle(.borderlessButton)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity)
+            .frame(height: 24)
+            .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+            )
+
+            // 2. 系统代理一键开关胶囊
+            Button {
+                networkControl.setUnifiedSystemProxy(enabled: !proxyOn)
+            } label: {
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(proxyOn ? DS.Colors.statusNormal : Color.secondary.opacity(0.45))
+                        .frame(width: 5.5, height: 5.5)
+                    Text(verbatim: proxyOn ? "代理:\(networkControl.proxySnapshot.httpPort)" : "代理")
+                        .font(.system(size: 10.5, weight: proxyOn ? .semibold : .medium))
+                        .foregroundStyle(proxyOn ? DS.Colors.download : .secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 6.5)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(proxyOn ? DS.Colors.download.opacity(colorScheme == .dark ? 0.16 : 0.11) : DS.Colors.subtleFill(colorScheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(proxyOn ? DS.Colors.download.opacity(0.35) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .dsTooltip(proxyOn ? "点击一键关闭系统代理" : "点击开启系统代理 (127.0.0.1:\(networkControl.preferredProxyPort))", id: "pop_qc_proxy")
+
+            // 3. 一键刷新 DNS 缓存
+            Button {
+                networkControl.flushDNSCache(deepSystemFlush: false)
+                copiedFieldTag = "pop_dns_flushed"
+                copyResetTask?.cancel()
+                copyResetTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    guard !Task.isCancelled else { return }
+                    copiedFieldTag = nil
+                }
+            } label: {
+                HStack(spacing: 2.5) {
+                    Image(systemName: dnsFlushed ? "checkmark.circle.fill" : "sparkles")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(dnsFlushed ? "已清" : "清 DNS")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(dnsFlushed ? DS.Colors.statusNormal : .secondary)
+                .padding(.horizontal, 6)
+                .frame(height: 24)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .dsTooltip("一键刷新本机 DNS 解析缓存", id: "pop_qc_flush")
+
+            // 4. IP 分流与泄露体检直达
+            Button {
+                onDismissPopover()
+                appState.openDashboard(section: .ipAudit)
+            } label: {
+                HStack(spacing: 2.5) {
+                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("体检")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5.5)
+                .frame(height: 24)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .dsTooltip("打开 IP 纯净度、分流测试、DNS 与 WebRTC 泄露体检", id: "pop_qc_ipaudit")
+
+            // 5. 断网智能排障医生 / 工具箱直达（断网或 Ping 超时时自动高亮为红色「排障」急救键）
+            let hasNetTrouble = appState.diagnostics.pingTimedOut
+                || (!appState.diagnostics.hardwareStatus.wifiConnected && !appState.diagnostics.hardwareStatus.ethernetConnected)
+            Button {
+                onDismissPopover()
+                appState.requestedToolboxTab = .doctor
+                appState.openDashboard(section: .toolbox)
+            } label: {
+                HStack(spacing: 2.5) {
+                    Image(systemName: hasNetTrouble ? "stethoscope" : "wrench.and.screwdriver")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(hasNetTrouble ? "排障" : "工具")
+                        .font(.system(size: 10.5, weight: hasNetTrouble ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(hasNetTrouble ? DS.Colors.statusAnomaly : .secondary)
+                .padding(.horizontal, 5.5)
+                .frame(height: 24)
+                .background(
+                    (hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.14) : DS.Colors.subtleFill(colorScheme)),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.42) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .dsTooltip("打开 7 层断网智能排障医生与全能网络工具箱", id: "pop_qc_toolbox")
+        }
+        .frame(height: 24)
+    }
+
     // MARK: - 6. 常驻底部 iStat 快捷图标栏（固定高度 24pt）
 
     private var footerQuickActionBar: some View {
@@ -1678,7 +1984,7 @@ struct PopoverView: View {
             PopoverIconActionButton(
                 id: "pop_ft_dashboard",
                 symbol: "macwindow",
-                tooltip: "打开主窗口概览"
+                tooltip: "打开主窗口"
             ) {
                 onDismissPopover()
                 appState.openDashboard(section: .overview)
@@ -1687,7 +1993,7 @@ struct PopoverView: View {
             PopoverIconActionButton(
                 id: "pop_ft_netpref",
                 symbol: "network",
-                tooltip: "打开系统网络设置"
+                tooltip: "系统网络设置"
             ) {
                 onDismissPopover()
                 NetworkDiagnosticsService.openSystemNetworkSettings()
@@ -1696,16 +2002,42 @@ struct PopoverView: View {
             PopoverIconActionButton(
                 id: "pop_ft_terminal",
                 symbol: "apple.terminal",
-                tooltip: "启动终端 (Terminal)"
+                tooltip: "打开终端"
             ) {
                 onDismissPopover()
                 NetworkDiagnosticsService.openTerminalApp()
             }
 
             PopoverIconActionButton(
+                id: "pop_ft_ports",
+                symbol: "server.rack",
+                tooltip: "监听端口"
+            ) {
+                onDismissPopover()
+                appState.connectionsViewMode = .listeningPorts
+                appState.openDashboard(section: .connections)
+            }
+
+            PopoverIconActionButton(
+                id: "pop_ft_diagsnap",
+                symbol: copiedFieldTag == "ft_snap" ? "checkmark.circle.fill" : "doc.on.clipboard",
+                tooltip: copiedFieldTag == "ft_snap" ? "已复制诊断信息" : "复制网络诊断信息",
+                baseTint: copiedFieldTag == "ft_snap" ? DS.Colors.statusNormal : .secondary
+            ) {
+                _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
+                copiedFieldTag = "ft_snap"
+                copyResetTask?.cancel()
+                copyResetTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    guard !Task.isCancelled else { return }
+                    copiedFieldTag = nil
+                }
+            }
+
+            PopoverIconActionButton(
                 id: "pop_ft_refresh",
                 symbol: "arrow.clockwise",
-                tooltip: "刷新公网 IP 与网卡状态",
+                tooltip: "刷新网络信息",
                 baseTint: appState.diagnostics.isRefreshingIPs ? DS.Colors.download : .secondary
             ) {
                 appState.diagnostics.refreshNetworkAndIPs(force: true)
@@ -1714,7 +2046,7 @@ struct PopoverView: View {
             PopoverIconActionButton(
                 id: "pop_ft_report",
                 symbol: "doc.richtext",
-                tooltip: "生成 PDF 流量对账报告"
+                tooltip: "对账报告"
             ) {
                 onDismissPopover()
                 appState.openDashboard(section: .report)

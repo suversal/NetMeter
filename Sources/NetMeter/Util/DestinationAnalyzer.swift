@@ -9,20 +9,23 @@ struct KnownServiceInfo: Equatable, Sendable {
 struct DSServiceBadge: View {
     let name: String
     var isProxiedNode: Bool = false
+    var fixedHorizontal: Bool = false
 
     var body: some View {
         if isProxiedNode {
             HStack(spacing: 3.5) {
-                Image(systemName: "eye.slash")
+                Image(systemName: "arrow.triangle.branch")
                     .font(.system(size: 8.5, weight: .semibold))
-                Text("经代理，真实去向不可见")
+                Text("代理中转")
                     .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
             }
             .foregroundStyle(DS.Colors.lan)
             .padding(.horizontal, 6.5)
             .padding(.vertical, 2)
-            .background(DS.Colors.lan.opacity(0.13), in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+            .background(DS.Colors.lan.opacity(0.12), in: Capsule())
+            .overlay(Capsule().strokeBorder(DS.Colors.lan.opacity(0.24), lineWidth: 0.8))
+            .fixedSize(horizontal: fixedHorizontal, vertical: false)
         } else if !name.isEmpty {
             let info = DestinationAnalyzer.serviceInfo(forServiceName: name)
             HStack(spacing: 3.5) {
@@ -30,18 +33,30 @@ struct DSServiceBadge: View {
                     .font(.system(size: 8.5, weight: .semibold))
                 Text(verbatim: name)
                     .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
             }
             .foregroundStyle(info.color)
             .padding(.horizontal, 6.5)
             .padding(.vertical, 2)
-            .background(info.color.opacity(0.13), in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+            .background(info.color.opacity(0.12), in: Capsule())
+            .overlay(Capsule().strokeBorder(info.color.opacity(0.24), lineWidth: 0.8))
+            .fixedSize(horizontal: fixedHorizontal, vertical: false)
         }
     }
 }
 
 /// A4 公网去向聚合与常见云/AI/互联网服务识别表
 enum DestinationAnalyzer {
+    /// 剥离入库键中附带的冗余「 (代理节点)」后缀，供界面清爽展示域名/网段（配合代理徽章呈现，不再重复挤占列宽）
+    static func cleanDisplayKey(_ destKey: String) -> String {
+        if destKey.hasSuffix(" (代理节点)") {
+            return String(destKey.dropLast(" (代理节点)".count))
+        }
+        if destKey.hasSuffix("(代理节点)") {
+            return String(destKey.dropLast("(代理节点)".count))
+        }
+        return destKey
+    }
     private static let multiPartSuffixes: Set<String> = [
         "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.hk", "co.uk", "co.jp", "co.kr", "com.tw"
     ]

@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let args = CommandLine.arguments
         if let verifyIdx = args.firstIndex(of: "--verify-hover-layout"), verifyIdx + 1 < args.count {
+            NSApp.setActivationPolicy(.accessory)
             let outDir = args[verifyIdx + 1]
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 ScreenCaptureHelper.runHoverLayoutVerificationAndExit(outputDir: outDir)
@@ -45,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if let renderIdx = args.firstIndex(of: "--render-v4-screens"), renderIdx + 1 < args.count {
+            NSApp.setActivationPolicy(.accessory)
             let outDir = args[renderIdx + 1]
             appState.start()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
@@ -53,6 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+
+        // 根据用户设置决定是否作为完整桌面应用显示在程序坞 (Dock) 与 Command+Tab 切换器中（默认 true）
+        NSApp.setActivationPolicy(appState.settings.showInDock ? .regular : .accessory)
 
         appState.start()
         if let idx = args.firstIndex(of: "--open-dashboard") {
@@ -65,6 +70,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "destinations": sec = .destinations
                 case "events": sec = .events
                 case "history": sec = .history
+                case "ip-audit", "ip": sec = .ipAudit
+                case "control", "network-control": sec = .networkControl
+                case "toolbox": sec = .toolbox
                 case "report": sec = .report
                 case "settings": sec = .settings
                 default: sec = .overview
@@ -101,6 +109,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 点击程序坞 (Dock) 图标或通过启动器重新唤起应用且当前无可见主窗口时，自动打开主面板
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            dashboardWindowController?.showWindow(section: appState.selectedDashboardSection)
+        }
+        return true
+    }
+
     /// 退出前采用 AppKit 官方异步推迟机制落盘内存缓冲，零主线程阻塞
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isTerminatingAfterFlush {
@@ -121,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "打开主面板", action: #selector(openMainWindow), keyEquivalent: "o")
+        appMenu.addItem(withTitle: "打开主窗口", action: #selector(openMainWindow), keyEquivalent: "o")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         appMenu.addItem(.separator())
@@ -151,10 +167,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         navMenu.addItem(withTitle: "去向", action: #selector(switchTab4), keyEquivalent: "4")
         navMenu.addItem(withTitle: "事件", action: #selector(switchTab5), keyEquivalent: "5")
         navMenu.addItem(withTitle: "历史", action: #selector(switchTab6), keyEquivalent: "6")
-        navMenu.addItem(withTitle: "报告", action: #selector(switchTab7), keyEquivalent: "7")
+        navMenu.addItem(withTitle: "IP 体检", action: #selector(switchTab7), keyEquivalent: "7")
+        navMenu.addItem(withTitle: "网络控制", action: #selector(switchTab8), keyEquivalent: "8")
+        navMenu.addItem(withTitle: "工具箱", action: #selector(switchTab9), keyEquivalent: "9")
+        navMenu.addItem(withTitle: "报告", action: #selector(switchTab10), keyEquivalent: "0")
         navMenu.addItem(.separator())
-        navMenu.addItem(withTitle: "搜索过滤", action: #selector(focusSearchField), keyEquivalent: "f")
-        navMenu.addItem(withTitle: "快捷命令面板…", action: #selector(openCommandPalette), keyEquivalent: "k")
+        navMenu.addItem(withTitle: "筛选…", action: #selector(focusSearchField), keyEquivalent: "f")
+        navMenu.addItem(withTitle: "命令面板…", action: #selector(openCommandPalette), keyEquivalent: "k")
         navMenuItem.submenu = navMenu
 
         // 4. 窗口菜单
@@ -176,7 +195,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func switchTab4() { appState.openDashboard(section: .destinations) }
     @objc private func switchTab5() { appState.openDashboard(section: .events) }
     @objc private func switchTab6() { appState.openDashboard(section: .history) }
-    @objc private func switchTab7() { appState.openDashboard(section: .report) }
+    @objc private func switchTab7() { appState.openDashboard(section: .ipAudit) }
+    @objc private func switchTab8() { appState.openDashboard(section: .networkControl) }
+    @objc private func switchTab9() { appState.openDashboard(section: .toolbox) }
+    @objc private func switchTab10() { appState.openDashboard(section: .report) }
 
     @objc private func focusSearchField() {
         if !appState.isDashboardVisible {

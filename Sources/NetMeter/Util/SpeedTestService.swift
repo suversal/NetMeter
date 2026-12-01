@@ -1,0 +1,178 @@
+import Foundation
+
+struct SpeedTestResult: Equatable, Sendable {
+    let timestamp: Date
+    let interfaceName: String
+    let bypassProxyDirect: Bool
+    let downloadMbps: Double
+    let uploadMbps: Double
+    let baseRTTMs: Double?
+    let responsivenessRPM: Int
+    let bufferbloatGrade: String
+    let level: InsightLevel
+    let adviceText: String
+
+    var downloadBytesPerSec: Double { downloadMbps * 1_000_000.0 / 8.0 }
+    var uploadBytesPerSec: Double { uploadMbps * 1_000_000.0 / 8.0 }
+}
+
+/// 基于 macOS 原生 `/usr/bin/networkQuality -c` 的零依赖带宽与 Bufferbloat（RPM 负载响应度）体检服务
+@MainActor
+final class SpeedTestService: ObservableObject {
+    @Published private(set) var isRunning: Bool = false
+    @Published private(set) var progressFraction: Double = 0
+    @Published private(set) var latestResult: SpeedTestResult? = nil
+    @Published private(set) var errorMessage: String? = nil
+    @Published var bindPhysicalInterface: Bool = true
+
+    private var runningProcess: Process? = nil
+    private var progressTimer: Timer? = nil
+    private var startedAt: Date = Date()
+    private let maxDurationSec: Double = 12.0
+
+    func startTest(preferredPhysicalBSD: String) {
+        guard !isRunning else { return }
+        isRunning = true
+        errorMessage = nil
+        progressFraction = 0.06
+        startedAt = Date()
+
+        let useBound = bindPhysicalInterface && !preferredPhysicalBSD.isEmpty && preferredPhysicalBSD != "—"
+        let boundBSD = useBound ? preferredPhysicalBSD : ""
+
+        progressTimer?.invalidate()
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                let elapsed = Date().timeIntervalSince(self.startedAt)
+                self.progressFraction = min(0.94, 0.06 + (elapsed / (self.maxDurationSec + 1.5)) * 0.88)
+            }
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/networkQuality")
+        var args = ["-c", "-M", "12"]
+        if !boundBSD.isEmpty {
+            args += ["-I", boundBSD]
+        }
+        proc.arguments = args
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        self.runningProcess = proc
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                try proc.run()
+            } catch {
+                DispatchQueue.main.async {
+                    self?.finishWithError("无法启动系统测速服务")
+                }
+                return
+            }
+
+            let stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let stderrData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+
+            let exitCode = proc.terminationStatus
+            let reason = proc.terminationReason
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // 若用户主动取消，静默复位
+                if reason == .uncaughtSignal || !self.isRunning {
+                    self.cleanupState()
+                    return
+                }
+
+                if exitCode == 0, let parsed = Self.parseJSONResult(data: stdoutData, fallbackBSD: boundBSD, bypassDirect: useBound) {
+                    self.latestResult = parsed
+                    self.errorMessage = nil
+                    self.progressFraction = 1.0
+                    self.cleanupState()
+                } else {
+                    let errStr = String(data: stderrData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let msg = errStr.isEmpty ? "测速未完成，请检查网络连接或暂时关闭代理后重试" : "测速失败：\(errStr.prefix(60))"
+                    self.finishWithError(msg)
+                }
+            }
+        }
+    }
+
+    func cancelTest() {
+        guard isRunning else { return }
+        if let proc = runningProcess, proc.isRunning {
+            proc.terminate()
+        }
+        cleanupState()
+    }
+
+    private func finishWithError(_ message: String) {
+        errorMessage = message
+        cleanupState()
+    }
+
+    private func cleanupState() {
+        progressTimer?.invalidate()
+        progressTimer = nil
+        runningProcess = nil
+        isRunning = false
+    }
+
+    private nonisolated static func parseJSONResult(
+        data: Data,
+        fallbackBSD: String,
+        bypassDirect: Bool
+    ) -> SpeedTestResult? {
+        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        func num(_ key: String) -> Double? {
+            if let d = dict[key] as? Double { return d }
+            if let i = dict[key] as? Int { return Double(i) }
+            if let n = dict[key] as? NSNumber { return n.doubleValue }
+            return nil
+        }
+
+        let dlBps = num("dl_throughput") ?? 0
+        let ulBps = num("ul_throughput") ?? 0
+        guard dlBps > 0 || ulBps > 0 else { return nil }
+
+        let dlMbps = dlBps / 1_000_000.0
+        let ulMbps = ulBps / 1_000_000.0
+        let baseRTT = num("base_rtt")
+        let rpmVal = Int(round(num("responsiveness") ?? num("ul_responsiveness") ?? num("dl_responsiveness") ?? 0))
+        let iface = (dict["interface_name"] as? String) ?? (fallbackBSD.isEmpty ? "默认路由" : fallbackBSD)
+
+        let (grade, level, advice): (String, InsightLevel, String) = {
+            if rpmVal >= 800 {
+                return ("优秀 · 低延迟", .normal, "满载传输时延迟依然稳定，视频会议与游戏流畅")
+            } else if rpmVal >= 300 {
+                return ("良好 · 响应稳定", .normal, "高负载下延迟控制良好，日常通话与浏览顺畅")
+            } else if rpmVal >= 120 {
+                return ("一般 · 满载延迟上升", .notice, "带宽跑满时延迟有所上升，大文件上传可能轻微影响通话")
+            } else if rpmVal > 0 {
+                return ("较差 · 满载易卡顿", .anomaly, "高速上传或下载时延迟明显升高，建议开启路由器智能流控 (QoS)")
+            } else {
+                return ("测试完成", .normal, "已完成当前网络上下行带宽测试")
+            }
+        }()
+
+        return SpeedTestResult(
+            timestamp: Date(),
+            interfaceName: iface,
+            bypassProxyDirect: bypassDirect,
+            downloadMbps: dlMbps,
+            uploadMbps: ulMbps,
+            baseRTTMs: baseRTT,
+            responsivenessRPM: rpmVal,
+            bufferbloatGrade: grade,
+            level: level,
+            adviceText: advice
+        )
+    }
+}

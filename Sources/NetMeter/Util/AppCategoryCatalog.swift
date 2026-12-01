@@ -48,6 +48,7 @@ enum AppCategory: String, Codable, CaseIterable, Identifiable, Sendable {
 
 struct DSCategoryBadge: View {
     let category: AppCategory
+    var fixedHorizontal: Bool = false
 
     var body: some View {
         HStack(spacing: 3.5) {
@@ -61,7 +62,8 @@ struct DSCategoryBadge: View {
         .padding(.horizontal, 6.5)
         .padding(.vertical, 2)
         .background(category.tint.opacity(0.12), in: Capsule())
-        .fixedSize(horizontal: true, vertical: false)
+        .overlay(Capsule().strokeBorder(category.tint.opacity(0.24), lineWidth: 0.8))
+        .fixedSize(horizontal: fixedHorizontal, vertical: false)
     }
 }
 
