@@ -5,6 +5,13 @@ import SwiftUI
 struct SettingsPageView: View {
     @ObservedObject var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dsPalette) private var dsPalette
+    @Environment(\.dsBandwidthUnit) private var dsBandwidthUnit
+
+    private struct StatusBannerState: Equatable {
+        let message: String
+        let isError: Bool
+    }
 
     enum Category: String, CaseIterable, Identifiable {
         case all = "全部设置"
@@ -44,8 +51,16 @@ struct SettingsPageView: View {
 
     // 导出与清空状态
     @State private var lastExportedURL: URL? = nil
-    @State private var statusBannerMessage: String? = nil
+    @State private var statusBanner: StatusBannerState? = nil
     @State private var showResetConfirm: Bool = false
+
+    private static func parseValidPositiveGB(_ raw: String) -> Double? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let val = Double(t), val.isFinite, val > 0, val <= 1_000_000 else {
+            return nil
+        }
+        return val
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -54,29 +69,33 @@ struct SettingsPageView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.Space.md) {
-                    if let banner = statusBannerMessage {
+                    if let banner = statusBanner {
+                        let bannerColor = banner.isError ? DS.Colors.statusAnomaly : DS.Colors.statusNormal
                         HStack(spacing: DS.Space.xs) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(DS.Colors.statusNormal)
-                            Text(verbatim: banner)
+                            Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(bannerColor)
+                            Text(verbatim: banner.message)
                                 .font(DS.Typography.secondaryMedium)
+                                .foregroundStyle(banner.isError ? DS.Colors.statusAnomaly : .primary)
                             Spacer()
-                            if let url = lastExportedURL {
+                            if !banner.isError, let url = lastExportedURL {
                                 Button("在访达中显示") {
                                     NSWorkspace.shared.activateFileViewerSelecting([url])
                                 }
                                 .font(DS.Typography.secondaryMedium)
                             }
                             Button {
-                                statusBannerMessage = nil
+                                statusBanner = nil
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 10))
                             }
                             .buttonStyle(.plain)
+                            .dsPointingHand()
+                            .accessibilityLabel("关闭提示条")
                         }
                         .padding(DS.Space.sm)
-                        .background(DS.Colors.statusNormal.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                        .background(bannerColor.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                     }
 
                     if shouldShow(.general) {
@@ -105,16 +124,28 @@ struct SettingsPageView: View {
         .onChange(of: appState.knownLocations) { _, _ in
             syncLocationDrafts()
         }
+        .onDisappear {
+            commitPendingLocationRenamesSilently()
+        }
         .alert("确认清除所有历史流量数据？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认清除", role: .destructive) {
                 appState.collector.resetAllDataAsync { ok in
-                    appState.refreshAggregatedStatsAsync()
                     if ok {
-                        statusBannerMessage = "已清空所有统计数据，从当前时刻重新开始累计。"
+                        appState.resetRuntimeUIAfterClear()
+                        appState.refreshAggregatedStatsAsync()
                         lastExportedURL = nil
+                        statusBanner = StatusBannerState(
+                            message: "已清空所有统计数据，从当前时刻重新开始累计。",
+                            isError: false
+                        )
                     } else {
-                        statusBannerMessage = "清空数据时数据库繁忙或写入失败，请稍后重试。"
+                        appState.refreshAggregatedStatsAsync()
+                        lastExportedURL = nil
+                        statusBanner = StatusBannerState(
+                            message: "清空数据时数据库繁忙或写入失败，请稍后重试。",
+                            isError: true
+                        )
                     }
                 }
             }
@@ -134,6 +165,7 @@ struct SettingsPageView: View {
                     DSFilterPill(title: c.rawValue, isSelected: selectedCategory == c) {
                         selectedCategory = c
                     }
+                    .focusEffectDisabled()
                 }
             }
             .padding(.horizontal, DS.Space.md)
@@ -150,86 +182,15 @@ struct SettingsPageView: View {
             subtitle: "自定义菜单栏显示样式、速率单位、主题配色与实时排行展示"
         ) {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
-                // 紧凑实时样式预览条
-                HStack(spacing: DS.Space.md) {
-                    // 模拟菜单栏预览胶囊
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("菜单栏实时预览")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-
-                        HStack(spacing: 6) {
-                            if appState.settings.menuBarMode == .iconOnly {
-                                Image(systemName: "arrow.up.arrow.down.circle")
-                                    .font(.system(size: 14, weight: .medium))
-                            } else if appState.settings.menuBarMode == .wanUploadOnly {
-                                Text(verbatim: "↑ \(Fmt.menuRate(1_450_000, unit: appState.settings.bandwidthUnit))")
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                            } else {
-                                if appState.settings.menuBarMode == .graphAndDualLine {
-                                    miniPreviewMirroredBars(barCount: 10, height: 16)
-                                        .frame(width: 24, height: 16)
-                                }
-                                VStack(alignment: .trailing, spacing: 0) {
-                                    Text(verbatim: "↑ \(Fmt.menuRate(1_450_000, unit: appState.settings.bandwidthUnit))")
-                                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                        .monospacedDigit()
-                                    Text(verbatim: "↓ \(Fmt.menuRate(8_620_000, unit: appState.settings.bandwidthUnit))")
-                                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                        .monospacedDigit()
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-
-                    Divider().frame(height: 40)
-
-                    // 模拟图表与主题色预览
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: "图表与配色预览 · \(appState.settings.accentPalette.title)")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-
-                        HStack(spacing: 10) {
-                            if appState.settings.chartStyle == .centeredBars {
-                                miniPreviewMirroredBars(barCount: 18, height: 22)
-                                    .frame(width: 76, height: 22)
-                            } else {
-                                HStack(spacing: 4) {
-                                    Capsule().fill(DS.Colors.uploadGradient).frame(width: 34, height: 6)
-                                    Capsule().fill(DS.Colors.downloadGradient).frame(width: 34, height: 6)
-                                }
-                                .frame(width: 76, height: 22)
-                            }
-
-                            HStack(spacing: 8) {
-                                HStack(spacing: 4) {
-                                    Circle().fill(DS.Colors.upload).frame(width: 7, height: 7)
-                                    Text("上传")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(DS.Colors.upload)
-                                }
-                                HStack(spacing: 4) {
-                                    Circle().fill(DS.Colors.download).frame(width: 7, height: 7)
-                                    Text("下载")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(DS.Colors.download)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .padding(DS.Space.xs + 2)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                // 紧凑实时样式预览条（实时响应菜单栏样式、速率单位、图表样式与主题配色）
+                SettingsMenuBarLivePreviewStrip(
+                    live: appState.live,
+                    menuBarMode: appState.settings.menuBarMode,
+                    bandwidthUnit: dsBandwidthUnit,
+                    chartStyle: appState.settings.chartStyle,
+                    rateScope: appState.settings.rateScope,
+                    palette: dsPalette
+                )
 
                 Divider()
 
@@ -334,30 +295,7 @@ struct SettingsPageView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private func miniPreviewMirroredBars(barCount: Int, height: CGFloat) -> some View {
-        let sampleUp: [CGFloat] = [0.2, 0.45, 0.3, 0.8, 0.95, 0.55, 0.35, 0.7, 0.5, 0.85, 0.4, 0.6, 0.9, 0.5, 0.3, 0.65, 0.75, 0.45]
-        let sampleDown: [CGFloat] = [0.35, 0.6, 0.85, 0.5, 0.4, 0.9, 0.75, 0.45, 0.65, 0.55, 0.8, 0.4, 0.5, 0.7, 0.6, 0.85, 0.5, 0.7]
-        let halfH = max(4, (height - 2) / 2.0)
-
-        return HStack(spacing: 1.2) {
-            ForEach(0..<barCount, id: \.self) { i in
-                let u = sampleUp[i % sampleUp.count] * halfH
-                let d = sampleDown[i % sampleDown.count] * halfH
-                VStack(spacing: 0.8) {
-                    Spacer(minLength: 0)
-                    RoundedRectangle(cornerRadius: 0.8)
-                        .fill(DS.Colors.upload)
-                        .frame(width: 2.2, height: max(1.5, u))
-                    RoundedRectangle(cornerRadius: 0.8)
-                        .fill(DS.Colors.download)
-                        .frame(width: 2.2, height: max(1.5, d))
-                    Spacer(minLength: 0)
-                }
-                .frame(height: height)
-            }
-        }
+        .dsPointingHand()
     }
 
     // MARK: - 1. 通用与全局快捷键设置
@@ -415,8 +353,8 @@ struct SettingsPageView: View {
                     DSSegmentedControl(
                         selection: $appState.settings.interfaceSampleSeconds,
                         options: [
-                            DSSegmentedOption(1, "1 秒（灵敏）"),
-                            DSSegmentedOption(2, "2 秒（推荐）")
+                            DSSegmentedOption(1, "1 秒（高刷推荐）"),
+                            DSSegmentedOption(2, "2 秒（低功耗）")
                         ]
                     )
                 }
@@ -446,7 +384,7 @@ struct SettingsPageView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("全局快捷键唤出菜单栏弹窗")
                             .font(DS.Typography.bodyMedium)
-                        Text("主窗口内支持 ⌘1…⌘0 切换页面、⌘, 打开设置、⌘F 筛选列表、⌘K 唤出命令面板")
+                        Text("主窗口内支持 ⌘1…⌘0 切换页面、⌘T 打开工具箱、⌘, 打开设置、⌘F 筛选列表、⌘K 唤出命令面板")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                         if appState.settings.globalHotKeyEnabled && GlobalHotKeyManager.shared.registrationFailed {
@@ -625,6 +563,13 @@ struct SettingsPageView: View {
         let cycleRange = TimeBucket.billingCycleRange(startDay: appState.settings.billingStartDay)
         return settingsSectionCard(title: "计费周期与配额", icon: "creditcard.fill", subtitle: "与家庭宽带账单周期对齐（十进制 1 GB = 10⁹ 字节，按所选网络位置统计）") {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
+                settingRow(label: "概览页周期卡片展示模式") {
+                    DSSegmentedControl(
+                        selection: $appState.settings.overviewCycleMode,
+                        options: OverviewCycleMode.allCases.map { DSSegmentedOption($0, $0.rawValue) }
+                    )
+                }
+
                 settingRow(label: "计费周期起始日（每月 1–31 日，月底自动对齐）") {
                     HStack(spacing: DS.Space.xs) {
                         Picker("", selection: $appState.settings.billingStartDay) {
@@ -662,14 +607,14 @@ struct SettingsPageView: View {
         onCommitValue: @escaping (Double?) -> Void
     ) -> some View {
         let trimmed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isInvalid = !trimmed.isEmpty && ((Double(trimmed) ?? -1) <= 0)
+        let isInvalid = !trimmed.isEmpty && Self.parseValidPositiveGB(trimmed) == nil
 
         return HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: label)
                     .font(DS.Typography.body)
                 if isInvalid {
-                    Text("请输入大于 0 的数字（留空表示不限制）")
+                    Text("请输入 0 ~ 1,000,000 之间的有效数字（留空表示不限制）")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(DS.Colors.statusAnomaly)
                 }
@@ -684,7 +629,7 @@ struct SettingsPageView: View {
                         let t = newStr.trimmingCharacters(in: .whitespacesAndNewlines)
                         if t.isEmpty {
                             onCommitValue(nil)
-                        } else if let v = Double(t), v > 0 {
+                        } else if let v = Self.parseValidPositiveGB(t) {
                             onCommitValue(v)
                         }
                     }
@@ -738,6 +683,11 @@ struct SettingsPageView: View {
                         let mergedCount = appState.knownLocations.filter {
                             !$0.isInternalGapBucket && $0.canonicalDisplayName == loc.canonicalDisplayName
                         }.count
+                        let draftTrimmed = (locationDraftNames[loc.locationId] ?? loc.name).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let canSaveName = !draftTrimmed.isEmpty && draftTrimmed != loc.name
+                        let maskedSSID = Fmt.maskSSID(loc.ssid, masked: appState.settings.maskPublicIPs)
+                        let maskedGatewayMAC = Fmt.maskMAC(loc.gatewayMAC, masked: appState.settings.maskPublicIPs)
+
                         HStack(spacing: DS.Space.sm) {
                             Image(systemName: isCurrent ? "checkmark.circle.fill" : (loc.includeInISP ? "wifi.router" : "personalhotspot"))
                                 .foregroundStyle(isCurrent ? DS.Colors.statusNormal : .secondary)
@@ -750,24 +700,25 @@ struct SettingsPageView: View {
                             .font(DS.Typography.bodyMedium)
                             .frame(width: 156)
                             .onSubmit {
-                                commitLocationRename(loc)
+                                commitLocationRename(loc, showBanner: true)
                             }
 
                             Button("保存") {
-                                commitLocationRename(loc)
+                                commitLocationRename(loc, showBanner: true)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .font(DS.Typography.secondary)
                             .fixedSize()
+                            .disabled(!canSaveName)
 
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(verbatim: "\(loc.interfaceName)" + (loc.ssid.isEmpty ? "" : " · \(loc.ssid)") + (mergedCount > 1 ? " · 已合并 \(mergedCount) 条记录" : ""))
+                                Text(verbatim: "\(loc.interfaceName)" + (loc.ssid.isEmpty ? "" : " · \(maskedSSID)") + (mergedCount > 1 ? " · 已合并 \(mergedCount) 条记录" : ""))
                                     .font(DS.Typography.monoCaption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 if !loc.gatewayMAC.isEmpty {
-                                    Text(verbatim: "网关 \(loc.gatewayMAC)")
+                                    Text(verbatim: "网关 \(maskedGatewayMAC)")
                                         .font(DS.Typography.monoCaption)
                                         .foregroundStyle(.tertiary)
                                         .lineLimit(1)
@@ -779,7 +730,8 @@ struct SettingsPageView: View {
                             Toggle("归为固定宽带", isOn: Binding(
                                 get: { loc.includeInISP },
                                 set: { newInclude in
-                                    let currentName = locationDraftNames[loc.locationId] ?? loc.name
+                                    let validDraft = (locationDraftNames[loc.locationId] ?? loc.name).trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let currentName = validDraft.isEmpty ? loc.name : validDraft
                                     let siblings = appState.knownLocations.filter {
                                         !$0.isInternalGapBucket && $0.canonicalDisplayName == loc.canonicalDisplayName
                                     }
@@ -806,9 +758,9 @@ struct SettingsPageView: View {
         }
     }
 
-    private func commitLocationRename(_ loc: NetworkLocationRecord) {
+    private func commitLocationRename(_ loc: NetworkLocationRecord, showBanner: Bool) {
         let trimmed = (locationDraftNames[loc.locationId] ?? loc.name).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, trimmed != loc.name else { return }
         let siblings = appState.knownLocations.filter {
             !$0.isInternalGapBucket && $0.canonicalDisplayName == loc.canonicalDisplayName
         }
@@ -817,9 +769,17 @@ struct SettingsPageView: View {
             appState.db.updateLocation(locationId: item.locationId, name: trimmed, includeInISP: loc.includeInISP) {
                 if item.locationId == targets.last?.locationId {
                     appState.refreshAggregatedStatsAsync()
-                    statusBannerMessage = "已更新网络环境名称为「\(trimmed)」。"
+                    if showBanner {
+                        statusBanner = StatusBannerState(message: "已更新网络环境名称为「\(trimmed)」。", isError: false)
+                    }
                 }
             }
+        }
+    }
+
+    private func commitPendingLocationRenamesSilently() {
+        for loc in appState.visibleLocations {
+            commitLocationRename(loc, showBanner: false)
         }
     }
 
@@ -827,10 +787,32 @@ struct SettingsPageView: View {
 
     private var routerReconcileCard: some View {
         let cycleMacWanUp = appState.billingCycleBucket.wanUp
+        let manualTrimmed = manualRouterUpGBText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manualInvalid = !manualTrimmed.isEmpty && Self.parseValidPositiveGB(manualTrimmed) == nil
+
+        let manualRouterBytes: UInt64? = {
+            guard let manualGB = appState.settings.manualRouterWanUploadGB,
+                  manualGB.isFinite, manualGB > 0, manualGB <= 1_000_000 else {
+                return nil
+            }
+            let rawBytes = manualGB * 1_000_000_000.0
+            guard rawBytes.isFinite, rawBytes > 0, rawBytes < Double(UInt64.max) else {
+                return nil
+            }
+            return UInt64(rawBytes)
+        }()
+
+        let upnpRolloverSuspected: Bool = {
+            guard let u = upnpResult, u.totalBytesSent > 0 else { return false }
+            return u.mayHave32BitRollover || u.totalBytesSent < cycleMacWanUp
+        }()
+
         let routerTotalBytes: UInt64? = {
-            if let u = upnpResult, u.totalBytesSent > 0 { return u.totalBytesSent }
-            if let manualGB = appState.settings.manualRouterWanUploadGB, manualGB > 0 {
-                return UInt64(manualGB * 1_000_000_000.0)
+            if let m = manualRouterBytes {
+                return m
+            }
+            if let u = upnpResult, u.totalBytesSent > 0, !upnpRolloverSuspected {
+                return u.totalBytesSent
             }
             return nil
         }()
@@ -867,11 +849,21 @@ struct SettingsPageView: View {
                     TextField("例如 85", text: $manualRouterUpGBText)
                         .textFieldStyle(.roundedBorder)
                         .font(DS.Typography.monoSmall)
-                        .frame(width: 90)
+                        .frame(width: 96)
                         .onChange(of: manualRouterUpGBText) { _, val in
                             let t = val.trimmingCharacters(in: .whitespacesAndNewlines)
-                            appState.settings.manualRouterWanUploadGB = Double(t)
+                            if t.isEmpty {
+                                appState.settings.manualRouterWanUploadGB = nil
+                            } else if let valid = Self.parseValidPositiveGB(t) {
+                                appState.settings.manualRouterWanUploadGB = valid
+                            }
                         }
+                }
+
+                if manualInvalid {
+                    Text("请输入 0 ~ 1,000,000 之间的有效 GB 数值（留空可清除手动输入）。")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(DS.Colors.statusAnomaly)
                 }
 
                 if let info = upnpResult {
@@ -880,13 +872,29 @@ struct SettingsPageView: View {
                             .font(DS.Typography.secondaryMedium)
                         Text(verbatim: "WAN 累计发送：\(Fmt.bytes(info.totalBytesSent))")
                             .font(DS.Typography.monoSmall)
+                            .monospacedDigit()
                             .foregroundStyle(DS.Colors.upload)
                         Text(verbatim: "WAN 累计接收：\(Fmt.bytes(info.totalBytesReceived))")
                             .font(DS.Typography.monoSmall)
+                            .monospacedDigit()
                             .foregroundStyle(DS.Colors.download)
                     }
                     .padding(DS.Space.xs)
                     .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+
+                    if upnpRolloverSuspected {
+                        HStack(alignment: .top, spacing: DS.Space.xs) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DS.Colors.statusNotice)
+                            Text(verbatim: "路由器 UPnP 返回值（\(Fmt.bytes(info.totalBytesSent))）小于本机本周期公网上传（\(Fmt.bytes(cycleMacWanUp))），通常因家用路由器采用 32 位计数器（每满 4.29 GB 自动回绕归零）或中途重启所致。请在上方手动输入运营商账单总上传量以准确核对占比。")
+                                .font(DS.Typography.secondary)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(DS.Space.xs)
+                        .background(DS.Colors.statusNotice.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    }
                 } else if let err = upnpErrorText {
                     Text(verbatim: err)
                         .font(DS.Typography.secondary)
@@ -894,15 +902,29 @@ struct SettingsPageView: View {
                 }
 
                 if let routerBytes = routerTotalBytes, routerBytes > 0 {
-                    let sharePct = min(100.0, Double(cycleMacWanUp) / Double(routerBytes) * 100.0)
-                    HStack(spacing: DS.Space.sm) {
-                        DSStatusBadge(level: sharePct >= 70 ? .notice : .normal, customText: String(format: "本机占全家 %.1f%%", sharePct))
-                        Text(verbatim: "本周期本机公网上传 \(Fmt.bytes(cycleMacWanUp)) / 全家宽带总上行 \(Fmt.bytes(routerBytes))；其余 \(String(format: "%.1f%%", max(0, 100 - sharePct))) 来自局域网内其他联网设备。")
-                            .font(DS.Typography.secondary)
-                            .foregroundStyle(.primary.opacity(0.85))
+                    if routerBytes < cycleMacWanUp {
+                        HStack(spacing: DS.Space.xs) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DS.Colors.statusNotice)
+                            Text(verbatim: "当前输入的宽带总上传（\(Fmt.bytes(routerBytes))）小于本机本周期公网上传（\(Fmt.bytes(cycleMacWanUp))），请核对账单统计起止日期是否与当前计费周期一致。")
+                                .font(DS.Typography.secondary)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(DS.Space.xs)
+                        .background(DS.Colors.statusNotice.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    } else {
+                        let sharePct = min(100.0, Double(cycleMacWanUp) / Double(routerBytes) * 100.0)
+                        HStack(spacing: DS.Space.sm) {
+                            DSStatusBadge(level: sharePct >= 70 ? .notice : .normal, customText: String(format: "本机占全家 %.1f%%", sharePct))
+                            Text(verbatim: "本周期本机公网上传 \(Fmt.bytes(cycleMacWanUp)) / 全家宽带总上行 \(Fmt.bytes(routerBytes))；其余 \(String(format: "%.1f%%", max(0, 100 - sharePct))) 来自局域网内其他联网设备。")
+                                .font(DS.Typography.secondary)
+                                .monospacedDigit()
+                                .foregroundStyle(.primary.opacity(0.85))
+                        }
+                        .padding(DS.Space.xs)
+                        .background(DS.Colors.upload.opacity(0.08), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                     }
-                    .padding(DS.Space.xs)
-                    .background(DS.Colors.upload.opacity(0.08), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                 }
             }
         }
@@ -960,7 +982,7 @@ struct SettingsPageView: View {
                                                     .background(DS.Colors.download.opacity(0.14), in: Capsule())
                                             }
                                         }
-                                        Text(verbatim: "\(dev.ipAddress) · \(dev.macAddress)")
+                                        Text(verbatim: "\(Fmt.maskIP(dev.ipAddress, masked: appState.settings.maskPublicIPs)) · \(Fmt.maskMAC(dev.macAddress, masked: appState.settings.maskPublicIPs))")
                                             .font(DS.Typography.monoCaption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
@@ -1050,15 +1072,17 @@ struct SettingsPageView: View {
                         Label("生成报告 (A4 PDF)…", systemImage: "doc.richtext")
                     }
                     .buttonStyle(.borderedProminent)
+                    .dsPointingHand()
 
                     Button {
                         TrafficExporter.saveWithPanelAsync(format: .dailySummaryCSV, appState: appState) { outcome in
                             switch outcome {
                             case .saved(let url):
                                 lastExportedURL = url
-                                statusBannerMessage = "已导出按日汇总 CSV：\(url.lastPathComponent)"
+                                statusBanner = StatusBannerState(message: "已导出按日汇总 CSV：\(url.lastPathComponent)", isError: false)
                             case .failed(let err):
-                                statusBannerMessage = "导出按日汇总 CSV 失败：\(err)"
+                                lastExportedURL = nil
+                                statusBanner = StatusBannerState(message: "导出按日汇总 CSV 失败：\(err)", isError: true)
                             case .cancelled:
                                 break
                             }
@@ -1072,9 +1096,10 @@ struct SettingsPageView: View {
                             switch outcome {
                             case .saved(let url):
                                 lastExportedURL = url
-                                statusBannerMessage = "已导出应用按日明细 CSV：\(url.lastPathComponent)"
+                                statusBanner = StatusBannerState(message: "已导出应用按日明细 CSV：\(url.lastPathComponent)", isError: false)
                             case .failed(let err):
-                                statusBannerMessage = "导出应用明细 CSV 失败：\(err)"
+                                lastExportedURL = nil
+                                statusBanner = StatusBannerState(message: "导出应用明细 CSV 失败：\(err)", isError: true)
                             case .cancelled:
                                 break
                             }
@@ -1088,9 +1113,10 @@ struct SettingsPageView: View {
                             switch outcome {
                             case .saved(let url):
                                 lastExportedURL = url
-                                statusBannerMessage = "已导出完整 JSON：\(url.lastPathComponent)"
+                                statusBanner = StatusBannerState(message: "已导出完整 JSON：\(url.lastPathComponent)", isError: false)
                             case .failed(let err):
-                                statusBannerMessage = "导出 JSON 失败：\(err)"
+                                lastExportedURL = nil
+                                statusBanner = StatusBannerState(message: "导出 JSON 失败：\(err)", isError: true)
                             case .cancelled:
                                 break
                             }
@@ -1220,6 +1246,189 @@ struct SettingsPageView: View {
                 Divider()
                 content()
             }
+        }
+    }
+}
+
+/// 独立菜单栏与图表实时样式预览条（隔离高频 LiveRateState 订阅，实时反映样式、单位、曲线与双主题切换）
+private struct SettingsMenuBarLivePreviewStrip: View {
+    @ObservedObject var live: LiveRateState
+    let menuBarMode: MenuBarDisplayMode
+    let bandwidthUnit: BandwidthUnitFormat
+    let chartStyle: PopoverChartStyle
+    let rateScope: RateScopeMode
+    let palette: AccentPalette
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let upColor = DS.Colors.previewUpload(for: palette)
+        let downColor = DS.Colors.previewDownload(for: palette)
+        let liveUp = rateScope == .wanOnly ? live.wanUpRate : live.totalUpRate
+        let liveDown = rateScope == .wanOnly ? live.wanDownRate : live.totalDownRate
+        let hasLiveTraffic = (liveUp + liveDown) >= 50
+        let previewUp = hasLiveTraffic ? liveUp : 1_450_000.0
+        let previewDown = hasLiveTraffic ? liveDown : 8_620_000.0
+        let previewWanUp = live.wanUpRate >= 50 ? live.wanUpRate : 1_450_000.0
+
+        HStack(spacing: DS.Space.md) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "菜单栏实时预览 · \(menuBarMode.title)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    switch menuBarMode {
+                    case .iconOnly:
+                        Image(systemName: "arrow.up.arrow.down.circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.primary)
+                    case .wanUploadOnly:
+                        HStack(spacing: 2.5) {
+                            Text("↑")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(upColor)
+                            Text(verbatim: Fmt.menuRate(previewWanUp, unit: bandwidthUnit))
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                        }
+                    case .dualLine:
+                        dualRateColumn(up: previewUp, down: previewDown, upColor: upColor, downColor: downColor)
+                    case .graphAndDualLine:
+                        mirroredBarsPreview(barCount: 10, height: 16, upColor: upColor, downColor: downColor)
+                            .frame(width: 28, height: 16)
+                        dualRateColumn(up: previewUp, down: previewDown, upColor: upColor, downColor: downColor)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
+            }
+
+            Divider().frame(height: 40)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "图表与配色预览 · \(palette.title)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 10) {
+                    if chartStyle == .centeredBars {
+                        mirroredBarsPreview(barCount: 18, height: 22, upColor: upColor, downColor: downColor)
+                            .frame(width: 76, height: 22)
+                    } else {
+                        smoothAreaPreview(upColor: upColor, downColor: downColor)
+                            .frame(width: 76, height: 22)
+                    }
+
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Circle().fill(upColor).frame(width: 7, height: 7)
+                            Text("上传")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(upColor)
+                        }
+                        HStack(spacing: 4) {
+                            Circle().fill(downColor).frame(width: 7, height: 7)
+                            Text("下载")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(downColor)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(DS.Space.xs + 2)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+    }
+
+    private func dualRateColumn(up: Double, down: Double, upColor: Color, downColor: Color) -> some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            HStack(spacing: 2) {
+                Text("↑")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(upColor)
+                Text(verbatim: Fmt.menuRate(up, unit: bandwidthUnit))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+            }
+            HStack(spacing: 2) {
+                Text("↓")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(downColor)
+                Text(verbatim: Fmt.menuRate(down, unit: bandwidthUnit))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+            }
+        }
+    }
+
+    private func mirroredBarsPreview(barCount: Int, height: CGFloat, upColor: Color, downColor: Color) -> some View {
+        let sampleUp: [CGFloat] = [0.2, 0.45, 0.3, 0.8, 0.95, 0.55, 0.35, 0.7, 0.5, 0.85, 0.4, 0.6, 0.9, 0.5, 0.3, 0.65, 0.75, 0.45]
+        let sampleDown: [CGFloat] = [0.35, 0.6, 0.85, 0.5, 0.4, 0.9, 0.75, 0.45, 0.65, 0.55, 0.8, 0.4, 0.5, 0.7, 0.6, 0.85, 0.5, 0.7]
+        let halfH = max(4, (height - 2) / 2.0)
+
+        return HStack(spacing: 1.2) {
+            ForEach(0..<barCount, id: \.self) { i in
+                let u = sampleUp[i % sampleUp.count] * halfH
+                let d = sampleDown[i % sampleDown.count] * halfH
+                VStack(spacing: 0.8) {
+                    Spacer(minLength: 0)
+                    RoundedRectangle(cornerRadius: 0.8)
+                        .fill(upColor)
+                        .frame(width: 2.2, height: max(1.5, u))
+                    RoundedRectangle(cornerRadius: 0.8)
+                        .fill(downColor)
+                        .frame(width: 2.2, height: max(1.5, d))
+                    Spacer(minLength: 0)
+                }
+                .frame(height: height)
+            }
+        }
+    }
+
+    private func smoothAreaPreview(upColor: Color, downColor: Color) -> some View {
+        Canvas { ctx, size in
+            let downPts: [CGFloat] = [0.25, 0.45, 0.75, 0.52, 0.88, 0.64, 0.80]
+            let upPts: [CGFloat] = [0.15, 0.32, 0.24, 0.60, 0.42, 0.50, 0.36]
+
+            func strokeAndFill(_ norms: [CGFloat], color: Color) {
+                guard norms.count > 1 else { return }
+                let stepX = size.width / CGFloat(norms.count - 1)
+                var line = Path()
+                for (idx, val) in norms.enumerated() {
+                    let pt = CGPoint(x: CGFloat(idx) * stepX, y: size.height * (1.0 - val * 0.85))
+                    if idx == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
+                }
+                var area = line
+                area.addLine(to: CGPoint(x: size.width, y: size.height))
+                area.addLine(to: CGPoint(x: 0, y: size.height))
+                area.closeSubpath()
+                ctx.fill(area, with: .linearGradient(
+                    Gradient(colors: [color.opacity(0.32), color.opacity(0.02)]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: size.height)
+                ))
+                ctx.stroke(line, with: .color(color), lineWidth: 1.4)
+            }
+
+            strokeAndFill(downPts, color: downColor)
+            strokeAndFill(upPts, color: upColor)
         }
     }
 }

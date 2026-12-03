@@ -69,6 +69,19 @@ enum TrafficExporter {
         return utf8BOM + lines.joined(separator: "\r\n") + "\r\n"
     }
 
+    private static func scopeLabel(for filter: LocationFilterSelection, locations: [NetworkLocationRecord]) -> String {
+        switch filter {
+        case .ispCountedOnly:
+            return "仅固定宽带（已排除热点与停机补算）"
+        case .hotspotOnly:
+            return "仅手机热点"
+        case .allLocations:
+            return "全部网络合计"
+        case .single(let locId):
+            return locations.first(where: { $0.locationId == locId })?.canonicalDisplayName ?? locId
+        }
+    }
+
     private static func mergedDailyAppUsage(
         db: Database,
         locationFilter: LocationFilterSelection,
@@ -77,16 +90,39 @@ enum TrafficExporter {
         let allUsage = db.queryAllUsageHoursForExport(locationFilter: locationFilter)
         let allAttrs = db.queryAllProxyAttributionHoursForExport(locationFilter: locationFilter)
 
+        // 先在全量导出区间内按非空 bundleId 统一规范友好应用名，确保与 queryAppUsageRaw 聚合口径 100% 一致
+        var bundleToCanonicalName: [String: String] = [:]
+        for (_, r) in allUsage where !r.bundleId.isEmpty && !ProxyDetector.isProxyCore(r.process) {
+            let bKey = r.bundleId.lowercased()
+            if bundleToCanonicalName[bKey] == nil {
+                bundleToCanonicalName[bKey] = r.displayName
+            }
+        }
+        for (_, a) in allAttrs where !a.bundleId.isEmpty && a.appProcess != "__proxy_direct__" {
+            let bKey = a.bundleId.lowercased()
+            if bundleToCanonicalName[bKey] == nil {
+                bundleToCanonicalName[bKey] = a.displayName
+            }
+        }
+
         var rawByDay: [String: [AppUsageRow]] = [:]
         var attrsByDay: [String: [ProxyAttributionRow]] = [:]
         var allDays = Set<String>()
 
-        for (hTs, r) in allUsage {
+        for (hTs, var r) in allUsage {
+            if !ProxyDetector.isProxyCore(r.process), !r.bundleId.isEmpty,
+               let canonical = bundleToCanonicalName[r.bundleId.lowercased()] {
+                r.displayName = canonical
+            }
             let dKey = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
             allDays.insert(dKey)
             rawByDay[dKey, default: []].append(r)
         }
-        for (hTs, a) in allAttrs {
+        for (hTs, var a) in allAttrs {
+            if a.appProcess != "__proxy_direct__", !a.bundleId.isEmpty,
+               let canonical = bundleToCanonicalName[a.bundleId.lowercased()] {
+                a.displayName = canonical
+            }
             let dKey = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
             allDays.insert(dKey)
             attrsByDay[dKey, default: []].append(a)
@@ -150,7 +186,9 @@ enum TrafficExporter {
     static func generateFullJSON(
         db: Database,
         locationFilter: LocationFilterSelection = .ispCountedOnly,
-        overrides: [String: AppCategory] = [:]
+        overrides: [String: AppCategory] = [:],
+        includeAllLocations: Bool = false,
+        maskSensitiveInfo: Bool = false
     ) -> Data? {
         struct DailyRecord: Codable {
             let date: String
@@ -179,66 +217,190 @@ enum TrafficExporter {
             let lanDownloadBytes: UInt64
         }
 
+        struct LocationBreakdownRecord: Codable {
+            let locationId: String
+            let name: String
+            let ssid: String
+            let interfaceName: String
+            let includeInISP: Bool
+            let wanUploadBytes: UInt64
+            let wanDownloadBytes: UInt64
+            let idleWanUploadBytes: UInt64
+            let lanUploadBytes: UInt64
+            let lanDownloadBytes: UInt64
+            let unclassifiedUploadBytes: UInt64
+            let unclassifiedDownloadBytes: UInt64
+            let totalUploadBytes: UInt64
+            let totalDownloadBytes: UInt64
+            let dailySummary: [DailyRecord]
+        }
+
         struct ExportPayload: Codable {
             let app: String
             let version: String
             let exportedAt: Date
             let locationFilter: String
+            let exportScope: String
+            let privacyMasked: Bool
+            let locationScopeDescription: String
             let unitStandard: String
             let accountingNote: String
             let dailySummary: [DailyRecord]
             let appDailyBreakdown: [AppDailyRecord]
+            let allLocationsDailySummary: [DailyRecord]
+            let allLocationsAppDailyBreakdown: [AppDailyRecord]
+            let locations: [LocationBreakdownRecord]
         }
 
-        let allHours = db.queryAllTotalsHoursForExport(locationFilter: locationFilter)
-        var dayMap: [String: TrafficBucket] = [:]
-        for (hTs, b) in allHours {
-            let k = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
-            dayMap[k, default: TrafficBucket()].add(b)
+        func makeDailyRecords(from hours: [(hourTs: Int, bucket: TrafficBucket)]) -> [DailyRecord] {
+            var dayMap: [String: TrafficBucket] = [:]
+            for (hTs, b) in hours {
+                let k = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
+                dayMap[k, default: TrafficBucket()].add(b)
+            }
+            return dayMap.keys.sorted().map { k -> DailyRecord in
+                let b = dayMap[k] ?? TrafficBucket()
+                return DailyRecord(
+                    date: k,
+                    wanUploadBytes: b.wanUp,
+                    wanDownloadBytes: b.wanDown,
+                    idleWanUploadBytes: b.idleWanUp,
+                    lanUploadBytes: b.lanUp,
+                    lanDownloadBytes: b.lanDown,
+                    unclassifiedUploadBytes: b.unclassifiedUp,
+                    unclassifiedDownloadBytes: b.unclassifiedDown,
+                    totalUploadBytes: b.totalUp,
+                    totalDownloadBytes: b.totalDown
+                )
+            }
         }
-        let dailySummary = dayMap.keys.sorted().map { k -> DailyRecord in
-            let b = dayMap[k] ?? TrafficBucket()
-            return DailyRecord(
-                date: k,
-                wanUploadBytes: b.wanUp,
-                wanDownloadBytes: b.wanDown,
-                idleWanUploadBytes: b.idleWanUp,
-                lanUploadBytes: b.lanUp,
-                lanDownloadBytes: b.lanDown,
-                unclassifiedUploadBytes: b.unclassifiedUp,
-                unclassifiedDownloadBytes: b.unclassifiedDown,
-                totalUploadBytes: b.totalUp,
-                totalDownloadBytes: b.totalDown
+
+        func makeAppRecords(from mergedApps: [(day: String, row: AppUsageRow)]) -> [AppDailyRecord] {
+            mergedApps.map { item -> AppDailyRecord in
+                let r = item.row
+                return AppDailyRecord(
+                    date: item.day,
+                    displayName: r.displayName,
+                    category: r.category.rawValue,
+                    isProxiedEstimate: r.isProxiedEstimate,
+                    process: r.process,
+                    bundleId: r.bundleId,
+                    wanUploadBytes: r.wanUp,
+                    wanDownloadBytes: r.wanDown,
+                    idleWanUploadBytes: r.idleWanUp,
+                    lanUploadBytes: r.lanUp,
+                    lanDownloadBytes: r.lanDown
+                )
+            }
+        }
+
+        let knownLocations = db.fetchAllLocationsForExport()
+        let filteredHours = db.queryAllTotalsHoursForExport(locationFilter: locationFilter)
+        let dailySummary = makeDailyRecords(from: filteredHours)
+        let appBreakdown = makeAppRecords(from: mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides))
+
+        let exportFullArchive = includeAllLocations || (locationFilter == .allLocations)
+        let allLocationsHours = exportFullArchive
+            ? ((locationFilter == .allLocations) ? filteredHours : db.queryAllTotalsHoursForExport(locationFilter: .allLocations))
+            : filteredHours
+        let allLocationsDaily = exportFullArchive
+            ? ((locationFilter == .allLocations) ? dailySummary : makeDailyRecords(from: allLocationsHours))
+            : dailySummary
+        let allLocationsApps = exportFullArchive
+            ? ((locationFilter == .allLocations) ? appBreakdown : makeAppRecords(from: mergedDailyAppUsage(db: db, locationFilter: .allLocations, overrides: overrides)))
+            : appBreakdown
+
+        let rawByLocAndHour = db.queryAllTotalsByLocationAndHourForExport()
+        var hoursByLocId: [String: [(hourTs: Int, bucket: TrafficBucket)]] = [:]
+        var totalsByLocId: [String: TrafficBucket] = [:]
+        for (locId, hTs, b) in rawByLocAndHour {
+            hoursByLocId[locId, default: []].append((hTs, b))
+            totalsByLocId[locId, default: TrafficBucket()].add(b)
+        }
+
+        var locMetaMap: [String: NetworkLocationRecord] = [:]
+        for loc in knownLocations {
+            locMetaMap[loc.locationId] = loc
+        }
+
+        func locationMatchesCurrentFilter(_ locId: String) -> Bool {
+            switch locationFilter {
+            case .allLocations:
+                return true
+            case .ispCountedOnly:
+                return locMetaMap[locId]?.includeInISP == true
+            case .hotspotOnly:
+                return locMetaMap[locId]?.includeInISP == false
+            case .single(let targetId):
+                if locId == targetId { return true }
+                if let targetName = locMetaMap[targetId]?.name, !targetName.isEmpty {
+                    return locMetaMap[locId]?.name == targetName
+                }
+                return false
+            }
+        }
+
+        let candidateLocIds = Set(locMetaMap.keys).union(totalsByLocId.keys).sorted()
+        let scopedLocIds = exportFullArchive
+            ? candidateLocIds
+            : candidateLocIds.filter { locationMatchesCurrentFilter($0) }
+
+        func sanitizeLocationName(_ rawName: String, rawSSID: String) -> String {
+            guard maskSensitiveInfo else { return rawName }
+            if !rawSSID.isEmpty && rawName == rawSSID {
+                return Fmt.maskSSID(rawSSID, masked: true)
+            }
+            return Fmt.maskIP(rawName, masked: true)
+        }
+
+        let locationRecords: [LocationBreakdownRecord] = scopedLocIds.map { locId in
+            let meta = locMetaMap[locId]
+            let tot = totalsByLocId[locId] ?? TrafficBucket()
+            let locDaily = makeDailyRecords(from: hoursByLocId[locId] ?? [])
+            let rawSSID = meta?.ssid ?? ""
+            let rawName = meta?.name ?? locId
+            let outSSID = maskSensitiveInfo ? Fmt.maskSSID(rawSSID, masked: true) : rawSSID
+            let outName = sanitizeLocationName(rawName, rawSSID: rawSSID)
+            let outLocId = (maskSensitiveInfo && locId.contains(":")) ? Fmt.maskMAC(locId, masked: true) : locId
+            return LocationBreakdownRecord(
+                locationId: outLocId,
+                name: outName,
+                ssid: outSSID,
+                interfaceName: meta?.interfaceName ?? "",
+                includeInISP: meta?.includeInISP ?? false,
+                wanUploadBytes: tot.wanUp,
+                wanDownloadBytes: tot.wanDown,
+                idleWanUploadBytes: tot.idleWanUp,
+                lanUploadBytes: tot.lanUp,
+                lanDownloadBytes: tot.lanDown,
+                unclassifiedUploadBytes: tot.unclassifiedUp,
+                unclassifiedDownloadBytes: tot.unclassifiedDown,
+                totalUploadBytes: tot.totalUp,
+                totalDownloadBytes: tot.totalDown,
+                dailySummary: locDaily
             )
         }
 
-        let mergedApps = mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides)
-        let appBreakdown = mergedApps.map { item -> AppDailyRecord in
-            let r = item.row
-            return AppDailyRecord(
-                date: item.day,
-                displayName: r.displayName,
-                category: r.category.rawValue,
-                isProxiedEstimate: r.isProxiedEstimate,
-                process: r.process,
-                bundleId: r.bundleId,
-                wanUploadBytes: r.wanUp,
-                wanDownloadBytes: r.wanDown,
-                idleWanUploadBytes: r.idleWanUp,
-                lanUploadBytes: r.lanUp,
-                lanDownloadBytes: r.lanDown
-            )
-        }
+        let rawScopeDesc = scopeLabel(for: locationFilter, locations: knownLocations)
+        let outScopeDesc = maskSensitiveInfo ? Fmt.maskIP(Fmt.maskSSID(rawScopeDesc, masked: true), masked: true) : rawScopeDesc
 
         let payload = ExportPayload(
             app: "NetMeter",
             version: "3.5.0",
             exportedAt: Date(),
             locationFilter: locationFilter.storageKey,
+            exportScope: exportFullArchive ? "all_locations_archive" : "filtered_scope_only",
+            privacyMasked: maskSensitiveInfo,
+            locationScopeDescription: outScopeDesc,
             unitStandard: "十进制 (1 GB = 1,000,000,000 Bytes)",
-            accountingNote: "公网 = 可追溯公网连接增量之和（经本地代理流量已按标准归因引擎合入真实客户端且守恒不重计）；局域网 = 私网/链路本地/自定义CIDR连接增量之和；未归类 = 物理网卡总计 - 公网 - 局域网。",
+            accountingNote: exportFullArchive
+                ? "公网 = 可追溯公网连接增量之和（经本地代理流量已按每小时每位置父核物理上限核验合入真实客户端且守恒不重计）；局域网 = 私网/链路本地/自定义CIDR连接增量之和；未归类 = 物理网卡总计 - 公网 - 局域网。本次导出已按用户选择包含全部网络位置归档明细。"
+                : "公网 = 可追溯公网连接增量之和（经本地代理流量已按每小时每位置父核物理上限核验合入真实客户端且守恒不重计）；局域网 = 私网/链路本地/自定义CIDR连接增量之和；未归类 = 物理网卡总计 - 公网 - 局域网。本次导出严格限定于当前所选网络范围，不含其他网络位置。",
             dailySummary: dailySummary,
-            appDailyBreakdown: appBreakdown
+            appDailyBreakdown: appBreakdown,
+            allLocationsDailySummary: allLocationsDaily,
+            allLocationsAppDailyBreakdown: allLocationsApps,
+            locations: locationRecords
         )
 
         let enc = JSONEncoder()
@@ -260,6 +422,9 @@ enum TrafficExporter {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
 
+        var includeAllCheck: NSButton? = nil
+        var maskPrivacyCheck: NSButton? = nil
+
         switch format {
         case .dailySummaryCSV:
             panel.title = "导出按日汇总 CSV"
@@ -268,8 +433,30 @@ enum TrafficExporter {
             panel.title = "导出按应用按日明细 CSV"
             panel.nameFieldStringValue = "NetMeter-应用明细-\(stamp).csv"
         case .fullJSON:
-            panel.title = "导出完整 JSON 数据"
-            panel.nameFieldStringValue = "NetMeter-完整导出-\(stamp).json"
+            panel.title = "导出 JSON 流量数据"
+            panel.nameFieldStringValue = "NetMeter-流量导出-\(stamp).json"
+            let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 54))
+            let scopeBtn = NSButton(
+                checkboxWithTitle: "包含其他网络位置的全量归档备份（不勾选则仅导出当前所选网络范围）",
+                target: nil,
+                action: nil
+            )
+            scopeBtn.frame = NSRect(x: 12, y: 28, width: 396, height: 20)
+            scopeBtn.state = (appState.locationFilter == .allLocations) ? .on : .off
+
+            let maskBtn = NSButton(
+                checkboxWithTitle: "对 Wi‑Fi 名称 (SSID)、网关 MAC 与敏感地址执行隐私脱敏",
+                target: nil,
+                action: nil
+            )
+            maskBtn.frame = NSRect(x: 12, y: 4, width: 396, height: 20)
+            maskBtn.state = appState.settings.maskPublicIPs ? .on : .off
+
+            accessory.addSubview(scopeBtn)
+            accessory.addSubview(maskBtn)
+            panel.accessoryView = accessory
+            includeAllCheck = scopeBtn
+            maskPrivacyCheck = maskBtn
         }
 
         guard panel.runModal() == .OK, let url = panel.url else {
@@ -279,9 +466,19 @@ enum TrafficExporter {
         let db = appState.db
         let locFilter = appState.locationFilter
         let overrides = appState.settings.appCategoryOverrides
+        let includeAll = (includeAllCheck?.state == .on) || (locFilter == .allLocations)
+        let maskSensitive = (maskPrivacyCheck?.state == .on)
         appState.collector.flushPendingAsync {
             db.runExportOnBackgroundQueue(work: { database in
-                Self.writeExport(format: format, db: database, locationFilter: locFilter, overrides: overrides, to: url)
+                Self.writeExport(
+                    format: format,
+                    db: database,
+                    locationFilter: locFilter,
+                    overrides: overrides,
+                    includeAllLocations: includeAll,
+                    maskSensitiveInfo: maskSensitive,
+                    to: url
+                )
             }, completion: { errStr in
                 if let errStr {
                     completion(.failed(errStr))
@@ -297,6 +494,8 @@ enum TrafficExporter {
         db: Database,
         locationFilter: LocationFilterSelection = .ispCountedOnly,
         overrides: [String: AppCategory] = [:],
+        includeAllLocations: Bool = false,
+        maskSensitiveInfo: Bool = false,
         to url: URL
     ) -> String? {
         do {
@@ -308,7 +507,13 @@ enum TrafficExporter {
                 let csv = generateAppDailyDetailCSV(db: db, locationFilter: locationFilter, overrides: overrides)
                 try csv.write(to: url, atomically: true, encoding: .utf8)
             case .fullJSON:
-                guard let data = generateFullJSON(db: db, locationFilter: locationFilter, overrides: overrides) else {
+                guard let data = generateFullJSON(
+                    db: db,
+                    locationFilter: locationFilter,
+                    overrides: overrides,
+                    includeAllLocations: includeAllLocations,
+                    maskSensitiveInfo: maskSensitiveInfo
+                ) else {
                     return "生成 JSON 数据失败"
                 }
                 try data.write(to: url, options: .atomic)

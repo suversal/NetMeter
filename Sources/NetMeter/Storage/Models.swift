@@ -1,6 +1,6 @@
 import Foundation
 
-/// 三口径流量汇总 + 空闲时公网上传累计（见 PRD-v2 1.5 与 PRD-v3 A3）
+/// 三口径流量汇总 + 空闲时公网上传/下载累计（见 PRD-v2 1.5 与 PRD-v3 A3）
 struct TrafficBucket: Equatable, Sendable, Codable {
     var wanUp: UInt64 = 0
     var wanDown: UInt64 = 0
@@ -9,6 +9,7 @@ struct TrafficBucket: Equatable, Sendable, Codable {
     var totalUp: UInt64 = 0
     var totalDown: UInt64 = 0
     var idleWanUp: UInt64 = 0
+    var idleWanDown: UInt64 = 0
 
     var unclassifiedUp: UInt64 {
         let classified = wanUp &+ lanUp
@@ -28,6 +29,7 @@ struct TrafficBucket: Equatable, Sendable, Codable {
         totalUp &+= other.totalUp
         totalDown &+= other.totalDown
         idleWanUp &+= other.idleWanUp
+        idleWanDown &+= other.idleWanDown
     }
 }
 
@@ -132,7 +134,7 @@ struct AppUsageRow: Identifiable, Equatable, Sendable {
     var grandTotal: UInt64 { wanUp &+ wanDown &+ lanUp &+ lanDown }
 }
 
-/// U12 经代理应用归因估算记录（含空闲时经代理上传估算）
+/// U12 经代理应用归因估算记录（含空闲时经代理上传估算与 8 段迷你趋势）
 struct ProxyAttributionRow: Identifiable, Equatable, Sendable {
     var id: String { "\(proxyProcess)|\(mergeKey)" }
     var mergeKey: String {
@@ -147,6 +149,7 @@ struct ProxyAttributionRow: Identifiable, Equatable, Sendable {
     var estWanUp: UInt64
     var estWanDown: UInt64
     var estIdleWanUp: UInt64 = 0
+    var trendSparkline: [Double] = []
 }
 
 /// 实时活跃连接模型
@@ -169,6 +172,9 @@ struct ActiveConnection: Identifiable, Equatable, Sendable {
     let downRate: Double
     let totalBytesOut: UInt64
     let totalBytesIn: UInt64
+    var remoteHostname: String = ""
+    var viaProxy: Bool = false
+    var proxyChain: String = ""
 }
 
 /// A7 网络位置记录
@@ -308,7 +314,111 @@ struct HeatmapCell: Identifiable, Equatable, Sendable {
     var id: Int { weekday * 24 + hour }
     let weekday: Int
     let hour: Int
-    var wanUpBytes: UInt64
+    var bucket: TrafficBucket
+
+    var wanUpBytes: UInt64 {
+        get { bucket.wanUp }
+        set { bucket.wanUp = newValue }
+    }
+
+    init(weekday: Int, hour: Int, wanUpBytes: UInt64) {
+        self.weekday = weekday
+        self.hour = hour
+        self.bucket = TrafficBucket(wanUp: wanUpBytes)
+    }
+
+    init(weekday: Int, hour: Int, bucket: TrafficBucket) {
+        self.weekday = weekday
+        self.hour = hour
+        self.bucket = bucket
+    }
+}
+
+/// 概览页「周期公网」可切换的统计范围
+enum OverviewCycleMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case billingCycle = "billing"
+    case calendarMonth = "month"
+    case last7Days = "7d"
+    case last30Days = "30d"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .billingCycle: return "本账单周期"
+        case .calendarMonth: return "本自然月"
+        case .last7Days: return "近 7 天"
+        case .last30Days: return "近 30 天"
+        }
+    }
+}
+
+/// 概览页全宽趋势图时间跨度（覆盖秒级实时 1m/5m/10m 与中长周期 1h/7h/1天/7天/14天/30天）
+enum OverviewTrendWindow: String, CaseIterable, Identifiable, Sendable {
+    case m1 = "1m"
+    case m5 = "5m"
+    case m10 = "10m"
+    case h1 = "1h"
+    case h7 = "7h"
+    case d1 = "1天"
+    case d7 = "7天"
+    case d14 = "14天"
+    case d30 = "30天"
+
+    var id: String { rawValue }
+
+    var isLiveRateWindow: Bool {
+        switch self {
+        case .m1, .m5, .m10: return true
+        default: return false
+        }
+    }
+
+    var liveMinutes: Int {
+        switch self {
+        case .m1: return 1
+        case .m5: return 5
+        case .m10: return 10
+        default: return 5
+        }
+    }
+
+    var bucketSeconds: Int {
+        switch self {
+        case .m1, .m5, .m10: return 2
+        case .h1: return 60
+        case .h7: return 600
+        case .d1: return 3600
+        case .d7: return 6 * 3600
+        case .d14: return 86400
+        case .d30: return 86400
+        }
+    }
+
+    var totalSlots: Int {
+        switch self {
+        case .m1: return 30
+        case .m5: return 150
+        case .m10: return 300
+        case .h1: return 60
+        case .h7: return 42
+        case .d1: return 24
+        case .d7: return 28
+        case .d14: return 14
+        case .d30: return 30
+        }
+    }
+}
+
+struct OverviewTrendPoint: Identifiable, Equatable, Sendable {
+    var id: Int { slotTs }
+    let slotTs: Int
+    let endTs: Int
+    let label: String
+    let tooltipTitle: String
+    var bucket: TrafficBucket
+
+    var date: Date { Date(timeIntervalSince1970: TimeInterval(slotTs)) }
 }
 
 enum AppTimeRange: String, CaseIterable, Identifiable, Sendable {

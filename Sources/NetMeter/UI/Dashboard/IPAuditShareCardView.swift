@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - 1. 任意目标 IP / 域名情报查询台卡片（对标 ping0.cc/<IP> & bgp.tools）
+// MARK: - 1. 任意目标 IP / 域名情报查询台卡片
 
 struct CustomTargetIntelligenceCard: View {
     @ObservedObject var audit: IPPrivacyAuditService
@@ -123,7 +123,7 @@ struct CustomTargetIntelligenceCard: View {
                                 .font(.system(size: 11.5, weight: .medium))
                             Spacer()
                             if !rep.deepIntel.ptrHostname.isEmpty {
-                                Text(verbatim: "PTR: \(rep.deepIntel.ptrHostname)")
+                                Text(verbatim: "PTR: \(maskIfNeeded(rep.deepIntel.ptrHostname))")
                                     .font(DS.Typography.monoCaption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -134,7 +134,7 @@ struct CustomTargetIntelligenceCard: View {
                             Image(systemName: "point.3.connected.trianglepath.dotted")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(DS.Colors.download)
-                            Text(verbatim: rep.deepIntel.bgpRouteSummary)
+                            Text(verbatim: maskIfNeeded(rep.deepIntel.bgpRouteSummary))
                                 .font(DS.Typography.secondary)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -234,6 +234,7 @@ struct NodeComparisonBannerCard: View {
                 Spacer()
                 Text(verbatim: "健康 \(snap.healthScore) 分")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(scoreBetter ? DS.Colors.statusNormal : .primary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
@@ -277,6 +278,7 @@ struct NodeComparisonBannerCard: View {
                 .foregroundStyle(.secondary)
             Text(verbatim: v)
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(highlightGood ? DS.Colors.statusNormal : .primary)
                 .lineLimit(1)
         }
@@ -298,13 +300,13 @@ struct ProtocolAndPortStackCard: View {
         DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.md) {
                 HStack {
-                    Image(systemName: "Lock.laptopcomputer".lowercased() == "lock.laptopcomputer" ? "lock.shield.fill" : "lock.shield.fill")
+                    Image(systemName: "lock.shield.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DS.Colors.download)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("现代加密协议栈、隧道接管阶差、Path MTU 与出站端口通透性")
                             .font(DS.Typography.sectionTitle)
-                        Text("对标 1.1.1.1/help 与 portquiz.net：原生探测 HTTP/3 (QUIC)、TLS 1.3 + ECH 加密 SNI、不分片 MTU 及 SSH/邮件端口封禁")
+                        Text("原生探测 HTTP/3 (QUIC)、TLS 1.3 + ECH 加密 SNI、不分片最大传输单元 (MTU) 及 SSH/邮件常用出站端口连通性")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -511,6 +513,7 @@ enum IPAuditShareExporter {
     static func renderShareCardImage(audit: IPPrivacyAuditService, maskIPs: Bool) -> NSImage? {
         let view = IPAuditShareCardGraphic(audit: audit, maskIPs: maskIPs)
             .environment(\.colorScheme, .dark)
+            .environment(\.dsPalette, DS.activePalette)
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2.0
         return renderer.nsImage
@@ -520,6 +523,7 @@ enum IPAuditShareExporter {
 private struct IPAuditShareCardGraphic: View {
     let audit: IPPrivacyAuditService
     let maskIPs: Bool
+    @Environment(\.dsPalette) private var dsPalette
 
     private func fmtIP(_ raw: String) -> String {
         guard !raw.isEmpty else { return "—" }
@@ -527,12 +531,17 @@ private struct IPAuditShareCardGraphic: View {
     }
 
     var body: some View {
+        let _ = dsPalette
         let g = audit.globalExitProfile ?? audit.directProfile
         let bl = audit.blacklistReport
         let deep = audit.deepIntelReport
         let proto = audit.protocolStackReport
+        let hasScanned = audit.hasAnyCompletedDimension
         let score = audit.overallHealthScore
         let unlocked = audit.streamingItems.filter { $0.state == .unlocked || $0.state == .partial }.count
+        let scoreTint: Color = !hasScanned
+            ? DS.Colors.downloadBright
+            : (score >= 85 ? DS.Colors.statusNormal : (score >= 65 ? DS.Colors.statusNotice : DS.Colors.statusAnomaly))
 
         VStack(alignment: .leading, spacing: 14) {
             // Header
@@ -545,22 +554,24 @@ private struct IPAuditShareCardGraphic: View {
                         if maskIPs {
                             Text("IP 已脱敏保护")
                                 .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.35, green: 0.78, blue: 0.98))
+                                .foregroundStyle(DS.Colors.downloadBright)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.10), in: Capsule())
+                                .background(DS.Colors.download.opacity(0.18), in: Capsule())
                         }
                     }
                     Text(verbatim: "生成时间 \(Fmt.fullDateTimeFormatter.string(from: Date())) · 原生零依赖多协议实测")
                         .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.60))
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text(verbatim: "\(score)")
+                    Text(verbatim: hasScanned ? "\(score)" : "—")
                         .font(.system(size: 28, weight: .heavy, design: .rounded))
-                        .foregroundStyle(score >= 85 ? Color.green : Color.orange)
-                    Text("综合健康分 / 100")
+                        .monospacedDigit()
+                        .foregroundStyle(scoreTint)
+                    Text(hasScanned ? "综合健康分 / 100" : "尚未执行体检")
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.65))
                 }
@@ -573,9 +584,10 @@ private struct IPAuditShareCardGraphic: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("当前全局出口画像")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(DS.Colors.uploadBright)
                     Text(verbatim: "\(g?.flagEmoji ?? "🌐") \(fmtIP(g?.ip ?? "待检测"))")
                         .font(.system(size: 17, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(.white)
                     Text(verbatim: "\(g?.locationDisplay ?? "—") · \(g?.asn ?? "") \(g?.org ?? g?.isp ?? "")")
                         .font(.system(size: 10.5))
@@ -587,9 +599,9 @@ private struct IPAuditShareCardGraphic: View {
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 5) {
-                    shareBadgeRow("血统与原生性", "\(deep.isCompleted ? deep.lineageClass.rawValue : (g?.ipTypeBadge ?? "—")) · \(bl.nativeness.badgeText)")
-                    shareBadgeRow("Google 定位与风控", "\(deep.googleDriftLabel) · \(deep.googleRiskBadge)")
-                    shareBadgeRow("黑名单与 BGP 上游", "RBL 命中 \(bl.hitCount)/\(max(6, bl.nodes.count)) · \(deep.bgpRouteSummary)")
+                    shareBadgeRow("血统与原生性", "\(deep.isCompleted ? deep.lineageClass.rawValue : (g?.ipTypeBadge ?? "—")) · \(bl.isCompleted ? bl.nativeness.badgeText : "待检测")")
+                    shareBadgeRow("Google 定位与风控", deep.isCompleted ? "\(deep.googleDriftLabel) · \(deep.googleRiskBadge)" : "待检测")
+                    shareBadgeRow("黑名单与 BGP 上游", bl.isCompleted ? "RBL 命中 \(bl.hitCount)/\(max(6, bl.nodes.count)) · \(fmtIP(deep.bgpRouteSummary))" : "RBL 待检测 · \(fmtIP(deep.bgpRouteSummary))")
                 }
                 .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -600,6 +612,7 @@ private struct IPAuditShareCardGraphic: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("流媒体、AI 与区域服务解锁 (\(unlocked)/\(audit.streamingItems.count))")
                     .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
                     .foregroundStyle(.white.opacity(0.75))
 
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
@@ -607,7 +620,7 @@ private struct IPAuditShareCardGraphic: View {
                         let ok = item.state == .unlocked || item.state == .partial
                         HStack(spacing: 4) {
                             Circle()
-                                .fill(item.state == .pending ? Color.gray : (ok ? Color.green : Color.red))
+                                .fill(item.state == .pending ? DS.Colors.unclassified : (ok ? DS.Colors.statusNormal : DS.Colors.statusAnomaly))
                                 .frame(width: 6, height: 6)
                             Text(verbatim: item.serviceName)
                                 .font(.system(size: 10, weight: .semibold))
@@ -616,7 +629,7 @@ private struct IPAuditShareCardGraphic: View {
                             Spacer(minLength: 2)
                             Text(verbatim: item.regionCode.isEmpty ? item.state.rawValue : item.regionCode)
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(ok ? Color.green : .white.opacity(0.6))
+                                .foregroundStyle(ok ? DS.Colors.statusNormal : .white.opacity(0.6))
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 7)
@@ -627,12 +640,18 @@ private struct IPAuditShareCardGraphic: View {
             }
 
             // Protocol, Privacy, NAT & IPv6 Footer
+            let hasPrivacyScan = audit.dnsLeakReport.isCompleted || audit.webrtcReport.isCompleted
+            let privacyText: String = !hasPrivacyScan
+                ? "待检测"
+                : ((audit.dnsLeakReport.level == .anomaly || audit.webrtcReport.level == .anomaly) ? "存在泄露" : "安全隔离")
+            let v6ScoreText: String = audit.ipv6Report.isCompleted ? "\(audit.ipv6Report.scoreOutOfTen)/10" : "待评分"
+            let bloatText: String = audit.bufferbloatReport.isCompleted ? ("膨胀 " + audit.bufferbloatReport.grade) : "待检测"
             HStack(spacing: 8) {
                 footerStat("HTTP/3 QUIC", proto.isCompleted ? (proto.http3QuicSupported ? "支持" : "受阻") : "—")
                 footerStat("TLS / ECH", proto.isCompleted ? "\(proto.tlsVersionLabel) · \(proto.echSupported ? "ECH" : "明文")" : "—")
-                footerStat("Path MTU", proto.pathMTU > 0 ? "\(proto.pathMTU) B" : "常规")
-                footerStat("DNS / WebRTC", (audit.dnsLeakReport.level == .anomaly || audit.webrtcReport.level == .anomaly) ? "存在泄露" : "安全隔离")
-                footerStat("UDP NAT / IPv6", "\(audit.ipv6Report.scoreOutOfTen)/10 · \(audit.bufferbloatReport.isCompleted ? "膨胀 " + audit.bufferbloatReport.grade : "就绪")")
+                footerStat("Path MTU", proto.pathMTU > 0 ? "\(proto.pathMTU) B" : (proto.isCompleted ? "常规" : "—"))
+                footerStat("DNS / WebRTC", privacyText)
+                footerStat("UDP NAT / IPv6", "\(v6ScoreText) · \(bloatText)")
             }
         }
         .padding(20)
@@ -640,8 +659,8 @@ private struct IPAuditShareCardGraphic: View {
         .background(
             LinearGradient(
                 colors: [
-                    Color(red: 0.08, green: 0.10, blue: 0.16),
-                    Color(red: 0.05, green: 0.06, blue: 0.10),
+                    DS.Colors.brandNavyTop,
+                    DS.Colors.brandNavyBottom,
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -649,7 +668,7 @@ private struct IPAuditShareCardGraphic: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                .strokeBorder(DS.Colors.download.opacity(0.28), lineWidth: 1)
         )
     }
 

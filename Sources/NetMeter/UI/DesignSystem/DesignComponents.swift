@@ -153,14 +153,16 @@ private struct DSCardHoverModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if enabled {
-            content.onHover { hovering in
-                if hovering && DSScrollActivityMonitor.shared.isLiveScrolling {
-                    return
+            content
+                .animation(DS.Motion.hoverMicro, value: isHovered)
+                .onHover { hovering in
+                    if hovering && DSScrollActivityMonitor.shared.isLiveScrolling {
+                        return
+                    }
+                    if isHovered != hovering {
+                        isHovered = hovering
+                    }
                 }
-                if isHovered != hovering {
-                    isHovered = hovering
-                }
-            }
         } else {
             content
         }
@@ -249,6 +251,7 @@ struct DSStatusBadge: View {
             DSStatusDot(level: level, size: 6.5)
             Text(verbatim: customText ?? level.rawValue)
                 .font(.system(size: 11, weight: .semibold))
+                .monospacedDigit()
                 .foregroundStyle(level.color)
         }
         .padding(.horizontal, 8)
@@ -282,19 +285,38 @@ struct DSSegmentedControl<Value: Hashable>: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var segmentNS
+    @State private var thumbSelection: Value
+
+    init(
+        selection: Binding<Value>,
+        options: [DSSegmentedOption<Value>],
+        height: CGFloat = 26,
+        fontSize: CGFloat = 11.5,
+        horizontalPadding: CGFloat = 10
+    ) {
+        self._selection = selection
+        self.options = options
+        self.height = height
+        self.fontSize = fontSize
+        self.horizontalPadding = horizontalPadding
+        self._thumbSelection = State(initialValue: selection.wrappedValue)
+    }
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options) { opt in
-                let isSelected = (selection == opt.value)
+                let isSelected = (thumbSelection == opt.value)
                 Button {
+                    guard selection != opt.value else { return }
+                    // 仅对胶囊滑块自身执行 120Hz 丝滑位移动画，严禁用全局 withAnimation 包裹外部 selection 导致重型 Table / Chart 形变掉帧
                     if DS.Motion.shouldReduceMotion {
-                        selection = opt.value
+                        thumbSelection = opt.value
                     } else {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
-                            selection = opt.value
+                        withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
+                            thumbSelection = opt.value
                         }
                     }
+                    selection = opt.value
                 } label: {
                     HStack(spacing: 4) {
                         if let icon = opt.icon {
@@ -331,6 +353,18 @@ struct DSSegmentedControl<Value: Hashable>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
+            }
+        }
+        .onChange(of: selection) { _, newVal in
+            if thumbSelection != newVal {
+                if DS.Motion.shouldReduceMotion {
+                    thumbSelection = newVal
+                } else {
+                    withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
+                        thumbSelection = newVal
+                    }
+                }
             }
         }
         .padding(2)
@@ -384,6 +418,7 @@ struct DSFilterPill: View {
             )
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
         .fixedSize(horizontal: true, vertical: false)
     }
 }
@@ -435,8 +470,10 @@ struct DSInfoTipIcon: View {
         Image(systemName: "info.circle")
             .font(.system(size: 11.5, weight: .regular))
             .foregroundStyle(.tertiary)
-            .frame(width: 16, height: 16)
+            .frame(width: 20, height: 20)
             .contentShape(Rectangle())
+            .accessibilityLabel("说明")
+            .accessibilityHint(text)
             .dsTooltip(text, id: id, preferredEdge: preferredEdge)
     }
 }
@@ -475,6 +512,7 @@ struct DSEmptyStateView: View {
                         .padding(.vertical, 5)
                 }
                 .buttonStyle(.borderedProminent)
+                .dsPointingHand()
                 .padding(.top, DS.Space.xxs)
             }
         }
@@ -490,8 +528,10 @@ struct DSProgressRing: View {
     var lineWidth: CGFloat = 4.5
     var tint: Color = DS.Colors.upload
     var showPercentageText: Bool = true
+    @Environment(\.dsPalette) private var dsPalette
 
     var body: some View {
+        let _ = dsPalette
         let clamped = min(max(progress, 0), 1.0)
         ZStack {
             Circle()
@@ -500,10 +540,10 @@ struct DSProgressRing: View {
                 .trim(from: 0, to: clamped)
                 .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(.easeOut(duration: 0.25), value: clamped)
+                .animation(DS.Motion.panelTransition, value: clamped)
             if showPercentageText {
                 Text(String(format: "%.0f%%", min(999, progress * 100)))
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
@@ -686,10 +726,26 @@ struct DSPlotFloatingTooltip<Content: View>: View {
         let maxY = max(minY, plotRect.maxY - halfH - 2)
         let clampedY = min(max(rawY, minY), maxY)
 
-        content
-            .frame(width: effectiveW, height: chipHeight)
-            .position(x: clampedX, y: clampedY)
-            .allowsHitTesting(false)
+        let ruleX = min(max(rawX, plotRect.minX), plotRect.maxX)
+
+        ZStack(alignment: .topLeading) {
+            // 轻量级 Overlay 竖向虚线准星（替代重绘整张 Swift Chart 的 RuleMark，使 120Hz 鼠标移动单帧开销 < 0.08ms）
+            if anchorY == nil && plotRect.height > 8 {
+                Path { path in
+                    path.move(to: CGPoint(x: ruleX, y: plotRect.minY))
+                    path.addLine(to: CGPoint(x: ruleX, y: plotRect.maxY))
+                }
+                .stroke(
+                    Color.secondary.opacity(0.46),
+                    style: StrokeStyle(lineWidth: 1.0, dash: [3, 3])
+                )
+            }
+
+            content
+                .frame(width: effectiveW, height: chipHeight)
+                .position(x: clampedX, y: clampedY)
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -823,14 +879,21 @@ struct DSCenteredMirroredRateChart: View {
     var externalHoveredPoint: RatePoint? = nil
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var hoveredSlotIndex: Int? = nil
+    @Environment(\.dsPalette) private var dsPalette
+    @Environment(\.dsBandwidthUnit) private var dsBandwidthUnit
 
     private var slots: [MirroredSlot] {
+        Self.buildSlots(points: points, windowSeconds: windowSeconds, scope: scope, slotCount: slotCount)
+    }
+
+    static func buildSlots(
+        points: [RatePoint],
+        windowSeconds: TimeInterval,
+        scope: RateScopeMode,
+        slotCount: Int = 60
+    ) -> [MirroredSlot] {
         let count = max(12, slotCount)
         let safeWindow = max(10, windowSeconds)
-        let endDate = points.last?.date ?? Date()
-        let endTs = endDate.timeIntervalSince1970
-        let startTs = endTs - safeWindow
         let slotDt = safeWindow / Double(count)
 
         let raw: [(ts: Double, up: Double, down: Double)] = points.map { pt in
@@ -838,6 +901,50 @@ struct DSCenteredMirroredRateChart: View {
             let d = max(0, scope == .wanOnly ? pt.wanDownRate : pt.totalDownRate)
             return (pt.date.timeIntervalSince1970, u, d)
         }
+
+        // 多秒粒度窗口（如 5m = 5s/柱、10m = 10s/柱）按固定整秒桶边界聚合均值：
+        // 已完成的历史柱完全静止不跳动，仅最右侧当前桶随新样本累加，时间轴也按桶粒度推进。
+        if slotDt >= 2.0 {
+            let latestTs = points.last?.date.timeIntervalSince1970 ?? Date().timeIntervalSince1970
+            let currentBucketStart = floor(latestTs / slotDt) * slotDt
+            let endTs = currentBucketStart + slotDt
+            let startTs = endTs - Double(count) * slotDt
+
+            var result: [MirroredSlot] = []
+            result.reserveCapacity(count)
+            var cursor = 0
+
+            for i in 0..<count {
+                let bucketStart = startTs + Double(i) * slotDt
+                let bucketEnd = bucketStart + slotDt
+                let slotDate = Date(timeIntervalSince1970: bucketStart)
+
+                while cursor < raw.count && raw[cursor].ts < bucketStart {
+                    cursor += 1
+                }
+
+                var sumUp: Double = 0
+                var sumDown: Double = 0
+                var hits = 0
+                var scan = cursor
+                while scan < raw.count && raw[scan].ts < bucketEnd {
+                    sumUp += raw[scan].up
+                    sumDown += raw[scan].down
+                    hits += 1
+                    scan += 1
+                }
+                cursor = scan
+
+                let uVal = hits > 0 ? (sumUp / Double(hits)) : 0
+                let dVal = hits > 0 ? (sumDown / Double(hits)) : 0
+                result.append(MirroredSlot(index: i, date: slotDate, upRate: uVal, downRate: dVal))
+            }
+            return result
+        }
+
+        let endDate = points.last?.date ?? Date()
+        let endTs = endDate.timeIntervalSince1970
+        let startTs = endTs - safeWindow
 
         var result: [MirroredSlot] = []
         result.reserveCapacity(count)
@@ -893,17 +1000,9 @@ struct DSCenteredMirroredRateChart: View {
         return result
     }
 
-    private func resolvedHoverSlot(in slotList: [MirroredSlot]) -> MirroredSlot? {
-        if let hi = hoveredSlotIndex, hi >= 0 && hi < slotList.count {
-            return slotList[hi]
-        }
-        if let ext = externalHoveredPoint, !slotList.isEmpty {
-            return slotList.min(by: { abs($0.date.timeIntervalSince(ext.date)) < abs($1.date.timeIntervalSince(ext.date)) })
-        }
-        return nil
-    }
-
     var body: some View {
+        let _ = dsPalette
+        let unit = dsBandwidthUnit
         let slotList = slots
         let peakUp = slotList.map(\.upRate).max() ?? 0
         let peakDown = slotList.map(\.downRate).max() ?? 0
@@ -917,7 +1016,6 @@ struct DSCenteredMirroredRateChart: View {
             }
         }()
         let bottomAxisHeight: CGFloat = showBottomTimeAxis ? 17 : 0
-        let activeHover = resolvedHoverSlot(in: slotList)
 
         GeometryReader { geo in
             let plotX: CGFloat = axisSide == .leading ? (axisWidth + 4) : 0
@@ -966,10 +1064,8 @@ struct DSCenteredMirroredRateChart: View {
                         endPoint: CGPoint(x: 0, y: plotRect.maxY)
                     )
 
-                    let hoverStrokeColor = colorScheme == .dark ? Color.white.opacity(0.65) : Color.black.opacity(0.35)
                     for s in slotList {
                         let bx = plotRect.minX + CGFloat(s.index) * (barW + gap)
-                        let isHi = (activeHover?.index == s.index)
 
                         if s.upRate > 0.5 {
                             let ratio = min(1.0, s.upRate / scaleUp)
@@ -977,9 +1073,6 @@ struct DSCenteredMirroredRateChart: View {
                             let r = CGRect(x: bx, y: midY - 0.6 - h, width: barW, height: h)
                             let path = Path(roundedRect: r, cornerRadius: corner)
                             ctx.fill(path, with: upShading)
-                            if isHi {
-                                ctx.stroke(path, with: .color(hoverStrokeColor), lineWidth: 0.7)
-                            }
                         }
 
                         if s.downRate > 0.5 {
@@ -988,23 +1081,7 @@ struct DSCenteredMirroredRateChart: View {
                             let r = CGRect(x: bx, y: midY + 0.6, width: barW, height: h)
                             let path = Path(roundedRect: r, cornerRadius: corner)
                             ctx.fill(path, with: downShading)
-                            if isHi {
-                                ctx.stroke(path, with: .color(hoverStrokeColor), lineWidth: 0.7)
-                            }
                         }
-                    }
-
-                    // 悬停竖向十字虚线准星
-                    if let hi = activeHover {
-                        let cx = plotRect.minX + CGFloat(hi.index) * (barW + gap) + barW / 2.0
-                        var vLine = Path()
-                        vLine.move(to: CGPoint(x: cx, y: plotRect.minY))
-                        vLine.addLine(to: CGPoint(x: cx, y: plotRect.maxY))
-                        ctx.stroke(
-                            vLine,
-                            with: .color(Color.secondary.opacity(0.55)),
-                            style: StrokeStyle(lineWidth: 1.0, dash: [3, 3])
-                        )
                     }
                 }
                 .allowsHitTesting(false)
@@ -1014,7 +1091,7 @@ struct DSCenteredMirroredRateChart: View {
                     let labelX: CGFloat = axisSide == .leading ? 0 : (plotRect.maxX + 4)
                     let labelAlign: Alignment = .trailing
                     VStack(spacing: 0) {
-                        Text(verbatim: peakUp > 0.5 ? Fmt.menuRate(scaleUp) : Fmt.menuRate(0))
+                        Text(verbatim: peakUp > 0.5 ? Fmt.menuRate(scaleUp, unit: unit) : Fmt.menuRate(0, unit: unit))
                             .font(.system(size: 8.5, design: .monospaced))
                             .monospacedDigit()
                             .lineLimit(1)
@@ -1032,7 +1109,7 @@ struct DSCenteredMirroredRateChart: View {
 
                         Spacer(minLength: 0)
 
-                        Text(verbatim: peakDown > 0.5 ? Fmt.menuRate(scaleDown) : Fmt.menuRate(0))
+                        Text(verbatim: peakDown > 0.5 ? Fmt.menuRate(scaleDown, unit: unit) : Fmt.menuRate(0, unit: unit))
                             .font(.system(size: 8.5, design: .monospaced))
                             .monospacedDigit()
                             .lineLimit(1)
@@ -1064,11 +1141,41 @@ struct DSCenteredMirroredRateChart: View {
                     .allowsHitTesting(false)
                 }
 
-                // 悬停交互捕获层
+                // 独立 120Hz 悬停交互与准星浮层（鼠标滑过时底层 120 根频谱柱零重算、零重绘）
+                MirroredRateHoverLayer(
+                    slotList: slotList,
+                    externalHoveredPoint: externalHoveredPoint,
+                    plotRect: plotRect,
+                    unit: unit
+                )
+            }
+        }
+    }
+
+    private struct MirroredRateHoverLayer: View {
+        let slotList: [MirroredSlot]
+        let externalHoveredPoint: RatePoint?
+        let plotRect: CGRect
+        let unit: BandwidthUnitFormat
+
+        @State private var hoveredSlotIndex: Int? = nil
+
+        private var activeHover: MirroredSlot? {
+            if let hi = hoveredSlotIndex, hi >= 0 && hi < slotList.count {
+                return slotList[hi]
+            }
+            if let ext = externalHoveredPoint, !slotList.isEmpty {
+                return slotList.min(by: { abs($0.date.timeIntervalSince(ext.date)) < abs($1.date.timeIntervalSince(ext.date)) })
+            }
+            return nil
+        }
+
+        var body: some View {
+            ZStack(alignment: .topLeading) {
                 Rectangle()
                     .fill(Color.clear)
-                    .frame(width: plotW, height: plotH)
-                    .offset(x: plotX, y: 0)
+                    .frame(width: plotRect.width, height: plotRect.height)
+                    .offset(x: plotRect.minX, y: plotRect.minY)
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         if DSScrollActivityMonitor.shared.isLiveScrolling {
@@ -1079,7 +1186,8 @@ struct DSCenteredMirroredRateChart: View {
                         }
                         switch phase {
                         case .active(let loc):
-                            let ratio = min(0.999, max(0.0, loc.x / max(1, plotW)))
+                            guard !slotList.isEmpty else { return }
+                            let ratio = min(0.999, max(0.0, loc.x / max(1, plotRect.width)))
                             let newIdx = min(slotList.count - 1, max(0, Int(ratio * Double(slotList.count))))
                             if hoveredSlotIndex != newIdx {
                                 hoveredSlotIndex = newIdx
@@ -1091,9 +1199,11 @@ struct DSCenteredMirroredRateChart: View {
                         }
                     }
 
-                // 边界钳制浮动提示胶囊（0.0pt 父级布局影响）
                 if let hi = activeHover {
-                    let anchorX = (CGFloat(hi.index) + 0.5) / CGFloat(max(1, slotList.count)) * plotRect.width
+                    let count = max(1, slotList.count)
+                    let gap: CGFloat = max(1.0, min(2.2, plotRect.width * 0.0042))
+                    let barW = max(1.6, (plotRect.width - gap * CGFloat(count - 1)) / CGFloat(count))
+                    let anchorX = CGFloat(hi.index) * (barW + gap) + barW / 2.0
                     DSPlotFloatingTooltip(
                         plotRect: plotRect,
                         anchorX: anchorX,
@@ -1102,8 +1212,8 @@ struct DSCenteredMirroredRateChart: View {
                     ) {
                         DSChartTooltipChip(
                             title: Fmt.timeHMSFormatter.string(from: hi.date),
-                            uploadText: Fmt.menuRate(hi.upRate),
-                            downloadText: Fmt.menuRate(hi.downRate),
+                            uploadText: Fmt.menuRate(hi.upRate, unit: unit),
+                            downloadText: Fmt.menuRate(hi.downRate, unit: unit),
                             style: .regular
                         )
                     }
@@ -1164,7 +1274,7 @@ final class DSTooltipController: ObservableObject {
 
             if activeItem != nil {
                 // 相邻按钮间横扫移动时 0ms 无缝跟随切换
-                withAnimation(.easeOut(duration: 0.09)) {
+                withAnimation(DS.Motion.hoverMicro) {
                     activeItem = item
                 }
             } else {
@@ -1172,7 +1282,7 @@ final class DSTooltipController: ObservableObject {
                 showTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 38_000_000)
                     guard !Task.isCancelled, let self, self.hoveredId == item.id else { return }
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(DS.Motion.hoverMicro) {
                         self.activeItem = item
                     }
                 }
@@ -1186,7 +1296,7 @@ final class DSTooltipController: ObservableObject {
             hideTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 70_000_000)
                 guard !Task.isCancelled, let self, self.hoveredId == nil else { return }
-                withAnimation(.easeOut(duration: 0.10)) {
+                withAnimation(DS.Motion.hoverMicro) {
                     self.activeItem = nil
                 }
             }
@@ -1245,12 +1355,30 @@ extension EnvironmentValues {
 struct DSInstantTooltipHost<Content: View>: View {
     let coordinateSpaceName: String
     let content: Content
-    @StateObject private var controller = DSTooltipController()
-    @Environment(\.colorScheme) private var colorScheme
+    // 使用 @State 而非 @StateObject 持有引用：根级 DashboardView / PopoverView 绝不订阅 activeItem 变化，仅末端气泡浮层局部订阅，实现 120Hz 零整窗重算
+    @State private var controller = DSTooltipController()
 
     init(coordinateSpaceName: String = "dsTooltipSpace", @ViewBuilder content: () -> Content) {
         self.coordinateSpaceName = coordinateSpaceName
         self.content = content()
+    }
+
+    fileprivate static func measureBubble(text: String, maxBubbleW: CGFloat) -> (pillW: CGFloat, pillH: CGFloat, isMultiline: Bool) {
+        let maxTextW = max(84.0, maxBubbleW - 20.0)
+        let nsFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 2.0
+        let attrs: [NSAttributedString.Key: Any] = [.font: nsFont, .paragraphStyle: para]
+        let singleLineW = ceil((text as NSString).size(withAttributes: [.font: nsFont]).width)
+        let isMultiline = singleLineW > maxTextW
+        let measuredRect = (text as NSString).boundingRect(
+            with: NSSize(width: maxTextW, height: 480),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        )
+        let pillW = isMultiline ? min(maxBubbleW, ceil(measuredRect.width) + 20.0) : min(maxBubbleW, singleLineW + 18.0)
+        let pillH: CGFloat = isMultiline ? max(26.0, ceil(measuredRect.height) + 12.0) : 24.0
+        return (pillW, pillH, isMultiline)
     }
 
     var body: some View {
@@ -1259,64 +1387,77 @@ struct DSInstantTooltipHost<Content: View>: View {
             .environment(\.dsTooltipController, controller)
             .environment(\.dsTooltipSpaceName, coordinateSpaceName)
             .overlay(alignment: .topLeading) {
-                if let item = controller.activeItem, !item.text.isEmpty, item.anchorRect.width > 0 {
-                    GeometryReader { geo in
-                        let containerW = max(120, geo.size.width)
-                        let containerH = max(80, geo.size.height)
-                        let nsFont = NSFont.systemFont(ofSize: 11, weight: .medium)
-                        let rawTextW = ceil((item.text as NSString).size(withAttributes: [.font: nsFont]).width)
-                        let pillW = min(containerW - 16, rawTextW + 18)
-                        let pillH: CGFloat = 24
-                        let halfW = pillW / 2.0
-                        let halfH = pillH / 2.0
-
-                        let minX = 8.0 + halfW
-                        let maxX = max(minX, containerW - 8.0 - halfW)
-                        let clampedX = min(max(item.anchorRect.midX, minX), maxX)
-
-                        let aboveY = item.anchorRect.minY - 6.0 - halfH
-                        let belowY = item.anchorRect.maxY + 6.0 + halfH
-                        let useBottom = (item.preferredEdge == .bottom) || (aboveY - halfH < 6.0)
-                        let rawY = useBottom ? belowY : aboveY
-                        let minY = 6.0 + halfH
-                        let maxY = max(minY, containerH - 6.0 - halfH)
-                        let clampedY = min(max(rawY, minY), maxY)
-
-                        Text(verbatim: item.text)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .padding(.horizontal, 9)
-                            .frame(width: pillW, height: pillH)
-                            .background {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(.ultraThickMaterial)
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(DS.Colors.floatingPopoverSurface(colorScheme))
-                                }
-                            }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 1)
-                            )
-                            .shadow(
-                                color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
-                                radius: 8,
-                                x: 0,
-                                y: 3
-                            )
-                            .position(x: clampedX, y: clampedY)
-                    }
-                    .zIndex(95)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
+                DSTooltipOverlayBubbleLayer(controller: controller)
             }
             .onDisappear {
                 controller.clearAll()
             }
+    }
+}
+
+private struct DSTooltipOverlayBubbleLayer: View {
+    @ObservedObject var controller: DSTooltipController
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let item = controller.activeItem, !item.text.isEmpty, item.anchorRect.width > 0 {
+            GeometryReader { geo in
+                let containerW = max(120, geo.size.width)
+                let containerH = max(80, geo.size.height)
+                let maxBubbleW = min(320.0, containerW - 16.0)
+                let m = DSInstantTooltipHost<EmptyView>.measureBubble(text: item.text, maxBubbleW: maxBubbleW)
+                let pillW = m.pillW
+                let pillH = m.pillH
+                let isMultiline = m.isMultiline
+                let halfW = pillW / 2.0
+                let halfH = pillH / 2.0
+
+                let minX = 8.0 + halfW
+                let maxX = max(minX, containerW - 8.0 - halfW)
+                let clampedX = min(max(item.anchorRect.midX, minX), maxX)
+
+                let aboveY = item.anchorRect.minY - 6.0 - halfH
+                let belowY = item.anchorRect.maxY + 6.0 + halfH
+                let useBottom = (item.preferredEdge == .bottom) || (aboveY - halfH < 6.0)
+                let rawY = useBottom ? belowY : aboveY
+                let minY = 6.0 + halfH
+                let maxY = max(minY, containerH - 6.0 - halfH)
+                let clampedY = min(max(rawY, minY), maxY)
+
+                Text(verbatim: item.text)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineSpacing(2)
+                    .lineLimit(isMultiline ? 8 : 1)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, isMultiline ? 10 : 9)
+                    .padding(.vertical, isMultiline ? 6 : 0)
+                    .frame(width: pillW, height: pillH, alignment: isMultiline ? .leading : .center)
+                    .background {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: isMultiline ? 8 : 6, style: .continuous)
+                                .fill(.ultraThickMaterial)
+                            RoundedRectangle(cornerRadius: isMultiline ? 8 : 6, style: .continuous)
+                                .fill(DS.Colors.floatingPopoverSurface(colorScheme))
+                        }
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: isMultiline ? 8 : 6, style: .continuous)
+                            .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 1)
+                    )
+                    .shadow(
+                        color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+                        radius: 8,
+                        x: 0,
+                        y: 3
+                    )
+                    .position(x: clampedX, y: clampedY)
+            }
+            .zIndex(95)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
     }
 }
 
@@ -1385,6 +1526,7 @@ private struct DSInstantTooltipModifier: ViewModifier {
                 isHovered = false
                 controller?.clearIfMatches(id: id)
             }
+            .accessibilityHint(text)
     }
 }
 
@@ -1398,12 +1540,13 @@ extension View {
     }
 }
 
-/// 统一专业指标解释小问号标签（悬停即刻弹出通俗解释：「这是什么 + 异常会影响什么」，0.0pt 布局抖动）
+/// 统一专业指标解释小问号标签（悬停或点击弹出通俗解释：「这是什么 + 异常会影响什么」，0.0pt 布局抖动，支持键盘/无障碍访问）
 struct DSInfoHint: View {
     let text: String
     let id: String
     var preferredEdge: DSTooltipPreferredEdge = .top
     @State private var isHovered: Bool = false
+    @State private var isPopoverShown: Bool = false
 
     init(_ text: String, id: String, preferredEdge: DSTooltipPreferredEdge = .top) {
         self.text = text
@@ -1418,34 +1561,178 @@ struct DSInfoHint: View {
     }
 
     var body: some View {
-        Image(systemName: "questionmark.circle")
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(isHovered ? DS.Colors.download : Color.secondary.opacity(0.68))
-            .frame(width: 14, height: 14)
-            .contentShape(Rectangle())
-            .onHover { hovering in
-                if hovering && DSScrollActivityMonitor.shared.isLiveScrolling { return }
-                if isHovered != hovering { isHovered = hovering }
-            }
-            .dsTooltip(text, id: id, preferredEdge: preferredEdge)
+        Button {
+            isPopoverShown.toggle()
+        } label: {
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle((isHovered || isPopoverShown) ? DS.Colors.download : Color.secondary.opacity(0.68))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .dsPointingHand()
+        .focusEffectDisabled()
+        .accessibilityLabel("指标说明")
+        .accessibilityValue(text)
+        .popover(isPresented: $isPopoverShown, arrowEdge: preferredEdge == .bottom ? .bottom : .top) {
+            Text(verbatim: text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .lineSpacing(2.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(DS.Space.sm)
+                .frame(width: 280, alignment: .leading)
+        }
+        .onHover { hovering in
+            if hovering && DSScrollActivityMonitor.shared.isLiveScrolling { return }
+            if isHovered != hovering { isHovered = hovering }
+        }
+        .dsTooltip(text, id: id, preferredEdge: preferredEdge)
     }
 }
 
-/// B2 骨架屏占位条
+/// B2 骨架屏占位条（动态响应系统减弱动态效果开关）
 struct DSSkeletonBar: View {
     var width: CGFloat? = nil
     var height: CGFloat = 14
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
     var body: some View {
+        let suppress = reduceMotion || DS.Motion.shouldReduceMotion
         RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(Color.primary.opacity(pulse ? 0.10 : 0.05))
+            .fill(Color.primary.opacity((!suppress && pulse) ? 0.10 : 0.06))
             .frame(width: width, height: height)
             .onAppear {
-                guard !DS.Motion.shouldReduceMotion else { return }
+                guard !suppress else { return }
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     pulse = true
                 }
             }
+            .onChange(of: reduceMotion) { _, newVal in
+                if newVal {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { pulse = false }
+                } else if !DS.Motion.shouldReduceMotion {
+                    withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                        pulse = true
+                    }
+                }
+            }
+    }
+}
+
+
+// MARK: - macOS 26+ Adaptive Liquid Glass Controls (120Hz GPU-Friendly, Graceful Fallback on macOS 14/15)
+
+struct DSAdaptiveGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 8
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+
+    /// 统一为所有可点击按钮、胶囊、菜单、开关与折叠栏挂载小手光标（macOS 15+ 原生 pointerStyle(.link) 零冲突集成 NSHostingView，旧系统回退 NSCursor）
+    @ViewBuilder
+    func dsPointingHand(_ enabled: Bool = true) -> some View {
+        if enabled {
+            if #available(macOS 15.0, *) {
+                self.pointerStyle(.link)
+            } else {
+                self.onHover { inside in
+                    if inside {
+                        NSCursor.pointingHand.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+            }
+        } else {
+            self
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func dsAdaptiveGlassButton(prominent: Bool = false, tint: Color? = nil) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            if prominent {
+                if let tint {
+                    self.buttonStyle(.glassProminent).tint(tint)
+                } else {
+                    self.buttonStyle(.glassProminent)
+                }
+            } else {
+                if let tint {
+                    self.buttonStyle(.glass).tint(tint)
+                } else {
+                    self.buttonStyle(.glass)
+                }
+            }
+        } else {
+            if prominent {
+                if let tint {
+                    self.buttonStyle(.borderedProminent).tint(tint)
+                } else {
+                    self.buttonStyle(.borderedProminent)
+                }
+            } else {
+                if let tint {
+                    self.buttonStyle(.bordered).tint(tint)
+                } else {
+                    self.buttonStyle(.bordered)
+                }
+            }
+        }
+        #else
+        if prominent {
+            if let tint {
+                self.buttonStyle(.borderedProminent).tint(tint)
+            } else {
+                self.buttonStyle(.borderedProminent)
+            }
+        } else {
+            if let tint {
+                self.buttonStyle(.bordered).tint(tint)
+            } else {
+                self.buttonStyle(.bordered)
+            }
+        }
+        #endif
+    }
+
+    /// 统一为所有可点击按钮、胶囊、菜单、开关与折叠栏挂载小手光标（macOS 15+ 原生 pointerStyle(.link) 零冲突集成 NSHostingView，旧系统回退 NSCursor）
+    @ViewBuilder
+    func dsPointingHand(_ enabled: Bool = true) -> some View {
+        if enabled {
+            if #available(macOS 15.0, *) {
+                self.pointerStyle(.link)
+            } else {
+                self.onHover { inside in
+                    if inside {
+                        NSCursor.pointingHand.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+            }
+        } else {
+            self
+        }
     }
 }

@@ -33,8 +33,19 @@ struct TimeMachineDrilldownCard: View {
                     HStack(spacing: 8) {
                         metricBadge(label: "公网 ↑", value: Fmt.bytes(snapshot.bucket.wanUp), tint: DS.Colors.upload)
                         metricBadge(label: "公网 ↓", value: Fmt.bytes(snapshot.bucket.wanDown), tint: DS.Colors.download)
-                        if snapshot.bucket.idleWanUp > 0 {
-                            metricBadge(label: "空闲 ↑", value: Fmt.bytes(snapshot.bucket.idleWanUp), tint: DS.Colors.statusNotice)
+                        if snapshot.bucket.idleWanUp > 0 || snapshot.bucket.idleWanDown > 0 {
+                            metricBadge(
+                                label: "空闲",
+                                value: "↑\(Fmt.bytes(snapshot.bucket.idleWanUp)) · ↓\(Fmt.bytes(snapshot.bucket.idleWanDown))",
+                                tint: DS.Colors.statusNotice
+                            )
+                        }
+                        if snapshot.bucket.lanUp > 0 || snapshot.bucket.lanDown > 0 {
+                            metricBadge(
+                                label: "局域网",
+                                value: Fmt.bytes(snapshot.bucket.lanUp &+ snapshot.bucket.lanDown),
+                                tint: DS.Colors.lan
+                            )
                         }
                     }
 
@@ -46,6 +57,8 @@ struct TimeMachineDrilldownCard: View {
                             .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .dsPointingHand()
+                    .accessibilityLabel("关闭时段明细")
                     .dsTooltip("关闭详情", id: "tm_close_\(snapshot.id)")
                 }
 
@@ -110,7 +123,7 @@ struct TimeMachineDrilldownCard: View {
                                             ZStack(alignment: .leading) {
                                                 Capsule().fill(Color.primary.opacity(0.06))
                                                 Capsule()
-                                                    .fill(app.wanUp >= app.wanDown ? DS.Colors.uploadGradient : DS.Colors.downloadGradient)
+                                                    .fill(app.wanUp >= app.wanDown ? DS.Colors.uploadGradient : DS.Colors.downloadChartGradient)
                                                     .frame(width: max(4, geo.size.width * (Double(max(app.wanUp, app.wanDown)) / Double(maxAppMetric))))
                                             }
                                         }
@@ -120,6 +133,7 @@ struct TimeMachineDrilldownCard: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .dsPointingHand()
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -139,8 +153,10 @@ struct TimeMachineDrilldownCard: View {
                                     .padding(.top, 4)
                             } else {
                                 ForEach(snapshot.topDestinations.prefix(6)) { dest in
+                                    let cleanKey = DestinationAnalyzer.cleanDisplayKey(dest.destKey)
+                                    let shownKey = Fmt.maskIP(cleanKey, masked: appState.settings.maskPublicIPs)
                                     Button {
-                                        appState.sharedSearchText = DestinationAnalyzer.cleanDisplayKey(dest.destKey)
+                                        appState.sharedSearchText = cleanKey
                                         appState.selectedDashboardSection = .destinations
                                     } label: {
                                         HStack(spacing: 6) {
@@ -153,7 +169,7 @@ struct TimeMachineDrilldownCard: View {
                                                     .foregroundStyle(dest.isProxiedNode ? DS.Colors.lan : DS.Colors.download)
                                             }
 
-                                            Text(verbatim: DestinationAnalyzer.cleanDisplayKey(dest.destKey))
+                                            Text(verbatim: shownKey)
                                                 .font(DS.Typography.monoCaption)
                                                 .fontWeight(.medium)
                                                 .lineLimit(1)
@@ -170,11 +186,17 @@ struct TimeMachineDrilldownCard: View {
                                                 .font(DS.Typography.monoCaption)
                                                 .monospacedDigit()
                                                 .foregroundStyle(dest.wanUp > 0 ? DS.Colors.upload : .secondary)
+
+                                            Text(verbatim: "↓\(Fmt.bytes(dest.wanDown))")
+                                                .font(DS.Typography.monoCaption)
+                                                .monospacedDigit()
+                                                .foregroundStyle(dest.wanDown > 0 ? DS.Colors.download : .secondary)
                                         }
                                         .frame(height: 22)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .dsPointingHand()
                                 }
                             }
                         }

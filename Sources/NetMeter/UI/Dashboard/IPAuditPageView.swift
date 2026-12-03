@@ -1,12 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// All-in-One 网络出口、解锁、隐私与链路质量体检中心
+/// 网络出口、服务解锁、隐私与链路质量综合体检中心
 /// 融合 ip.net.coffee + ipcheck.ing + ping0.cc + ip.skk.moe + RegionRestrictionCheck + NatTypeTester + test-ipv6.com + Waveform Bufferbloat
 struct IPAuditPageView: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var audit: IPPrivacyAuditService
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dsBandwidthUnit) private var dsBandwidthUnit
 
     enum AuditSectionFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -22,8 +23,7 @@ struct IPAuditPageView: View {
         var id: String { rawValue }
     }
 
-    @State private var selectedFilter: AuditSectionFilter = .all
-    @State private var hasTriggeredInitialRun: Bool = false
+    @State private var selectedFilter: AuditSectionFilter
     @State private var shareFeedbackToast: String? = nil
     @State private var showCustomLookupBar: Bool = false
     @State private var customTargetInput: String = ""
@@ -31,6 +31,7 @@ struct IPAuditPageView: View {
     init(appState: AppState) {
         self.appState = appState
         self._audit = ObservedObject(wrappedValue: appState.ipAudit)
+        self._selectedFilter = State(initialValue: appState.requestedIPAuditFilter ?? .all)
     }
 
     private func shouldShow(_ sec: AuditSectionFilter) -> Bool {
@@ -47,68 +48,112 @@ struct IPAuditPageView: View {
             topSubbar
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: DS.Space.md) {
-                    if showCustomLookupBar || !audit.customTargetReport.queryInput.isEmpty {
-                        CustomTargetIntelligenceCard(
-                            audit: audit,
-                            maskPublicIPs: appState.settings.maskPublicIPs,
-                            targetInput: $customTargetInput
-                        )
-                    }
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.Space.md) {
+                        if showCustomLookupBar || !audit.customTargetReport.queryInput.isEmpty {
+                            CustomTargetIntelligenceCard(
+                                audit: audit,
+                                maskPublicIPs: appState.settings.maskPublicIPs,
+                                targetInput: $customTargetInput
+                            )
+                        }
 
-                    if let nodeA = audit.pinnedBaselineNode {
-                        NodeComparisonBannerCard(
-                            nodeA: nodeA,
-                            nodeB: audit.buildCurrentNodeSnapshot(),
-                            maskPublicIPs: appState.settings.maskPublicIPs,
-                            onClear: { audit.clearPinnedBaseline() }
-                        )
-                    }
+                        if let nodeA = audit.pinnedBaselineNode {
+                            NodeComparisonBannerCard(
+                                nodeA: nodeA,
+                                nodeB: audit.buildCurrentNodeSnapshot(),
+                                maskPublicIPs: appState.settings.maskPublicIPs,
+                                onClear: { audit.clearPinnedBaseline() }
+                            )
+                        }
 
-                    if selectedFilter != .vpsBench {
-                        heroScoreOverviewCard
-                    }
+                        if selectedFilter != .vpsBench {
+                            heroScoreOverviewCard
+                        }
 
-                    if shouldShow(.vpsBench) {
-                        VPSPrePurchaseBenchmarkCard(
-                            bench: appState.vpsBenchmark,
-                            preferredPhysicalBSD: appState.networkSummary.interfaceName,
-                            maskPublicIPs: appState.settings.maskPublicIPs
-                        )
-                    }
+                        if shouldShow(.vpsBench) {
+                            VPSPrePurchaseBenchmarkCard(
+                                bench: appState.vpsBenchmark,
+                                preferredPhysicalBSD: appState.networkSummary.interfaceName,
+                                maskPublicIPs: appState.settings.maskPublicIPs
+                            )
+                        }
 
-                    if shouldShow(.ipPurity) {
-                        ipPurityAndBlacklistCard
+                        if shouldShow(.ipPurity) {
+                            ipPurityAndBlacklistCard
+                        }
+                        if shouldShow(.unlock) {
+                            streamingAndAIUnlockCard
+                        }
+                        if shouldShow(.protocolPorts) {
+                            ProtocolAndPortStackCard(audit: audit)
+                        }
+                        if shouldShow(.splitAndMulti) {
+                            multiSourceWaterfallCard
+                            splitAndConnectivityMatrixCard
+                        }
+                        if shouldShow(.privacyLeaks) {
+                            dnsLeakAuditCard
+                            webrtcLeakAuditCard
+                        }
+                        if shouldShow(.natAndIPv6) {
+                            natAndIPv6DualCard
+                        }
+                        if shouldShow(.bufferbloat) {
+                            bufferbloatSpeedCard
+                                .id("bufferbloat_card_anchor")
+                        }
                     }
-                    if shouldShow(.unlock) {
-                        streamingAndAIUnlockCard
+                    .padding(DS.Space.md)
+                }
+                .onAppear {
+                    if let reqFilter = appState.requestedIPAuditFilter {
+                        selectedFilter = reqFilter
+                        appState.requestedIPAuditFilter = nil
                     }
-                    if shouldShow(.protocolPorts) {
-                        ProtocolAndPortStackCard(audit: audit)
+                    if appState.requestedScrollToBufferbloat {
+                        appState.requestedScrollToBufferbloat = false
+                        if !shouldShow(.bufferbloat) {
+                            selectedFilter = .bufferbloat
+                        }
+                        DispatchQueue.main.async {
+                            if DS.Motion.shouldReduceMotion {
+                                scrollProxy.scrollTo("bufferbloat_card_anchor", anchor: .top)
+                            } else {
+                                withAnimation(DS.Motion.panelTransition) {
+                                    scrollProxy.scrollTo("bufferbloat_card_anchor", anchor: .top)
+                                }
+                            }
+                        }
                     }
-                    if shouldShow(.splitAndMulti) {
-                        multiSourceWaterfallCard
-                        splitAndConnectivityMatrixCard
-                    }
-                    if shouldShow(.privacyLeaks) {
-                        dnsLeakAuditCard
-                        webrtcLeakAuditCard
-                    }
-                    if shouldShow(.natAndIPv6) {
-                        natAndIPv6DualCard
-                    }
-                    if shouldShow(.bufferbloat) {
-                        bufferbloatSpeedCard
+                    if !audit.customTargetReport.queryInput.isEmpty {
+                        customTargetInput = audit.customTargetReport.queryInput
+                        showCustomLookupBar = true
                     }
                 }
-                .padding(DS.Space.md)
-            }
-        }
-        .onAppear {
-            if !audit.customTargetReport.queryInput.isEmpty {
-                customTargetInput = audit.customTargetReport.queryInput
-                showCustomLookupBar = true
+                .onChange(of: appState.requestedIPAuditFilter) { _, reqFilter in
+                    if let reqFilter {
+                        selectedFilter = reqFilter
+                        appState.requestedIPAuditFilter = nil
+                    }
+                }
+                .onChange(of: appState.requestedScrollToBufferbloat) { _, shouldScroll in
+                    guard shouldScroll else { return }
+                    appState.requestedScrollToBufferbloat = false
+                    if !shouldShow(.bufferbloat) {
+                        selectedFilter = .bufferbloat
+                    }
+                    DispatchQueue.main.async {
+                        if DS.Motion.shouldReduceMotion {
+                            scrollProxy.scrollTo("bufferbloat_card_anchor", anchor: .top)
+                        } else {
+                            withAnimation(DS.Motion.panelTransition) {
+                                scrollProxy.scrollTo("bufferbloat_card_anchor", anchor: .top)
+                            }
+                        }
+                    }
+                }
             }
         }
         .onChange(of: audit.customTargetReport.queryInput) { _, newVal in
@@ -116,6 +161,9 @@ struct IPAuditPageView: View {
                 customTargetInput = newVal
                 showCustomLookupBar = true
             }
+        }
+        .onDisappear {
+            appState.vpsBenchmark.cancelBenchmark()
         }
         // 默认静默保护隐私与热点流量：进入页面仅展示上次缓存结果或待检提示，由用户点击「一键全面体检」或命令面板显式触发扫描
     }
@@ -146,6 +194,7 @@ struct IPAuditPageView: View {
                         ) {
                             selectedFilter = item
                         }
+                        .focusEffectDisabled()
                     }
                 }
                 .padding(.vertical, 2)
@@ -249,6 +298,7 @@ struct IPAuditPageView: View {
                 .overlay(Capsule().strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
             }
             .menuStyle(.borderlessButton)
+            .buttonStyle(.plain)
             .fixedSize()
             .dsTooltip("导出极客风高清分享长图 (PNG) 或复制 Markdown 报告（遵循打码开关）", id: "ipaudit_share_menu", preferredEdge: .bottom)
 
@@ -269,6 +319,7 @@ struct IPAuditPageView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .accessibilityLabel(appState.settings.maskPublicIPs ? "关闭公网 IP 打码" : "开启公网 IP 打码")
             .dsTooltip("隐藏公网 IP 中间段，方便安全截图分享", id: "ipaudit_mask_toggle", preferredEdge: .bottom)
 
             Button {
@@ -338,7 +389,7 @@ struct IPAuditPageView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Text("All-in-One 出口纯净度、防送中、解锁、协议栈与隐私体检")
+                        Text("网络出口纯净度、防送中、流媒体与 AI 解锁、协议栈及隐私全景体检")
                             .font(.system(size: 14.5, weight: .bold))
                             .lineLimit(1)
                         if !hasScanned && !audit.isRunningFullAudit {
@@ -361,9 +412,17 @@ struct IPAuditPageView: View {
                     ) {
                         heroMiniPill(
                             title: "黑名单",
-                            value: !audit.blacklistReport.isCompleted
-                                ? (audit.isCheckingBlacklist || audit.isCheckingIPProfile ? "检测中…" : "待检测")
-                                : (audit.blacklistReport.hitCount == 0 ? "0/\(audit.blacklistReport.nodes.count) 零拉黑" : "命中 \(audit.blacklistReport.hitCount) 项"),
+                            value: {
+                                if !audit.blacklistReport.isCompleted {
+                                    return (audit.isCheckingBlacklist || audit.isCheckingIPProfile) ? "检测中…" : "待检测"
+                                }
+                                if audit.blacklistReport.hitCount > 0 {
+                                    return "命中 \(audit.blacklistReport.hitCount) 项"
+                                }
+                                let cleanN = audit.blacklistReport.nodes.filter { !$0.isListed && $0.returnCode == "Clean" }.count
+                                let totN = audit.blacklistReport.nodes.count
+                                return cleanN == totN ? "0/\(totN) 零拉黑" : "\(cleanN)/\(totN) 未拉黑"
+                            }(),
                             level: audit.blacklistReport.level,
                             isScanning: !audit.blacklistReport.isCompleted && (audit.isCheckingBlacklist || audit.isCheckingIPProfile),
                             isUntested: !audit.blacklistReport.isCompleted
@@ -468,6 +527,7 @@ struct IPAuditPageView: View {
                 .lineLimit(1)
             Text(verbatim: value)
                 .font(.system(size: 10.5, weight: .semibold))
+                .monospacedDigit()
                 .foregroundStyle(isScanning ? DS.Colors.download : (isUntested ? .secondary : .primary))
                 .lineLimit(1)
             Spacer(minLength: 0)
@@ -570,7 +630,7 @@ struct IPAuditPageView: View {
                         Image(systemName: "network")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(DS.Colors.download)
-                        Text(verbatim: deep.isCompleted ? deep.bgpRouteSummary : "BGP 自治系统上游与精品线路（自动识别电信 CN2 GIA / 联通 AS9929 / 移动 CMI / NTT）")
+                        Text(verbatim: deep.isCompleted ? maskIfNeeded(deep.bgpRouteSummary) : "BGP 自治系统上游与精品线路（自动识别电信 CN2 GIA / 联通 AS9929 / 移动 CMI / NTT）")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.primary.opacity(0.88))
                             .lineLimit(1)
@@ -592,7 +652,7 @@ struct IPAuditPageView: View {
                     }
 
                     if !deep.ptrHostname.isEmpty || deep.isCompleted {
-                        Text(verbatim: "反向域名 (rDNS/PTR): \(deep.ptrHostname.isEmpty ? "无 PTR 记录" : deep.ptrHostname) · \(deep.lineageReason)")
+                        Text(verbatim: "反向域名 (rDNS/PTR): \(deep.ptrHostname.isEmpty ? "无 PTR 记录" : maskIfNeeded(deep.ptrHostname)) · \(maskIfNeeded(deep.lineageReason))")
                             .font(DS.Typography.monoCaption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -637,7 +697,7 @@ struct IPAuditPageView: View {
                     ForEach(ai.findings, id: \.self) { note in
                         HStack(alignment: .top, spacing: 6) {
                             Text("•").foregroundStyle(.secondary)
-                            Text(verbatim: note)
+                            Text(verbatim: maskIfNeeded(note))
                                 .font(DS.Typography.secondary)
                                 .foregroundStyle(.primary.opacity(0.88))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -680,10 +740,27 @@ struct IPAuditPageView: View {
                     if !bl.nodes.isEmpty {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 7) {
                             ForEach(bl.nodes) { node in
+                                let isVerifiedClean = !node.isListed && node.returnCode == "Clean"
+                                let isRateLimited = !node.isListed && node.returnCode == "RateLimited"
+                                let iconName: String = {
+                                    if node.isListed { return "xmark.octagon.fill" }
+                                    if isVerifiedClean { return "checkmark.seal.fill" }
+                                    return isRateLimited ? "clock.badge.exclamationmark" : "questionmark.circle"
+                                }()
+                                let statusTint: Color = {
+                                    if node.isListed { return DS.Colors.statusAnomaly }
+                                    if isVerifiedClean { return DS.Colors.statusNormal }
+                                    return DS.Colors.statusNotice
+                                }()
+                                let statusText: String = {
+                                    if node.isListed { return "拉黑" }
+                                    if isVerifiedClean { return "干净" }
+                                    return isRateLimited ? "查询限流" : "待核验"
+                                }()
                                 HStack(spacing: 6) {
-                                    Image(systemName: node.isListed ? "xmark.octagon.fill" : "checkmark.seal.fill")
+                                    Image(systemName: iconName)
                                         .font(.system(size: 11.5))
-                                        .foregroundStyle(node.isListed ? DS.Colors.statusAnomaly : DS.Colors.statusNormal)
+                                        .foregroundStyle(statusTint)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(verbatim: node.provider)
                                             .font(.system(size: 11.5, weight: .semibold))
@@ -694,9 +771,9 @@ struct IPAuditPageView: View {
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 2)
-                                    Text(node.isListed ? "拉黑" : "干净")
+                                    Text(statusText)
                                         .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(node.isListed ? DS.Colors.statusAnomaly : DS.Colors.statusNormal)
+                                        .foregroundStyle(statusTint)
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6.5)
@@ -722,7 +799,7 @@ struct IPAuditPageView: View {
     ) -> some View {
         let rawIP = profile?.ip.isEmpty == false ? profile!.ip : fallbackIP
         let shownIP: String = {
-            if rawIP.contains(".") { return maskIfNeeded(rawIP) }
+            if rawIP.contains(".") || rawIP.contains(":") { return maskIfNeeded(rawIP) }
             if rawIP == "未开启代理" { return rawIP }
             return audit.isCheckingIPProfile ? "探测中…" : "待检测"
         }()
@@ -902,9 +979,9 @@ struct IPAuditPageView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DS.Colors.download)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("多源 IP 对照与 CDN 边缘节点命中 (Multi-Source Waterfall)")
+                        Text("多源国内外 IP 对照与 CDN 边缘节点命中")
                             .font(DS.Typography.sectionTitle)
-                        Text("对标 ip.skk.moe，并发请求 6 组国内外权威接口，直观核对国内 CDN 视角、海外视角与 Anycast 边缘机房 POP")
+                        Text("并发请求 6 组国内外权威接口，直观核对国内 CDN 视角、海外视角与就近边缘接入机房 (POP)")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1092,11 +1169,7 @@ struct IPAuditPageView: View {
     }
 
     private func maskExitBadgeIfNeeded(_ text: String) -> String {
-        guard appState.settings.maskPublicIPs else { return text }
-        let pattern = #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#
-        guard let range = text.range(of: pattern, options: .regularExpression) else { return text }
-        let ip = String(text[range])
-        return text.replacingCharacters(in: range, with: Fmt.maskIP(ip, masked: true))
+        Fmt.maskIP(text, masked: appState.settings.maskPublicIPs)
     }
 
     // MARK: - 4a. 权威 DNS 泄露 & EDNS 检测卡片
@@ -1279,7 +1352,9 @@ struct IPAuditPageView: View {
                             Text("WebKit 浏览器局域网候选 (ICE host)")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                            Text(verbatim: rep.webKitHostCandidates.isEmpty ? "未暴露任何内网地址" : rep.webKitHostCandidates.joined(separator: ", "))
+                            Text(verbatim: rep.webKitHostCandidates.isEmpty
+                                 ? "未暴露任何内网地址"
+                                 : rep.webKitHostCandidates.map { maskIfNeeded($0) }.joined(separator: ", "))
                                 .font(DS.Typography.monoCaption)
                                 .foregroundStyle(.primary.opacity(0.88))
                         }
@@ -1318,7 +1393,7 @@ struct IPAuditPageView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("原生 UDP NAT 类型穿透与 IPv6 双栈就绪度")
                             .font(DS.Typography.sectionTitle)
-                        Text("突破浏览器限制：同端口多 STUN 节点行为比对诊断联机打洞等级（Switch / PS5），并对标 test-ipv6.com 评估双栈 10 分制")
+                        Text("突破浏览器沙盒限制：同端口多 STUN 节点行为比对诊断联机打洞等级（Switch / PS5），并综合评估 IPv6 双栈 10 分制就绪度")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1495,14 +1570,24 @@ struct IPAuditPageView: View {
                                 id: "ipaudit_hint_bloat"
                             )
                         }
-                        Text("对标 Waveform 与 Cloudflare Speed：对比空载延迟与满载下载/上传期间的排队延迟飙升，精准定位团战跳 Ping 元凶")
+                        Text("对比空载基准延迟与持续满载下载/上传期间的排队延迟增幅，精准定位大流量传输引起游戏跳 Ping 与语音卡顿的元凶")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer()
+
+                    Toggle("绕过代理直连", isOn: $audit.bufferbloatBypassProxy)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .font(DS.Typography.secondary)
+                        .fixedSize()
+                        .disabled(bb.isRunning)
+                        .dsPointingHand()
+
                     Button {
-                        audit.runBufferbloatSpeedTest()
+                        let primaryBSD = appState.diagnostics.detail(for: appState.diagnostics.primaryInterfaceKind).bsdName
+                        audit.runBufferbloatSpeedTest(preferredPhysicalBSD: primaryBSD)
                     } label: {
                         HStack(spacing: 5) {
                             if bb.isRunning {
@@ -1516,6 +1601,7 @@ struct IPAuditPageView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .dsPointingHand(!bb.isRunning)
                     .disabled(bb.isRunning)
                     .fixedSize()
                 }
@@ -1578,10 +1664,12 @@ struct IPAuditPageView: View {
                                 subText: String(format: "膨胀 +%.0f ms", bb.uploadDeltaMs),
                                 accent: bb.uploadDeltaMs < 40 ? DS.Colors.statusNormal : DS.Colors.statusNotice
                             )
+                            let dlRate = Fmt.primaryAndSecondaryRate(bb.downloadMbps * 1_000_000.0 / 8.0, unit: dsBandwidthUnit).primary
+                            let ulRate = Fmt.primaryAndSecondaryRate(bb.uploadMbps * 1_000_000.0 / 8.0, unit: dsBandwidthUnit).primary
                             bloatMetricTile(
                                 title: "实测吞吐带宽",
-                                mainText: String(format: "↓ %.0f Mbps", bb.downloadMbps),
-                                subText: String(format: "↑ %.1f Mbps", bb.uploadMbps),
+                                mainText: "↓ \(dlRate)",
+                                subText: "↑ \(ulRate)",
                                 accent: DS.Colors.download
                             )
                         }
@@ -1597,6 +1685,18 @@ struct IPAuditPageView: View {
                             .lineLimit(2)
                         Spacer(minLength: 0)
                     }
+                } else if bb.isCompleted && !bb.isRunning {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DS.Colors.statusNotice)
+                        Text(verbatim: bb.phaseText.isEmpty ? bb.adviceText : "\(bb.phaseText) · \(bb.adviceText)")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DS.Colors.statusNotice.opacity(0.09), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                 } else if !bb.isRunning {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle")

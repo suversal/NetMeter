@@ -13,21 +13,33 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     )
 
     private var lastCacheKey: String = ""
+    private var lastObservedIsDarkMenu: Bool? = nil
     private var appearanceObservation: NSKeyValueObservation?
+    private let menuRateFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
+    private let menuArrowFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+    private let rightParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        style.lineBreakMode = .byClipping
+        return style
+    }()
 
     init(appState: AppState) {
         self.appState = appState
-        self.statusItem = NSStatusBar.system.statusItem(withLength: 68)
+        self.statusItem = NSStatusBar.system.statusItem(withLength: 58)
         self.popover = NSPopover()
         super.init()
 
         configurePopover()
         configureStatusButton()
 
-        appearanceObservation = statusItem.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+        // 严防 KVO 死循环：macOS 状态栏设置 button.image 会触发 _viewDidChangeAppearance 重新派发 effectiveAppearance；
+        // 仅当深浅色模式真正发生翻转时才刷新，绝不清空 lastCacheKey 自激重绘！
+        appearanceObservation = statusItem.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] button, _ in
+            let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.lastCacheKey = ""
+                guard let self, self.lastObservedIsDarkMenu != isDark else { return }
+                self.lastObservedIsDarkMenu = isDark
                 self.refreshStatusBarAppearance()
             }
         }
@@ -51,7 +63,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     private func configurePopover() {
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = !DS.Motion.shouldReduceMotion
         popover.delegate = self
     }
 
@@ -121,12 +133,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
         menu.addItem(.separator())
 
-        let wanScopeItem = NSMenuItem(title: "速率口径：仅互联网流量（推荐）", action: #selector(menuSelectWanScope), keyEquivalent: "")
+        let wanScopeItem = NSMenuItem(title: "速率口径：仅公网流量（推荐）", action: #selector(menuSelectWanScope), keyEquivalent: "")
         wanScopeItem.target = self
         wanScopeItem.state = appState.settings.rateScope == .wanOnly ? .on : .off
         menu.addItem(wanScopeItem)
 
-        let totalScopeItem = NSMenuItem(title: "速率口径：物理网卡全部", action: #selector(menuSelectTotalScope), keyEquivalent: "")
+        let totalScopeItem = NSMenuItem(title: "速率口径：全部流量（含局域网）", action: #selector(menuSelectTotalScope), keyEquivalent: "")
         totalScopeItem.target = self
         totalScopeItem.state = appState.settings.rateScope == .totalInterface ? .on : .off
         menu.addItem(totalScopeItem)
@@ -138,7 +150,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
         menu.addItem(.separator())
 
-        let openSettings = NSMenuItem(title: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let openSettings = NSMenuItem(title: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         openSettings.target = self
         menu.addItem(openSettings)
 
@@ -196,6 +208,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     func showPopover() {
         guard let button = statusItem.button else { return }
         ensurePopoverContentLoaded()
+        popover.animates = !DS.Motion.shouldReduceMotion
         appState.isPopoverVisible = true
         appState.applyLatestSnapshotToPublishedUI()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -229,6 +242,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let isAlert = appState.isUploadAlertActive || overThreshold
 
         let isDarkMenu = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        lastObservedIsDarkMenu = isDarkMenu
         let extraBitsW: CGFloat = appState.settings.bandwidthUnit == .bitsPerSec ? 6 : 0
 
         switch mode {
@@ -236,7 +250,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             let key = "icon|\(isAlert)|\(isDarkMenu)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
-            statusItem.length = NSStatusItem.squareLength
+            if statusItem.length != NSStatusItem.squareLength {
+                statusItem.length = NSStatusItem.squareLength
+            }
             let symConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
             if var sym = NSImage(systemSymbolName: "arrow.up.arrow.down.circle", accessibilityDescription: "NetMeter")?
                 .withSymbolConfiguration(symConfig) {
@@ -260,8 +276,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             let key = "wan|\(upStr)|\(isAlert)|\(isDarkMenu)|\(extraBitsW)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
-            let width: CGFloat = 68 + extraBitsW
-            statusItem.length = width
+            let width: CGFloat = 58 + extraBitsW
+            if abs(statusItem.length - width) > 0.1 {
+                statusItem.length = width
+            }
             button.image = renderSingleLineImage(text: upStr, width: width - 4, isAlert: isAlert)
 
         case .dualLine:
@@ -270,8 +288,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             let key = "dual|\(upStr)|\(downStr)|\(isAlert)|\(isDarkMenu)|\(extraBitsW)"
             guard key != lastCacheKey else { return }
             lastCacheKey = key
-            let width: CGFloat = 68 + extraBitsW
-            statusItem.length = width
+            let width: CGFloat = 58 + extraBitsW
+            if abs(statusItem.length - width) > 0.1 {
+                statusItem.length = width
+            }
             button.image = renderDualLineImage(upText: upStr, downText: downStr, width: width - 4, isAlert: isAlert, isDarkMenu: isDarkMenu)
 
         case .graphAndDualLine:
@@ -283,7 +303,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             guard key != lastCacheKey else { return }
             lastCacheKey = key
             let width: CGFloat = 94 + extraBitsW
-            statusItem.length = width
+            if abs(statusItem.length - width) > 0.1 {
+                statusItem.length = width
+            }
             button.image = renderGraphAndDualLineImage(
                 bars: bars,
                 upText: upStr,
@@ -330,7 +352,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         isDarkMenu: Bool
     ) -> NSImage {
         let size = NSSize(width: width, height: 22)
-        let img = NSImage(size: size, flipped: true) { rect in
+        let img = NSImage(size: size, flipped: true) { [menuRateFont, menuArrowFont, rightParagraphStyle] rect in
             let normalTextFg = isDarkMenu ? NSColor.white : NSColor.black
             let upTextFg = isAlert ? DS.NSColors.statusAnomaly : normalTextFg
             let downTextFg = normalTextFg
@@ -365,12 +387,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 }
             }
 
-            // 右侧固定宽度双行等宽数字（上传超阈值仅高亮上行，下行保持常态易读）
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
-            let arrowFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
-            let rightStyle = NSMutableParagraphStyle()
-            rightStyle.alignment = .right
-            rightStyle.lineBreakMode = .byClipping
+            // 右侧固定宽度双行等宽数字（复用预缓存字体与段落样式，零重复描述符分配）
+            let font = menuRateFont
+            let arrowFont = menuArrowFont
+            let rightStyle = rightParagraphStyle
 
             let upNumAttrs: [NSAttributedString.Key: Any] = [
                 .font: font,
@@ -392,11 +412,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             ]
 
             let textOriginX: CGFloat = 25.5
-            ("↑" as NSString).draw(in: NSRect(x: textOriginX, y: 0.5, width: 10, height: 10.5), withAttributes: upArrowAttrs)
-            (upText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 0.5, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: upNumAttrs)
+            let arrowWidth = ("↑" as NSString).size(withAttributes: [.font: arrowFont]).width
+            let upW = (upText as NSString).size(withAttributes: [.font: font]).width
+            let downW = (downText as NSString).size(withAttributes: [.font: font]).width
+            let arrowGap: CGFloat = 1.5
+            let maxTextW = min(rect.width - textOriginX - arrowWidth - arrowGap - 1, max(upW, downW))
+            let arrowX = max(textOriginX, rect.width - 1 - maxTextW - arrowGap - arrowWidth)
+            let textX = arrowX + arrowWidth + arrowGap
+            let textW = max(1, rect.width - 1 - textX)
 
-            ("↓" as NSString).draw(in: NSRect(x: textOriginX, y: 11.0, width: 10, height: 10.5), withAttributes: downArrowAttrs)
-            (downText as NSString).draw(in: NSRect(x: textOriginX + 8, y: 11.0, width: rect.width - textOriginX - 9, height: 10.5), withAttributes: downNumAttrs)
+            ("↑" as NSString).draw(in: NSRect(x: arrowX, y: 0.5, width: arrowWidth + 1, height: 10.5), withAttributes: upArrowAttrs)
+            (upText as NSString).draw(in: NSRect(x: textX, y: 0.5, width: textW, height: 10.5), withAttributes: upNumAttrs)
+
+            ("↓" as NSString).draw(in: NSRect(x: arrowX, y: 11.0, width: arrowWidth + 1, height: 10.5), withAttributes: downArrowAttrs)
+            (downText as NSString).draw(in: NSRect(x: textX, y: 11.0, width: textW, height: 10.5), withAttributes: downNumAttrs)
             return true
         }
         img.isTemplate = false
@@ -405,15 +434,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     private func renderDualLineImage(upText: String, downText: String, width: CGFloat, isAlert: Bool, isDarkMenu: Bool) -> NSImage {
         let size = NSSize(width: width, height: 22)
-        let img = NSImage(size: size, flipped: true) { rect in
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
-            let arrowFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+        let img = NSImage(size: size, flipped: true) { [menuRateFont, menuArrowFont, rightParagraphStyle] rect in
+            let font = menuRateFont
+            let arrowFont = menuArrowFont
             let normalFg = isAlert ? (isDarkMenu ? NSColor.white : NSColor.black) : NSColor.black
             let upFg = isAlert ? DS.NSColors.statusAnomaly : normalFg
-
-            let rightStyle = NSMutableParagraphStyle()
-            rightStyle.alignment = .right
-            rightStyle.lineBreakMode = .byClipping
+            let rightStyle = rightParagraphStyle
 
             let upNumAttrs: [NSAttributedString.Key: Any] = [
                 .font: font,
@@ -434,11 +460,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 .foregroundColor: normalFg,
             ]
 
-            ("↑" as NSString).draw(in: NSRect(x: 1, y: 0.5, width: 10, height: 10.5), withAttributes: upArrowAttrs)
-            (upText as NSString).draw(in: NSRect(x: 9, y: 0.5, width: rect.width - 10, height: 10.5), withAttributes: upNumAttrs)
+            let arrowWidth = ("↑" as NSString).size(withAttributes: [.font: arrowFont]).width
+            let upW = (upText as NSString).size(withAttributes: [.font: font]).width
+            let downW = (downText as NSString).size(withAttributes: [.font: font]).width
+            let gap: CGFloat = 1.5
+            let maxTextW = min(rect.width - arrowWidth - gap - 2, max(upW, downW))
+            let contentW = arrowWidth + gap + maxTextW
+            let startX = max(1, floor((rect.width - contentW) / 2.0))
+            let textX = startX + arrowWidth + gap
 
-            ("↓" as NSString).draw(in: NSRect(x: 1, y: 11.0, width: 10, height: 10.5), withAttributes: downArrowAttrs)
-            (downText as NSString).draw(in: NSRect(x: 9, y: 11.0, width: rect.width - 10, height: 10.5), withAttributes: downNumAttrs)
+            ("↑" as NSString).draw(in: NSRect(x: startX, y: 0.5, width: arrowWidth + 1, height: 10.5), withAttributes: upArrowAttrs)
+            (upText as NSString).draw(in: NSRect(x: textX, y: 0.5, width: maxTextW, height: 10.5), withAttributes: upNumAttrs)
+
+            ("↓" as NSString).draw(in: NSRect(x: startX, y: 11.0, width: arrowWidth + 1, height: 10.5), withAttributes: downArrowAttrs)
+            (downText as NSString).draw(in: NSRect(x: textX, y: 11.0, width: maxTextW, height: 10.5), withAttributes: downNumAttrs)
             return true
         }
         img.isTemplate = !isAlert
@@ -462,12 +497,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 .foregroundColor: fgColor,
                 .paragraphStyle: rightStyle,
             ]
+            let arrowFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
             let arrowAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+                .font: arrowFont,
                 .foregroundColor: fgColor,
             ]
-            ("↑" as NSString).draw(in: NSRect(x: 1, y: 4.5, width: 10, height: 14), withAttributes: arrowAttrs)
-            (text as NSString).draw(in: NSRect(x: 10, y: 4.5, width: rect.width - 11, height: 14), withAttributes: attrs)
+            let arrowWidth = ("↑" as NSString).size(withAttributes: [.font: arrowFont]).width
+            let textW = min(rect.width - arrowWidth - 2, (text as NSString).size(withAttributes: [.font: font]).width)
+            let gap: CGFloat = 1.5
+            let contentW = arrowWidth + gap + textW
+            let startX = max(1, floor((rect.width - contentW) / 2.0))
+            let textX = startX + arrowWidth + gap
+
+            ("↑" as NSString).draw(in: NSRect(x: startX, y: 4.5, width: arrowWidth + 1, height: 14), withAttributes: arrowAttrs)
+            (text as NSString).draw(in: NSRect(x: textX, y: 4.5, width: textW, height: 14), withAttributes: attrs)
             return true
         }
         img.isTemplate = !isAlert

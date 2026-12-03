@@ -53,15 +53,15 @@ enum OfflineGeoIPDatabase {
             ("13.224.0.0/12", "🌐", "CloudFront"),
             ("99.84.0.0/16", "🌐", "CloudFront"),
             ("143.204.0.0/16", "🌐", "CloudFront"),
-            ("3.0.0.0/9", "🇺🇸", "AWS"),
-            ("18.128.0.0/9", "🇺🇸", "AWS"),
-            ("52.0.0.0/10", "🇺🇸", "AWS"),
-            ("54.64.0.0/11", "🇺🇸", "AWS"),
+            ("3.0.0.0/9", "🌐", "AWS 云"),
+            ("18.128.0.0/9", "🌐", "AWS 云"),
+            ("52.0.0.0/10", "🌐", "AWS 云"),
+            ("54.64.0.0/11", "🌐", "AWS 云"),
             ("54.192.0.0/12", "🌐", "CloudFront"),
-            ("13.64.0.0/11", "🇺🇸", "Azure"),
-            ("20.0.0.0/10", "🇺🇸", "Microsoft"),
-            ("40.64.0.0/10", "🇺🇸", "Microsoft"),
-            ("52.96.0.0/12", "🇺🇸", "Microsoft"),
+            ("13.64.0.0/11", "🌐", "Azure 云"),
+            ("20.0.0.0/10", "🌐", "Azure 云"),
+            ("40.64.0.0/10", "🌐", "Azure 云"),
+            ("52.96.0.0/12", "🌐", "Azure 云"),
             ("23.0.0.0/12", "🌐", "Akamai"),
 
             // 阿里云 / 腾讯云 / 华为云 海外与境内网段
@@ -184,8 +184,8 @@ enum OfflineGeoIPDatabase {
             if lower.hasPrefix("2606:4700:") || lower.hasPrefix("2803:f800:") { return GeoIPBadge(flag: "🌐", shortLabel: "Cloudflare") }
             if lower.hasPrefix("2001:4860:") || lower.hasPrefix("2404:6800:") || lower.hasPrefix("2607:f8b0:") { return GeoIPBadge(flag: "🇺🇸", shortLabel: "Google") }
             if lower.hasPrefix("2620:149:") || lower.hasPrefix("2a01:b740:") { return GeoIPBadge(flag: "🇺🇸", shortLabel: "Apple") }
-            if lower.hasPrefix("2600:9000:") || lower.hasPrefix("2600:1f") { return GeoIPBadge(flag: "🇺🇸", shortLabel: "AWS") }
-            if lower.hasPrefix("2603:10") { return GeoIPBadge(flag: "🇺🇸", shortLabel: "Microsoft") }
+            if lower.hasPrefix("2600:9000:") || lower.hasPrefix("2600:1f") { return GeoIPBadge(flag: "🌐", shortLabel: "AWS 云") }
+            if lower.hasPrefix("2603:10") { return GeoIPBadge(flag: "🌐", shortLabel: "Azure 云") }
             return nil
         }
 

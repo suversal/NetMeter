@@ -7,20 +7,18 @@ struct ReportPageView: View {
     @ObservedObject var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var reportTimeRange: AppTimeRange = .billingCycle
-    @State private var customStart: Date = Calendar.current.date(byAdding: .day, value: -29, to: Date()) ?? Date()
-    @State private var customEnd: Date = Date()
     @State private var pdfData: Data = Data()
     @State private var pageImages: [NSImage] = []
     @State private var isGenerating: Bool = false
     @State private var generationSeq: Int = 0
+    @State private var renderedFlushGen: Int = -1
     @State private var savedURL: URL? = nil
     @State private var exportErrorMessage: String? = nil
 
     private var activeRangeInfo: (startTs: Int, endTs: Int, label: String) {
         let now = Date()
         let cal = Calendar.current
-        switch reportTimeRange {
+        switch appState.sharedTimeRange {
         case .today:
             let k = Fmt.dayKeyFormatter.string(from: now)
             return (TimeBucket.startOfDay(now), TimeBucket.endOfDay(now), "\(k) (今日)")
@@ -40,8 +38,8 @@ struct ReportPageView: View {
             let endDisp = Date(timeIntervalSince1970: TimeInterval(clampedEndTs - 1))
             return (Int(cyc.start.timeIntervalSince1970), clampedEndTs, "\(Fmt.dayKeyFormatter.string(from: cyc.start)) 至 \(Fmt.dayKeyFormatter.string(from: endDisp)) (本周期)")
         case .custom:
-            let s = min(customStart, customEnd)
-            let e = max(customStart, customEnd)
+            let s = min(appState.sharedCustomStart, appState.sharedCustomEnd)
+            let e = max(appState.sharedCustomStart, appState.sharedCustomEnd)
             return (TimeBucket.startOfDay(s), TimeBucket.endOfDay(e), "\(Fmt.dayKeyFormatter.string(from: s)) 至 \(Fmt.dayKeyFormatter.string(from: e))")
         }
     }
@@ -49,7 +47,7 @@ struct ReportPageView: View {
     var body: some View {
         VStack(spacing: 0) {
             controlHeader
-            if reportTimeRange == .custom {
+            if appState.sharedTimeRange == .custom {
                 Divider().opacity(0.5)
                 customDateSubbar
             }
@@ -91,9 +89,16 @@ struct ReportPageView: View {
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                                             .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                                     )
+                                    .shadow(
+                                        color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.10),
+                                        radius: 10,
+                                        x: 0,
+                                        y: 4
+                                    )
 
                                 Text(verbatim: "A4 第 \(idx + 1) 页 / 共 \(pageImages.count) 页")
                                     .font(DS.Typography.monoCaption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -112,17 +117,22 @@ struct ReportPageView: View {
             }
         }
         .onAppear {
-            reportTimeRange = (appState.sharedTimeRange == .today) ? .billingCycle : appState.sharedTimeRange
             regeneratePreview(flushFirst: false)
         }
-        .onChange(of: appState.sharedTimeRange) { _, newVal in
-            reportTimeRange = newVal
+        .onChange(of: appState.sharedTimeRange) { _, _ in
             regeneratePreview(flushFirst: false)
         }
         .onChange(of: appState.settings.selectedLocationFilterKey) { _, _ in regeneratePreview(flushFirst: false) }
         .onChange(of: appState.settings.maskPublicIPs) { _, _ in regeneratePreview(flushFirst: false) }
-        .onChange(of: customStart) { _, _ in if reportTimeRange == .custom { regeneratePreview(flushFirst: false) } }
-        .onChange(of: customEnd) { _, _ in if reportTimeRange == .custom { regeneratePreview(flushFirst: false) } }
+        .onChange(of: appState.settings.accentPalette) { _, _ in regeneratePreview(flushFirst: false) }
+        .onChange(of: appState.settings.bandwidthUnit) { _, _ in regeneratePreview(flushFirst: false) }
+        .onChange(of: appState.settings.billingStartDay) { _, _ in
+            if appState.sharedTimeRange == .billingCycle {
+                regeneratePreview(flushFirst: false)
+            }
+        }
+        .onChange(of: appState.sharedCustomStart) { _, _ in if appState.sharedTimeRange == .custom { regeneratePreview(flushFirst: false) } }
+        .onChange(of: appState.sharedCustomEnd) { _, _ in if appState.sharedTimeRange == .custom { regeneratePreview(flushFirst: false) } }
     }
 
     private var controlHeader: some View {
@@ -147,6 +157,7 @@ struct ReportPageView: View {
                 .controlSize(.small)
                 .font(DS.Typography.secondary)
                 .fixedSize()
+                .dsPointingHand()
             }
 
             Button {
@@ -165,6 +176,7 @@ struct ReportPageView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .dsPointingHand()
 
             Button {
                 exportPDFWithSavePanel()
@@ -183,24 +195,27 @@ struct ReportPageView: View {
             .buttonStyle(.plain)
             .fixedSize()
             .disabled(pdfData.isEmpty || isGenerating)
+            .dsPointingHand(!pdfData.isEmpty && !isGenerating)
         }
         .padding(.horizontal, DS.Space.md)
         .padding(.vertical, DS.Space.sm)
     }
 
     private var customDateSubbar: some View {
-        HStack(spacing: DS.Space.sm) {
+        let now = Date()
+        let lowerEnd = min(appState.sharedCustomStart, now)
+        return HStack(spacing: DS.Space.sm) {
             Image(systemName: "calendar.badge.clock")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Text("自定义时段")
                 .font(DS.Typography.secondaryMedium)
                 .foregroundStyle(.secondary)
-            DatePicker("从", selection: $customStart, displayedComponents: .date)
+            DatePicker("从", selection: $appState.sharedCustomStart, in: ...appState.sharedCustomEnd, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
-            DatePicker("至", selection: $customEnd, displayedComponents: .date)
+            DatePicker("至", selection: $appState.sharedCustomEnd, in: lowerEnd...now, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
@@ -209,6 +224,20 @@ struct ReportPageView: View {
         .padding(.horizontal, DS.Space.md)
         .frame(height: 34)
         .background(DS.Colors.subtleFill(colorScheme).opacity(0.5))
+    }
+
+    private static func renderThumbnails(from rendered: Data) -> [NSImage] {
+        autoreleasepool {
+            var list: [NSImage] = []
+            if let doc = PDFDocument(data: rendered) {
+                for i in 0..<doc.pageCount {
+                    if let p = doc.page(at: i) {
+                        list.append(p.thumbnail(of: NSSize(width: 840, height: 1188), for: .mediaBox))
+                    }
+                }
+            }
+            return list
+        }
     }
 
     private func regeneratePreview(flushFirst: Bool) {
@@ -225,23 +254,15 @@ struct ReportPageView: View {
             flushFirst: flushFirst
         ) { payload in
             guard reqSeq == generationSeq else { return }
+            let capturedGen = appState.dbFlushGeneration
             let rendered = PDFReportGenerator.renderPDFData(payload: payload)
             DispatchQueue.global(qos: .userInitiated).async {
-                let thumbs: [NSImage] = autoreleasepool {
-                    var list: [NSImage] = []
-                    if let doc = PDFDocument(data: rendered) {
-                        for i in 0..<doc.pageCount {
-                            if let p = doc.page(at: i) {
-                                list.append(p.thumbnail(of: NSSize(width: 840, height: 1188), for: .mediaBox))
-                            }
-                        }
-                    }
-                    return list
-                }
+                let thumbs = Self.renderThumbnails(from: rendered)
                 DispatchQueue.main.async {
                     guard reqSeq == generationSeq else { return }
                     pdfData = rendered
                     pageImages = thumbs
+                    renderedFlushGen = capturedGen
                     isGenerating = false
                 }
             }
@@ -257,12 +278,50 @@ struct ReportPageView: View {
         panel.allowedContentTypes = [.pdf]
         panel.title = "导出 NetMeter 流量报告 PDF"
         panel.nameFieldStringValue = "NetMeter-流量统计报告-\(tsFmt.string(from: Date())).pdf"
-        if panel.runModal() == .OK, let url = panel.url {
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        if appState.dbFlushGeneration != renderedFlushGen {
+            generationSeq &+= 1
+            let reqSeq = generationSeq
+            isGenerating = true
+            let info = activeRangeInfo
+            PDFReportGenerator.buildPayloadAsync(
+                appState: appState,
+                startTs: info.startTs,
+                endTs: info.endTs,
+                rangeLabel: info.label,
+                flushFirst: true
+            ) { payload in
+                let freshRendered = PDFReportGenerator.renderPDFData(payload: payload)
+                let capturedGen = appState.dbFlushGeneration
+                do {
+                    try freshRendered.write(to: url, options: .atomic)
+                    savedURL = url
+                    exportErrorMessage = nil
+                    appState.showDashboardToast("已导出最新 PDF 流量报告")
+                } catch {
+                    savedURL = nil
+                    exportErrorMessage = "导出 PDF 失败：\(error.localizedDescription)"
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let thumbs = Self.renderThumbnails(from: freshRendered)
+                    DispatchQueue.main.async {
+                        guard reqSeq == generationSeq else { return }
+                        pdfData = freshRendered
+                        pageImages = thumbs
+                        renderedFlushGen = capturedGen
+                        isGenerating = false
+                    }
+                }
+            }
+        } else {
             do {
                 try pdfData.write(to: url, options: .atomic)
                 savedURL = url
                 exportErrorMessage = nil
+                appState.showDashboardToast("已导出 PDF 流量报告")
             } catch {
+                savedURL = nil
                 exportErrorMessage = "导出 PDF 失败：\(error.localizedDescription)"
             }
         }

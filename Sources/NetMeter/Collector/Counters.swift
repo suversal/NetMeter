@@ -17,12 +17,16 @@ enum SafeProcessRunner {
     static func run(
         executable: String,
         arguments: [String],
+        environment: [String: String]? = nil,
         timeout: TimeInterval = 8.0,
         maxStdoutBytes: Int = 16 * 1024 * 1024
     ) -> Output? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
+        if let environment {
+            p.environment = environment
+        }
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
@@ -41,55 +45,121 @@ enum SafeProcessRunner {
         if pid > 0 {
             _ = setpgid(pid, pid)
         }
+        // 父进程立即关闭自身持有的管道写端副本，确保子进程退出或超时终止时可及时观测管道状态
+        try? pipe.fileHandleForWriting.close()
 
-        final class TimeoutState: @unchecked Sendable {
-            private let lock = NSLock()
-            private var timedOut = false
-            func mark() { lock.lock(); timedOut = true; lock.unlock() }
-            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return timedOut }
-        }
-        let state = TimeoutState()
         let readHandle = pipe.fileHandleForReading
+        let readFD = readHandle.fileDescriptor
+        let oldFlags = fcntl(readFD, F_GETFL, 0)
+        if oldFlags >= 0 {
+            _ = fcntl(readFD, F_SETFL, oldFlags | O_NONBLOCK)
+        }
+        defer { try? readHandle.close() }
 
-        let watchdog = DispatchWorkItem {
-            state.mark()
+        let deadline = CFAbsoluteTimeGetCurrent() + max(0.02, timeout)
+        var didTimeOut = false
+        var buffer = Data()
+        var chunkBuf = [UInt8](repeating: 0, count: 65_536)
+
+        while true {
+            let now = CFAbsoluteTimeGetCurrent()
+            let remainingSec = deadline - now
+            if remainingSec <= 0 {
+                didTimeOut = true
+                break
+            }
+            let waitMs = Int32(min(250.0, max(1.0, ceil(remainingSec * 1000.0))))
+            var pfd = pollfd(fd: readFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, waitMs)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if pr == 0 {
+                if CFAbsoluteTimeGetCurrent() >= deadline {
+                    didTimeOut = true
+                    break
+                }
+                if !p.isRunning {
+                    // 子进程已退出且无可读字节（防止残留孙进程继承 stdout 无限阻塞）
+                    break
+                }
+                continue
+            }
+
+            let n = Darwin.read(readFD, &chunkBuf, chunkBuf.count)
+            if n > 0 {
+                if buffer.count < maxStdoutBytes {
+                    let keep = min(n, maxStdoutBytes - buffer.count)
+                    buffer.append(contentsOf: chunkBuf[0..<keep])
+                }
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+                    if !p.isRunning { break }
+                    continue
+                }
+                break
+            }
+        }
+
+        var exitCode: Int32 = 0
+        if didTimeOut {
             if pid > 0 {
                 _ = kill(-pid, SIGTERM)
             }
             if p.isRunning {
                 p.terminate()
             }
-            usleep(150_000)
+            // 有界非阻塞收割（最多 ~45ms），避免孙进程持有管道或进程僵死拖慢超时返回
+            var reaped = false
+            var rawStatus: Int32 = 0
             if pid > 0 {
-                _ = kill(-pid, SIGKILL)
-                _ = kill(pid, SIGKILL)
+                for _ in 0..<6 {
+                    let w = waitpid(pid, &rawStatus, WNOHANG)
+                    if w == pid || w < 0 {
+                        reaped = true
+                        break
+                    }
+                    usleep(5_000)
+                }
+                if !reaped {
+                    _ = kill(-pid, SIGKILL)
+                    _ = kill(pid, SIGKILL)
+                    for _ in 0..<8 {
+                        let w = waitpid(pid, &rawStatus, WNOHANG)
+                        if w == pid || w < 0 {
+                            reaped = true
+                            break
+                        }
+                        usleep(3_000)
+                    }
+                }
             }
-            // 关闭读端以唤醒可能被残留孙进程阻塞的阻塞读循环
-            try? readHandle.close()
+            exitCode = p.isRunning ? -1 : p.terminationStatus
+        } else {
+            // 管道已正常读到 EOF（未超时）：让 Foundation.Process 自身的 kqueue 收割器回收子进程（切勿提前调 waitpid 抢走僵尸导致 p.isRunning 卡住误判超时）
+            let reapDeadline = CFAbsoluteTimeGetCurrent() + min(0.25, max(0.04, deadline - CFAbsoluteTimeGetCurrent()))
+            while p.isRunning && CFAbsoluteTimeGetCurrent() < reapDeadline {
+                usleep(2_000)
+            }
+            if p.isRunning {
+                if CFAbsoluteTimeGetCurrent() >= deadline {
+                    didTimeOut = true
+                }
+                if pid > 0 {
+                    _ = kill(-pid, SIGKILL)
+                    _ = kill(pid, SIGKILL)
+                }
+                for _ in 0..<10 where p.isRunning {
+                    usleep(2_000)
+                }
+            }
+            exitCode = p.isRunning ? 0 : p.terminationStatus
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
 
-        var buffer = Data()
-        let chunkSize = 65_536
-        while true {
-            let chunk: Data?
-            do {
-                chunk = try readHandle.read(upToCount: chunkSize)
-            } catch {
-                break
-            }
-            guard let chunk, !chunk.isEmpty else { break }
-            if buffer.count < maxStdoutBytes {
-                let remain = maxStdoutBytes - buffer.count
-                buffer.append(chunk.prefix(remain))
-            }
-        }
-
-        p.waitUntilExit()
-        watchdog.cancel()
-        try? readHandle.close()
-
-        return Output(status: p.terminationStatus, timedOut: state.get(), stdout: buffer)
+        return Output(status: exitCode, timedOut: didTimeOut, stdout: buffer)
     }
 }
 
@@ -141,20 +211,24 @@ enum Counters {
 
     /// 新版 macOS 对普通 App 返回的 sysctl 计数器在 32 位（4 GiB）回绕并按 1 KB 取整。
     /// 区分「真实 32 位溢出回绕」与「USB 网卡拔插 / 驱动重置归零」：
-    /// 仅当回绕跨越量不超过物理链路合理上限（默认按 5 Gbps * dt，下限 256 MiB）且前值接近 4 GiB 高位时才视为回绕，否则按重置处理。
+    /// 仅当回绕跨越量不超过物理链路合理上限（按 25 Gbps * dt 兼容万兆/雷雳电桥高速链路，下限 256 MiB）且前值接近 4 GiB 高位时才视为回绕，否则按重置处理。
     static func delta(_ cur: UInt64, _ prev: UInt64, dt: TimeInterval = 2.0) -> UInt64 {
         if cur >= prev { return cur - prev }
         let wrap: UInt64 = 1 << 32
         if prev < wrap && cur < wrap {
             let wrapCandidate = cur &+ wrap - prev
             let clampedDt = min(max(dt, 0.5), 15.0)
-            let maxPlausibleBytes = max(UInt64(256 * 1024 * 1024), UInt64(clampedDt * 625_000_000.0))
+            let maxPlausibleBytes = max(UInt64(256 * 1024 * 1024), UInt64(clampedDt * 3_125_000_000.0))
             // 真回绕前值必然处于 32 位高半区（≥ 2 GiB）且单周期增量在物理带宽上限内
             if prev >= (wrap / 2) && wrapCandidate <= maxPlausibleBytes {
                 return wrapCandidate
             }
         }
         return cur
+    }
+
+    static func readNetstatBytes64() -> [String: IfStat] {
+        netstat()
     }
 
     /// 系统自带 /usr/sbin/netstat -ibn 获取真实 64 位计数基线（从行尾取列，兼容空 Address 列）

@@ -156,12 +156,13 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     // 通用（默认锚定「仅公网流量」，与宽带对账核心定位及弹窗/概览保持全局一致）
     var menuBarMode: MenuBarDisplayMode = .dualLine
     var rateScope: RateScopeMode = .wanOnly
-    var interfaceSampleSeconds: Int = 2
+    var interfaceSampleSeconds: Int = 1
     var flowRefreshMode: FlowRefreshMode = .adaptive
     var reverseDNSEnabled: Bool = true
 
     // 计费
     var billingStartDay: Int = 1
+    var overviewCycleMode: OverviewCycleMode = .billingCycle
     var monthlyWanUploadQuotaGB: Double? = nil
     var monthlyWanDownloadQuotaGB: Double? = nil
     var dailyWanUploadQuotaGB: Double? = nil
@@ -235,11 +236,12 @@ struct AppSettingsData: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         menuBarMode = (try? c.decodeIfPresent(MenuBarDisplayMode.self, forKey: .menuBarMode)) ?? .dualLine
         rateScope = (try? c.decodeIfPresent(RateScopeMode.self, forKey: .rateScope)) ?? .wanOnly
-        interfaceSampleSeconds = (try? c.decodeIfPresent(Int.self, forKey: .interfaceSampleSeconds)) ?? 2
+        interfaceSampleSeconds = (try? c.decodeIfPresent(Int.self, forKey: .interfaceSampleSeconds)) ?? 1
         flowRefreshMode = (try? c.decodeIfPresent(FlowRefreshMode.self, forKey: .flowRefreshMode)) ?? .adaptive
         reverseDNSEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .reverseDNSEnabled)) ?? true
 
         billingStartDay = (try? c.decodeIfPresent(Int.self, forKey: .billingStartDay)) ?? 1
+        overviewCycleMode = (try? c.decodeIfPresent(OverviewCycleMode.self, forKey: .overviewCycleMode)) ?? .billingCycle
         monthlyWanUploadQuotaGB = try? c.decodeIfPresent(Double.self, forKey: .monthlyWanUploadQuotaGB)
         monthlyWanDownloadQuotaGB = try? c.decodeIfPresent(Double.self, forKey: .monthlyWanDownloadQuotaGB)
         dailyWanUploadQuotaGB = try? c.decodeIfPresent(Double.self, forKey: .dailyWanUploadQuotaGB)

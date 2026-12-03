@@ -21,11 +21,29 @@ struct CIDRRule: Equatable, Codable, Identifiable, Sendable {
 
         if ipStr.contains(":") {
             guard (0...128).contains(prefix) else { return nil }
+            let cleanV6 = ipStr.split(separator: "%", maxSplits: 1).first.map(String.init) ?? ipStr
             var addr = in6_addr()
-            guard inet_pton(AF_INET6, ipStr, &addr) == 1 else { return nil }
-            let bytes = withUnsafeBytes(of: &addr) { Array($0) }
-            let normalized = "\(ipStr.lowercased())/\(prefix)"
-            return CIDRRule(raw: normalized, isIPv6: true, prefixLength: prefix, v4Network: 0, v4Mask: 0, v6Bytes: bytes)
+            guard inet_pton(AF_INET6, cleanV6, &addr) == 1 else { return nil }
+            var bytes = withUnsafeBytes(of: &addr) { Array($0) }
+            let fullBytes = prefix / 8
+            let remBits = prefix % 8
+            if fullBytes < 16 {
+                if remBits > 0 {
+                    let mask: UInt8 = 0xFF << (8 - remBits)
+                    bytes[fullBytes] &= mask
+                    for i in (fullBytes + 1)..<16 { bytes[i] = 0 }
+                } else {
+                    for i in fullBytes..<16 { bytes[i] = 0 }
+                }
+            }
+            var maskedAddr = in6_addr()
+            withUnsafeMutableBytes(of: &maskedAddr) { dst in
+                for i in 0..<16 { dst[i] = bytes[i] }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &maskedAddr, &buf, socklen_t(INET6_ADDRSTRLEN))
+            let canonicalV6 = String(cString: buf).lowercased()
+            return CIDRRule(raw: "\(canonicalV6)/\(prefix)", isIPv6: true, prefixLength: prefix, v4Network: 0, v4Mask: 0, v6Bytes: bytes)
         } else {
             guard (0...32).contains(prefix) else { return nil }
             var addr = in_addr()
@@ -156,14 +174,48 @@ enum LANClassifier {
         return (host, port)
     }
 
-    static func isLAN(flow: String, customRules: [CIDRRule] = []) -> Bool {
+    private static let localWildcardDiscoveryPorts: Set<String> = [
+        "67", "68", "137", "138", "139", "445", "546", "547",
+        "1900", "3702", "5000", "5350", "5351", "5353", "5355", "7000"
+    ]
+
+    private static let localWildcardDiscoveryProcesses: Set<String> = [
+        "mDNSResponder", "netbiosd", "configd", "sharingd", "rapportd",
+        "AirPlayXPCHelper", "remoted", "AMPDevicesAgent", "ControlCenter"
+    ]
+
+    static func isLAN(flow: String, processName: String = "", interfaceName: String = "", customRules: [CIDRRule] = []) -> Bool {
         guard let parsed = parseFlow(flow) else { return false }
-        return isLAN(parsed: parsed, customRules: customRules)
+        return isLAN(parsed: parsed, processName: processName, interfaceName: interfaceName, customRules: customRules)
     }
 
-    static func isLAN(parsed: ParsedFlow?, customRules: [CIDRRule] = []) -> Bool {
+    static func isLAN(
+        parsed: ParsedFlow?,
+        processName: String = "",
+        interfaceName: String = "",
+        customRules: [CIDRRule] = []
+    ) -> Bool {
         guard let parsed else { return false }
-        if parsed.isWildcard || parsed.remoteAddress.hasPrefix("*") { return true }
+        if parsed.isWildcard || parsed.remoteAddress.hasPrefix("*") {
+            let lowerProto = parsed.proto.lowercased()
+            // TCP 监听套接字 (*:port<->*:*) 本身不承载公网外发数据，保持局域网/本地监听语义
+            if lowerProto.hasPrefix("tcp") { return true }
+            if interfaceName == "lo0" || interfaceName.hasPrefix("awdl") || interfaceName.hasPrefix("llw") || interfaceName.hasPrefix("bridge") {
+                return true
+            }
+            let localHost = parsed.localEndpoint
+            if localHost == "127.0.0.1" || localHost == "::1" || localHost.hasPrefix("169.254.") || localHost.lowercased().hasPrefix("fe80:") {
+                return true
+            }
+            if localWildcardDiscoveryPorts.contains(parsed.localPort) || localWildcardDiscoveryProcesses.contains(processName) {
+                return true
+            }
+            // 若调用方明确传入了物理外网接口（en*/pdp_ip*）上的非本地发现未连接 UDP 套接字（如 BitTorrent uTP/DHT、WebRTC、QUIC），按公网口径统计避免漏记百 GB 宽带上行
+            if !interfaceName.isEmpty && (interfaceName.hasPrefix("en") || interfaceName.hasPrefix("pdp_ip")) {
+                return false
+            }
+            return true
+        }
         return isLANAddress(parsed.remoteAddress, isV6: parsed.isIPv6, customRules: customRules)
     }
 

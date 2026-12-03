@@ -12,49 +12,141 @@ struct InterfaceSampleResult: Sendable {
 
 /// 物理网卡采样器（在 Collector 后台串行队列上运行）
 final class InterfaceSampler: @unchecked Sendable {
+    private static let liveSyncToleranceBytes: UInt64 = 64 * 1024
+    private static let coldBootToleranceBytes: UInt64 = 256 * 1024
+    private static let sysctlQuantizationToleranceBytes: UInt64 = 4 * 1024
+
+    private let sysctlProvider: @Sendable () -> [String: IfStat]
+    private let netstatProvider: @Sendable () -> [String: IfStat]
+    private let bootTimeProvider: @Sendable () -> Int
+    private let nowProvider: @Sendable () -> Date
+
     private var prevSysctl: [String: IfStat] = [:]
     private(set) var cumulative64: [String: IfStat] = [:]
-    private(set) var bootTime: Int = Counters.bootTime()
-    private var lastSampleDate: Date = Date()
+    private(set) var bootTime: Int
+    private var lastSampleDate: Date
     private var hasSampledOnce = false
     private var ticksSinceNetstatSync = 0
 
-    /// 初始化基线：同一次开机重启补齐漏掉的网卡总量；对各网卡各方向允许小幅取整容差并钳制负数，避免误判为新开机丢失缺口（修复 Defect #2）
-    func initializeBaseline(savedBootTime: Int, savedIfLast: [String: [UInt64]]) -> (gapUp: UInt64, gapDown: UInt64) {
-        bootTime = Counters.bootTime()
-        prevSysctl = Counters.countedInterfaces()
-        var truth = Counters.netstat().filter { Counters.isCounted($0.key) }
-        if truth.isEmpty {
-            truth = prevSysctl
+    init(
+        sysctlProvider: @escaping @Sendable () -> [String: IfStat] = { Counters.countedInterfaces() },
+        netstatProvider: @escaping @Sendable () -> [String: IfStat] = {
+            Counters.readNetstatBytes64().filter { Counters.isCounted($0.key) }
+        },
+        bootTimeProvider: @escaping @Sendable () -> Int = { Counters.bootTime() },
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.sysctlProvider = sysctlProvider
+        self.netstatProvider = netstatProvider
+        self.bootTimeProvider = bootTimeProvider
+        self.nowProvider = nowProvider
+        self.bootTime = bootTimeProvider()
+        self.lastSampleDate = nowProvider()
+    }
+
+    /// 将先读取的 64 位 netstat 快照推进对齐至紧随其后读取的 sysctl 快照时刻，彻底消除两次内核读取时间窗之间的重复计费
+    private static func align64ToPostSysctl(netstatVal: UInt64, postSysctlVal: UInt64) -> UInt64 {
+        let wrap: UInt64 = 1 << 32
+        if postSysctlVal >= wrap {
+            if postSysctlVal >= netstatVal {
+                return postSysctlVal
+            }
+            return (netstatVal - postSysctlVal <= sysctlQuantizationToleranceBytes) ? netstatVal : postSysctlVal
         }
+        if netstatVal < wrap {
+            if postSysctlVal >= netstatVal {
+                return postSysctlVal
+            }
+            return (netstatVal - postSysctlVal <= sysctlQuantizationToleranceBytes) ? netstatVal : postSysctlVal
+        }
+        // netstat >= 4 GiB 且 postSysctl 处于 32 位截断视图：仅对齐两次读取间新增的低 32 位正增量
+        let lowNet = netstatVal & 0xFFFF_FFFF
+        if postSysctlVal >= lowNet {
+            return netstatVal &+ (postSysctlVal - lowNet)
+        }
+        if lowNet - postSysctlVal <= sysctlQuantizationToleranceBytes {
+            return netstatVal
+        }
+        let wrapDelta = Counters.delta(postSysctlVal, lowNet, dt: 1.0)
+        if prevIsHighHalf32(lowNet), wrapDelta <= 256 * 1024 * 1024 {
+            return netstatVal &+ wrapDelta
+        }
+        return postSysctlVal
+    }
+
+    private static func prevIsHighHalf32(_ val: UInt64) -> Bool {
+        val >= ((1 << 32) / 2)
+    }
+
+    private static func alignTruthMap(
+        rawTruth: [String: IfStat],
+        postSysctl: [String: IfStat]
+    ) -> [String: IfStat] {
+        if rawTruth.isEmpty { return postSysctl }
+        var aligned = rawTruth
+        for (name, sStat) in postSysctl {
+            if let tStat = rawTruth[name] {
+                aligned[name] = IfStat(
+                    ibytes: align64ToPostSysctl(netstatVal: tStat.ibytes, postSysctlVal: sStat.ibytes),
+                    obytes: align64ToPostSysctl(netstatVal: tStat.obytes, postSysctlVal: sStat.obytes)
+                )
+            } else {
+                aligned[name] = sStat
+            }
+        }
+        return aligned
+    }
+
+    /// 初始化基线：先读 netstat 64 位计数，再紧接读取 sysctl 建立同刻基线，消除双源时间差导致的启动双倍记账
+    func initializeBaseline(savedBootTime: Int, savedIfLast: [String: [UInt64]]) -> (gapUp: UInt64, gapDown: UInt64) {
+        bootTime = bootTimeProvider()
+        let rawTruth = netstatProvider()
+        let postSysctl = sysctlProvider()
+        let truth = Self.alignTruthMap(rawTruth: rawTruth, postSysctl: postSysctl)
+        prevSysctl = postSysctl
         cumulative64 = truth
-        lastSampleDate = Date()
+        lastSampleDate = nowProvider()
         hasSampledOnce = false
+        ticksSinceNetstatSync = 0
 
         let sameBoot = savedBootTime > 0 && abs(bootTime - savedBootTime) < 120
         var gapUp: UInt64 = 0
         var gapDown: UInt64 = 0
+        let tol = Self.coldBootToleranceBytes
 
         if sameBoot && !savedIfLast.isEmpty {
             for (name, cur) in truth {
-                guard let vals = savedIfLast[name], vals.count == 2 else { continue }
+                guard let vals = savedIfLast[name], vals.count == 2 else {
+                    // 同一次开机新热插拔的物理网卡：直接建立当前基线
+                    cumulative64[name] = cur
+                    if prevSysctl[name] == nil {
+                        prevSysctl[name] = cur
+                    }
+                    continue
+                }
                 let savedIn = vals[0]
                 let savedOut = vals[1]
 
-                // 允许 ≤ 2MB 或 0.5% 的取整/同步偏差：若 cur 略低于 saved，钳制增量为 0 并保留单调高水位；
-                // 若远低于 saved（如外置网卡热插拔重置），仅跳过该重置方向，绝不丢弃其他方向或整机缺口
-                let tolIn = max(UInt64(2 * 1024 * 1024), savedIn / 200)
                 if cur.ibytes >= savedIn {
                     gapDown &+= (cur.ibytes - savedIn)
-                } else if savedIn - cur.ibytes <= tolIn {
+                    cumulative64[name]?.ibytes = cur.ibytes
+                } else if savedIn - cur.ibytes <= tol {
+                    // sysctl/netstat 微小取整容差内，保持单调高水位不倒退
                     cumulative64[name]?.ibytes = savedIn
+                } else {
+                    // 同一次开机停机期间 USB/扩展坞网卡曾拔插重置归零，补齐重新插入后累计的字节并重置高水位
+                    gapDown &+= cur.ibytes
+                    cumulative64[name]?.ibytes = cur.ibytes
                 }
 
-                let tolOut = max(UInt64(2 * 1024 * 1024), savedOut / 200)
                 if cur.obytes >= savedOut {
                     gapUp &+= (cur.obytes - savedOut)
-                } else if savedOut - cur.obytes <= tolOut {
+                    cumulative64[name]?.obytes = cur.obytes
+                } else if savedOut - cur.obytes <= tol {
                     cumulative64[name]?.obytes = savedOut
+                } else {
+                    gapUp &+= cur.obytes
+                    cumulative64[name]?.obytes = cur.obytes
                 }
             }
         }
@@ -62,74 +154,149 @@ final class InterfaceSampler: @unchecked Sendable {
     }
 
     func sample() -> InterfaceSampleResult {
-        let now = Date()
+        let now = nowProvider()
         let dt = max(0.05, now.timeIntervalSince(lastSampleDate))
-        bootTime = Counters.bootTime()
-        let cur = Counters.countedInterfaces()
+        bootTime = bootTimeProvider()
 
-        // 若距离上次采样超过 15s（如系统休眠苏醒或长挂起）或检测到 32 位计数回退，立即读取 64 位 netstat 核验真实增量
-        let hasCounterDrop = cur.contains { name, stat in
-            guard let prev = prevSysctl[name] else { return false }
-            return stat.ibytes < prev.ibytes || stat.obytes < prev.obytes
-        }
-        let shouldVerifyWith64Bit = (hasSampledOnce && dt > 15.0) || hasCounterDrop || (ticksSinceNetstatSync + 1 >= 60)
-        let truth64: [String: IfStat]? = shouldVerifyWith64Bit
-            ? Counters.netstat().filter { Counters.isCounted($0.key) }
-            : nil
-        if shouldVerifyWith64Bit {
+        let periodicOrGapVerify = (hasSampledOnce && dt > 15.0) || (ticksSinceNetstatSync + 1 >= 60)
+        var cur: [String: IfStat]
+        var truth64: [String: IfStat]? = nil
+
+        if periodicOrGapVerify {
+            let rawTruth = netstatProvider()
+            cur = sysctlProvider()
+            if !rawTruth.isEmpty {
+                truth64 = Self.alignTruthMap(rawTruth: rawTruth, postSysctl: cur)
+            }
             ticksSinceNetstatSync = 0
         } else {
-            ticksSinceNetstatSync += 1
+            cur = sysctlProvider()
+            let hasCounterDrop = cur.contains { name, stat in
+                guard let prev = prevSysctl[name] else { return false }
+                return stat.ibytes < prev.ibytes || stat.obytes < prev.obytes
+            }
+            let hasNewInterface = hasSampledOnce && cur.keys.contains { prevSysctl[$0] == nil }
+            if hasCounterDrop || hasNewInterface {
+                let rawTruth = netstatProvider()
+                // 重新采集紧随 netstat 之后的同刻 sysctl 快照，使 cumulative64 与 prevSysctl 锚定在同一物理时刻
+                cur = sysctlProvider()
+                if !rawTruth.isEmpty {
+                    truth64 = Self.alignTruthMap(rawTruth: rawTruth, postSysctl: cur)
+                }
+                ticksSinceNetstatSync = 0
+            } else {
+                ticksSinceNetstatSync += 1
+            }
         }
+
+        let tol = Self.liveSyncToleranceBytes
+        let clampedDt = min(max(dt, 0.5), 15.0)
+        let maxHotplugBytes = max(UInt64(256 * 1024 * 1024), UInt64(clampedDt * 3_125_000_000.0))
 
         var dUp: UInt64 = 0
         var dDown: UInt64 = 0
+
         for (name, stat) in cur {
-            let prev = prevSysctl[name] ?? stat
-            var di = Counters.delta(stat.ibytes, prev.ibytes, dt: dt)
-            var dout = Counters.delta(stat.obytes, prev.obytes, dt: dt)
+            if let t64 = truth64?[name] {
+                let di: UInt64
+                let dout: UInt64
+                let nextCumIn: UInt64
+                let nextCumOut: UInt64
 
-            if let t = truth64?[name], let oldCum = cumulative64[name] {
-                // 若存在真实 64 位计数且采样出现跨休眠/回绕/重置争议，以 64 位单调差额为准
-                if hasCounterDrop || dt > 15.0 {
-                    let tolIn = max(UInt64(64 * 1024), oldCum.ibytes / 1000)
-                    if t.ibytes >= oldCum.ibytes {
-                        di = t.ibytes - oldCum.ibytes
-                    } else if oldCum.ibytes - t.ibytes <= tolIn {
+                if let oldCum = cumulative64[name] {
+                    if t64.ibytes >= oldCum.ibytes {
+                        di = t64.ibytes - oldCum.ibytes
+                        nextCumIn = t64.ibytes
+                    } else if oldCum.ibytes - t64.ibytes <= tol {
                         di = 0
+                        nextCumIn = oldCum.ibytes
                     } else {
-                        // 网卡真实重置归零
-                        di = t.ibytes
+                        // 物理网卡真实重置归零
+                        di = t64.ibytes
+                        nextCumIn = t64.ibytes
                     }
 
-                    let tolOut = max(UInt64(64 * 1024), oldCum.obytes / 1000)
-                    if t.obytes >= oldCum.obytes {
-                        dout = t.obytes - oldCum.obytes
-                    } else if oldCum.obytes - t.obytes <= tolOut {
+                    if t64.obytes >= oldCum.obytes {
+                        dout = t64.obytes - oldCum.obytes
+                        nextCumOut = t64.obytes
+                    } else if oldCum.obytes - t64.obytes <= tol {
                         dout = 0
+                        nextCumOut = oldCum.obytes
                     } else {
-                        dout = t.obytes
+                        dout = t64.obytes
+                        nextCumOut = t64.obytes
                     }
+                } else {
+                    di = (hasSampledOnce && t64.ibytes <= maxHotplugBytes) ? t64.ibytes : 0
+                    dout = (hasSampledOnce && t64.obytes <= maxHotplugBytes) ? t64.obytes : 0
+                    nextCumIn = t64.ibytes
+                    nextCumOut = t64.obytes
+                }
+
+                dDown &+= di
+                dUp &+= dout
+                cumulative64[name] = IfStat(ibytes: nextCumIn, obytes: nextCumOut)
+            } else if let prev = prevSysctl[name] {
+                let di = Counters.delta(stat.ibytes, prev.ibytes, dt: dt)
+                let dout = Counters.delta(stat.obytes, prev.obytes, dt: dt)
+                let oldCum = cumulative64[name] ?? prev
+                let isResetIn = stat.ibytes < prev.ibytes && di == stat.ibytes
+                let isResetOut = stat.obytes < prev.obytes && dout == stat.obytes
+                let nextCumIn = isResetIn ? stat.ibytes : (oldCum.ibytes &+ di)
+                let nextCumOut = isResetOut ? stat.obytes : (oldCum.obytes &+ dout)
+
+                dDown &+= di
+                dUp &+= dout
+                cumulative64[name] = IfStat(ibytes: nextCumIn, obytes: nextCumOut)
+            } else {
+                let di = (hasSampledOnce && stat.ibytes <= maxHotplugBytes) ? stat.ibytes : 0
+                let dout = (hasSampledOnce && stat.obytes <= maxHotplugBytes) ? stat.obytes : 0
+                dDown &+= di
+                dUp &+= dout
+                cumulative64[name] = stat
+            }
+        }
+
+        // 若 truth64 中包含 sysctl 当拍尚未列出的已统计物理接口，同样严格按差额守恒同步
+        if let truth = truth64 {
+            for (name, t64) in truth where cur[name] == nil {
+                if let oldCum = cumulative64[name] {
+                    let di: UInt64
+                    let nextIn: UInt64
+                    if t64.ibytes >= oldCum.ibytes {
+                        di = t64.ibytes - oldCum.ibytes
+                        nextIn = t64.ibytes
+                    } else if oldCum.ibytes - t64.ibytes <= tol {
+                        di = 0
+                        nextIn = oldCum.ibytes
+                    } else {
+                        di = t64.ibytes
+                        nextIn = t64.ibytes
+                    }
+
+                    let dout: UInt64
+                    let nextOut: UInt64
+                    if t64.obytes >= oldCum.obytes {
+                        dout = t64.obytes - oldCum.obytes
+                        nextOut = t64.obytes
+                    } else if oldCum.obytes - t64.obytes <= tol {
+                        dout = 0
+                        nextOut = oldCum.obytes
+                    } else {
+                        dout = t64.obytes
+                        nextOut = t64.obytes
+                    }
+
+                    dDown &+= di
+                    dUp &+= dout
+                    cumulative64[name] = IfStat(ibytes: nextIn, obytes: nextOut)
+                } else {
+                    cumulative64[name] = t64
                 }
             }
-
-            dDown &+= di
-            dUp &+= dout
-            let oldCum = cumulative64[name] ?? IfStat(ibytes: 0, obytes: 0)
-            cumulative64[name] = IfStat(ibytes: oldCum.ibytes &+ di, obytes: oldCum.obytes &+ dout)
         }
+
         prevSysctl = cur
-
-        if let truth = truth64, !truth.isEmpty {
-            for (name, t) in truth {
-                let old = cumulative64[name] ?? IfStat(ibytes: 0, obytes: 0)
-                let tolIn = max(UInt64(64 * 1024), old.ibytes / 1000)
-                let tolOut = max(UInt64(64 * 1024), old.obytes / 1000)
-                let nextIn = (t.ibytes < old.ibytes && old.ibytes - t.ibytes <= tolIn) ? old.ibytes : t.ibytes
-                let nextOut = (t.obytes < old.obytes && old.obytes - t.obytes <= tolOut) ? old.obytes : t.obytes
-                cumulative64[name] = IfStat(ibytes: nextIn, obytes: nextOut)
-            }
-        }
 
         var upRate = 0.0
         var downRate = 0.0

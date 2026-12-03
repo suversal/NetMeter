@@ -1,20 +1,695 @@
 import AppKit
 import SwiftUI
 
-/// AI 护航中心（对标并超越 ai-net-guard：三跳链路透视 · SIGSTOP 温和冻结保上下文 · 6 维防封指纹雷达 · AI 网关 TTFB · 防封规则与本地大模型加固）
+/// AI 出口保护（完整保留用户功能 + 修正多实例刷屏 + 四路独立出口核验 + 事务级备份与影响说明）
 struct AIGuardPageView: View {
-    @ObservedObject var appState: AppState
+    let appState: AppState
     @ObservedObject private var guardSvc: AIGuardService
-    @Environment(\.colorScheme) private var colorScheme
-
-    @State private var claudeProxyDraft: String = ""
-    @State private var copiedRuleToast: Bool = false
-    @State private var copiedHardenCmdId: String? = nil
+    @State private var showLogsExpanded: Bool = false
+    @State private var showRepairSheet: Bool = false
 
     init(appState: AppState) {
         self.appState = appState
         self._guardSvc = ObservedObject(wrappedValue: appState.aiGuard)
     }
+
+    private func maskIP(_ raw: String) -> String {
+        appState.settings.maskPublicIPs ? Fmt.maskIP(raw, masked: true) : raw
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.md) {
+                if let danger = guardSvc.activeDangerBanner {
+                    dangerAlertBanner(danger)
+                }
+
+                if guardSvc.clashSixPillars.legacyBackup.anyPendingRecovery {
+                    backupRecoveryBanner(guardSvc.clashSixPillars.legacyBackup)
+                }
+
+                // 区域 1：AI 出口保护主控台 + 四路独立出口实测卡
+                AIExitHeroSectionView(
+                    appState: appState,
+                    guardSvc: guardSvc,
+                    onOpenRepairSheet: { showRepairSheet = true }
+                )
+
+                // 区域 2：AI 进程三跳链路与活动连接观察（同名多实例自动聚合为 1 行）
+                AIActiveConnectionsSectionView(appState: appState, guardSvc: guardSvc)
+
+                // 区域 3：账号环境与防漏综合评估（100 分六维 + CLI 与 Clash 规则细项，零重复卡片）
+                AIConfigAndBypassSectionView(appState: appState, guardSvc: guardSvc)
+
+                // 区域 4：官方接口首包测速 · CLI 代理配置 · 多客户端分流规则导出 · 本地推理监听检查
+                AIToolsAndExportSectionView(appState: appState, guardSvc: guardSvc)
+
+                if !guardSvc.shieldLogs.isEmpty {
+                    collapsibleLogsCard
+                }
+            }
+            .padding(DS.Space.md)
+        }
+        .sheet(isPresented: $showRepairSheet) {
+            AIRepairChecklistSheet(appState: appState, guardSvc: guardSvc)
+        }
+        .onAppear {
+            appState.onAIGuardPageVisibilityChanged(true)
+        }
+        .onDisappear {
+            appState.onAIGuardPageVisibilityChanged(false)
+        }
+    }
+
+    private func dangerAlertBanner(_ message: String) -> some View {
+        let isNetblockNotice = message.hasPrefix("换节点防漏保护开启中")
+        let tint = isNetblockNotice ? DS.Colors.statusNotice : DS.Colors.statusAnomaly
+
+        return HStack(spacing: DS.Space.sm) {
+            Image(systemName: isNetblockNotice ? "lock.shield.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(tint)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(isNetblockNotice ? "换节点防漏保护已开启（临时拦截终端 Claude 外发）" : "检测到出口或旁路风险")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(tint)
+                Text(verbatim: maskIP(message))
+                    .font(DS.Typography.secondary)
+                    .foregroundStyle(.primary.opacity(0.9))
+            }
+
+            Spacer()
+
+            if isNetblockNotice {
+                Button("关闭防漏拦截并恢复连接") {
+                    guardSvc.toggleCLINetblock()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DS.Colors.statusNotice)
+                .controlSize(.small)
+                .disabled(guardSvc.cliNetblockStatus.isBusy)
+                .fixedSize()
+            } else {
+                if !guardSvc.repairPlanItems.isEmpty {
+                    Button("查看配置建议 (\(guardSvc.repairPlanItems.count))") {
+                        showRepairSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+                Button("重新检查出口") {
+                    appState.runAIGuardExitCheckNow()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+            }
+        }
+        .padding(DS.Space.md)
+        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                .strokeBorder(tint.opacity(0.40), lineWidth: 1)
+        )
+    }
+
+    private func backupRecoveryBanner(_ legacy: LegacyNetMeterBackupState) -> some View {
+        HStack(spacing: DS.Space.sm) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(DS.Colors.download)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("存在可一键还原的配置备份")
+                    .font(.system(size: 12, weight: .bold))
+                Text(verbatim: "\(legacy.summaryText)。若您希望恢复修改前的原始配置，可随时点击右侧按钮还原。")
+                    .font(DS.Typography.secondary)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if legacy.hasClaudeSettingsBackup {
+                Button("还原 ~/.claude 备份") {
+                    guardSvc.restoreClaudeCLIBackup()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+            }
+
+            if legacy.hasClashNetblockMarker || legacy.hasClashBackupFiles {
+                Button("还原 Clash 配置备份") {
+                    guardSvc.cleanLegacyModifications()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+            }
+        }
+        .padding(DS.Space.md)
+        .background(DS.Colors.download.opacity(0.08), in: RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                .strokeBorder(DS.Colors.download.opacity(0.28), lineWidth: 0.9)
+        )
+    }
+
+    private var collapsibleLogsCard: some View {
+        DSCard(padding: DS.Space.md) {
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                Button {
+                    showLogsExpanded.toggle()
+                } label: {
+                    HStack {
+                        Text(verbatim: "保护与操作记录 (\(guardSvc.shieldLogs.count))")
+                            .font(DS.Typography.sectionTitle)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: showLogsExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .dsPointingHand()
+
+                if showLogsExpanded {
+                    ForEach(guardSvc.shieldLogs.prefix(10)) { log in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(verbatim: Fmt.timeHMSFormatter.string(from: log.timestamp))
+                                .font(DS.Typography.monoCaption)
+                                .monospacedDigit()
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 64, alignment: .leading)
+                            DSStatusBadge(level: log.level)
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(verbatim: maskIP(log.title))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(verbatim: maskIP(log.detail))
+                                    .font(DS.Typography.secondary)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 2.5)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Section 1: AI 出口保护主控台 + 四路独立出口实测对照
+
+private struct AIExitHeroSectionView: View {
+    let appState: AppState
+    @ObservedObject var guardSvc: AIGuardService
+    let onOpenRepairSheet: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copiedLaneKey: String? = nil
+    @State private var showNetblockConfirmPopover: Bool = false
+
+    private func maskIP(_ raw: String) -> String {
+        appState.settings.maskPublicIPs ? Fmt.maskIP(raw, masked: true) : raw
+    }
+
+    private func copyRawIP(_ ip: String, key: String) {
+        guard !ip.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ip, forType: .string)
+        copiedLaneKey = key
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_300_000_000)
+            if copiedLaneKey == key { copiedLaneKey = nil }
+        }
+    }
+
+    private var candidateBenchmarkIP: String {
+        let claude = guardSvc.splitExitComparison.claudeWeb
+        if claude.state == .observedOverseas, !claude.ip.isEmpty { return claude.ip }
+        let openai = guardSvc.splitExitComparison.openAIChatGPT
+        if openai.state == .observedOverseas, !openai.ip.isEmpty { return openai.ip }
+        return ""
+    }
+
+    private var overallStatusBadge: (level: InsightLevel, text: String) {
+        if guardSvc.cliNetblockStatus.isNetblocked {
+            return (.notice, "换节点防漏拦截中")
+        }
+        if guardSvc.pauseUntilDate != nil {
+            return (.notice, String(format: "免打扰 %02d:%02d", guardSvc.pauseRemainingSeconds / 60, guardSvc.pauseRemainingSeconds % 60))
+        }
+        if guardSvc.isVerifyingAIRoute {
+            return (.notice, "正在检测出口…")
+        }
+        if guardSvc.activeDangerBanner != nil {
+            return (.anomaly, "发现风险")
+        }
+        let c = guardSvc.splitExitComparison.claudeWeb
+        let o = guardSvc.splitExitComparison.openAIChatGPT
+        if c.state == .staleAfterNetworkChange || o.state == .staleAfterNetworkChange {
+            return (.notice, "网络已变 · 待复测")
+        }
+        if c.state == .observedOverseas && o.state == .observedOverseas {
+            return (.normal, "海外出口正常")
+        }
+        if c.isReady || o.isReady {
+            return (.notice, "部分目标待确认")
+        }
+        return (.notice, "准备检测")
+    }
+
+    var body: some View {
+        let split = guardSvc.splitExitComparison
+        let badge = overallStatusBadge
+
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            DSCard(padding: DS.Space.md) {
+                VStack(alignment: .leading, spacing: DS.Space.md) {
+                    HStack(alignment: .center, spacing: DS.Space.md) {
+                        ZStack {
+                            Circle()
+                                .fill(badge.level.color.opacity(0.14))
+                                .frame(width: 42, height: 42)
+                            Image(systemName: "shield.lefthalf.filled")
+                                .font(.system(size: 19, weight: .bold))
+                                .foregroundStyle(badge.level.color)
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 7) {
+                                Text("AI 出口保护")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .lineLimit(1)
+                                DSStatusBadge(level: badge.level, customText: badge.text)
+                                    .monospacedDigit()
+                                DSInfoHint(
+                                    text: "核验本机访问国内、海外及 Claude / ChatGPT 时的真实出口与旁路状态；切换代理节点前可开启「换节点防漏保护」在 Mihomo 内核层临时阻断终端连接，防止闪断期间直连暴露。",
+                                    id: "aiguard_honest_scope_hint"
+                                )
+                            }
+                            Text(verbatim: guardSvc.lastObservationStatusText)
+                                .font(DS.Typography.secondary)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        DSAdaptiveGlassContainer(spacing: DS.Space.xs) {
+                            HStack(spacing: DS.Space.xs) {
+                                Button {
+                                    appState.runAIGuardExitCheckNow()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if guardSvc.isVerifyingAIRoute && !guardSvc.isRunningFullCheckup {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "location.magnifyingglass")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                        }
+                                        Text("检查出口")
+                                            .font(.system(size: 12, weight: .bold))
+                                    }
+                                }
+                                .dsAdaptiveGlassButton(prominent: true, tint: DS.Colors.download)
+                                .controlSize(.regular)
+                                .disabled(guardSvc.isVerifyingAIRoute)
+                                .fixedSize()
+                                .dsPointingHand(!guardSvc.isVerifyingAIRoute)
+                                .dsTooltip("重新核验国内参考、通用海外、Claude、ChatGPT 四路出口与本机 STUN 状态", id: "aiguard_btn_check_exit", preferredEdge: .bottom)
+
+                                Button {
+                                    appState.runFullAIGuardCheckupNow()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if guardSvc.isRunningFullCheckup {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "stethoscope")
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                        Text("全面检测")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                    }
+                                }
+                                .dsAdaptiveGlassButton(prominent: false)
+                                .controlSize(.regular)
+                                .disabled(guardSvc.isRunningFullCheckup)
+                                .fixedSize()
+                                .dsPointingHand(!guardSvc.isRunningFullCheckup)
+                                .dsTooltip("一并执行四路出口核验、本地环境与规则检查、五大官方接口首包测速及本地监听检查", id: "aiguard_btn_full_check", preferredEdge: .bottom)
+                            }
+                        }
+                    }
+
+                    Divider().opacity(0.55)
+
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: DS.Space.md) {
+                            leftReminderControls
+                            Spacer(minLength: 8)
+                            rightProtectionButtons
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            leftReminderControls
+                            rightProtectionButtons
+                        }
+                    }
+
+                    if !split.standbyLocalProxyHint.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DS.Colors.statusNotice)
+                            Text(verbatim: split.standbyLocalProxyHint)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DS.Colors.statusNotice.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                }
+            }
+
+            // 四路独立实测对照卡（Claude 与 ChatGPT 严格独立测得，绝不互相冒充）
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: DS.Space.sm),
+                    GridItem(.flexible(), spacing: DS.Space.sm),
+                    GridItem(.flexible(), spacing: DS.Space.sm),
+                    GridItem(.flexible(), spacing: DS.Space.sm),
+                ],
+                spacing: DS.Space.sm
+            ) {
+                exitLaneCard(
+                    laneKey: "cn_ref",
+                    title: "国内网站出口",
+                    targetNote: "api.bilibili.com / 4.ipw.cn",
+                    lane: split.chinaDirect,
+                    highlightBorder: false
+                )
+                exitLaneCard(
+                    laneKey: "cf_ref",
+                    title: "常规海外出口",
+                    targetNote: "1.1.1.1/cdn-cgi/trace",
+                    lane: split.cloudflareGlobal,
+                    highlightBorder: false
+                )
+                exitLaneCard(
+                    laneKey: "claude_web",
+                    title: "Claude 实测出口",
+                    targetNote: "claude.ai/cdn-cgi/trace",
+                    lane: split.claudeWeb,
+                    highlightBorder: true
+                )
+                exitLaneCard(
+                    laneKey: "openai_web",
+                    title: "ChatGPT 实测出口",
+                    targetNote: "chatgpt.com/cdn-cgi/trace",
+                    lane: split.openAIChatGPT,
+                    highlightBorder: true
+                )
+            }
+        }
+    }
+
+    private var leftReminderControls: some View {
+        HStack(spacing: DS.Space.md) {
+            Toggle("异常自动提醒", isOn: $guardSvc.isShieldEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.system(size: 12, weight: .semibold))
+                .fixedSize()
+
+            if guardSvc.isShieldEnabled && guardSvc.notificationAuthDenied {
+                Text("⚠️ 系统通知未授权")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(DS.Colors.statusNotice)
+                    .fixedSize()
+            }
+
+            Toggle("节点/网络变动自动复测", isOn: $guardSvc.autoReprobeOnNetworkChange)
+                .toggleStyle(.checkbox)
+                .font(DS.Typography.secondaryMedium)
+                .fixedSize()
+                .dsTooltip("默认开启：检测到代理节点切换、系统代理变动、订阅刷新或网络路由切换时自动重新核验四路出口", id: "aiguard_optin_reprobe", preferredEdge: .bottom)
+        }
+    }
+
+    private var rightProtectionButtons: some View {
+        HStack(spacing: DS.Space.xs) {
+            // 1. 换节点防漏保护（Mihomo 内核级 PROCESS-NAME 临时断流闸门，点击先看影响说明再确认）
+            if guardSvc.cliNetblockStatus.isSupportedClientFound || guardSvc.cliNetblockStatus.isNetblocked {
+                Button {
+                    showNetblockConfirmPopover = true
+                } label: {
+                    HStack(spacing: 4) {
+                        if guardSvc.cliNetblockStatus.isBusy {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: guardSvc.cliNetblockStatus.isNetblocked ? "lock.shield.fill" : "shield.lefthalf.filled.badge.checkmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        Text(guardSvc.cliNetblockStatus.isNetblocked ? "已开启换节点拦截…" : "换节点防漏保护…")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(guardSvc.cliNetblockStatus.isNetblocked ? DS.Colors.statusNotice : DS.Colors.download.opacity(0.85))
+                .controlSize(.small)
+                .fixedSize()
+                .dsPointingHand()
+                .popover(isPresented: $showNetblockConfirmPopover, arrowEdge: .bottom) {
+                    cliNetblockImpactPopover
+                }
+            }
+
+            // 2. 配置建议弹窗（预览影响与备份路径，支持仅复制片段或勾选应用）
+            Button {
+                onOpenRepairSheet()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "lightbulb.fill")
+                        .font(.system(size: 10.5))
+                    Text(guardSvc.repairPlanItems.isEmpty ? "配置建议" : "配置建议 (\(guardSvc.repairPlanItems.count))")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(guardSvc.repairPlanItems.isEmpty ? .secondary : DS.Colors.download)
+            .controlSize(.small)
+            .fixedSize()
+            .dsPointingHand()
+
+            // 3. 记住当前出口 IP 基准
+            if guardSvc.isStickyIPLocked {
+                HStack(spacing: 5) {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(DS.Colors.upload)
+                    Text(verbatim: "基准: \(maskIP(guardSvc.lockedStickyIP))")
+                        .font(DS.Typography.monoCaption)
+                        .monospacedDigit()
+                    Button("取消") {
+                        guardSvc.unlockStickyIP()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(DS.Colors.upload.opacity(0.12), in: Capsule())
+                .fixedSize()
+            } else {
+                let candidate = candidateBenchmarkIP
+                Button {
+                    guardSvc.lockCurrentExitIP(candidate)
+                } label: {
+                    Label("记住当前出口 IP", systemImage: "pin")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(candidate.isEmpty)
+                .fixedSize()
+                .dsTooltip("记录当前实测正常的海外出口 IP；后续若节点漂移至其他 IP 将发出提醒（不修改外部文件）", id: "aiguard_pin_benchmark", preferredEdge: .bottom)
+            }
+
+            // 4. 免打扰窗口
+            if guardSvc.pauseUntilDate != nil {
+                Button("结束免打扰") {
+                    guardSvc.resumeFromPause()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+            } else {
+                Menu {
+                    Button("免打扰 5 分钟") { guardSvc.pauseShield(minutes: 5) }
+                    Button("免打扰 15 分钟") { guardSvc.pauseShield(minutes: 15) }
+                    Button("免打扰 30 分钟") { guardSvc.pauseShield(minutes: 30) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10.5))
+                        Text("免打扰窗口")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+            }
+        }
+    }
+
+    private var cliNetblockImpactPopover: some View {
+        let isBlocked = guardSvc.cliNetblockStatus.isNetblocked
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: isBlocked ? "lock.open.fill" : "lock.shield.fill")
+                    .foregroundStyle(isBlocked ? DS.Colors.statusNormal : DS.Colors.statusNotice)
+                Text(isBlocked ? "关闭换节点防漏拦截？" : "开启换节点防漏保护？")
+                    .font(.system(size: 13, weight: .bold))
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(isBlocked
+                     ? "• 将从本地 Mihomo 配置移除临时 REJECT 规则并热重载恢复 Claude CLI 正常联网。"
+                     : "• 准备切换代理节点或刷新订阅前开启：将在 Mihomo 顶部临时置顶 PROCESS-NAME,claude,REJECT，并断开当前活跃连接。")
+                    .font(.system(size: 11.5))
+                Text("• 影响范围：仅临时阻断终端 Claude CLI 外发请求，不影响浏览器、其他应用或系统网络。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text("• 安全保障：写入前自动校验并生成 .netmeter.bak 备份，若热重载异常自动回滚原配置。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    showNetblockConfirmPopover = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(isBlocked ? "确认关闭并恢复联网" : "确认开启临时拦截") {
+                    showNetblockConfirmPopover = false
+                    guardSvc.toggleCLINetblock()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isBlocked ? DS.Colors.statusNormal : DS.Colors.statusNotice)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 360)
+    }
+
+    private func exitLaneCard(
+        laneKey: String,
+        title: String,
+        targetNote: String,
+        lane: AISplitExitLaneResult,
+        highlightBorder: Bool
+    ) -> some View {
+        let shownIP: String = {
+            if lane.state == .checking { return "检测中…" }
+            if lane.ip.isEmpty { return lane.isReady ? "未测得出口" : "准备检测…" }
+            return maskIP(lane.ip)
+        }()
+        let isCopied = copiedLaneKey == laneKey
+        let borderColor: Color = {
+            if lane.level == .anomaly && lane.isReady {
+                return DS.Colors.statusAnomaly.opacity(0.50)
+            }
+            if highlightBorder && lane.state == .observedOverseas {
+                return DS.Colors.download.opacity(colorScheme == .dark ? 0.42 : 0.32)
+            }
+            return DS.Colors.cardBorder(colorScheme)
+        }()
+        let copyTooltipText = appState.settings.maskPublicIPs ? "复制原始未打码 IP" : "复制出口 IP"
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(highlightBorder ? DS.Colors.download : .primary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                DSStatusBadge(level: lane.level, customText: lane.statusTag)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(verbatim: shownIP)
+                    .font(.system(size: 13.5, weight: .heavy, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(lane.level == .anomaly && lane.isReady ? DS.Colors.statusAnomaly : (lane.ip.isEmpty ? .secondary : .primary))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                if !lane.ip.isEmpty {
+                    Button {
+                        copyRawIP(lane.ip, key: laneKey)
+                    } label: {
+                        Image(systemName: isCopied ? "checkmark.circle.fill" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(isCopied ? DS.Colors.statusNormal : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .dsPointingHand()
+                    .dsTooltip(isCopied ? "已复制" : copyTooltipText, id: "copy_\(laneKey)")
+                }
+
+                Spacer(minLength: 2)
+
+                if let ms = lane.rttMs {
+                    Text(String(format: "%.0f ms", ms))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text(verbatim: lane.coloOrISP.isEmpty ? lane.locationLabel : "\(lane.locationLabel) · \(lane.coloOrISP)")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Text(verbatim: "实测目标: \(targetNote)")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, minHeight: 98, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                .fill(DS.Colors.cardSurfaceGradient(colorScheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: highlightBorder ? 1.05 : 0.85)
+        )
+    }
+}
+
+// MARK: - Section 2: AI 进程三跳动态链路透视（同名多实例自动合并为 1 行）
+
+private struct AIActiveConnectionsSectionView: View {
+    let appState: AppState
+    @ObservedObject var guardSvc: AIGuardService
+    @Environment(\.colorScheme) private var colorScheme
 
     private func maskIP(_ raw: String) -> String {
         appState.settings.maskPublicIPs ? Fmt.maskIP(raw, masked: true) : raw
@@ -29,275 +704,37 @@ struct AIGuardPageView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DS.Space.md) {
-                if let danger = guardSvc.activeDangerBanner {
-                    dangerAlertBanner(danger)
-                }
-
-                shieldControlHeroCard
-                threeHopProcessRouteCard
-                fingerprintRadarCard
-                gatewayStreamingHealthCard
-                hardeningToolkitCard
-
-                if !guardSvc.shieldLogs.isEmpty {
-                    eventTimelineCard
-                }
+        let aiApps = todayAIAppsTraffic
+        let todayUp = aiApps.reduce(UInt64(0)) { $0 &+ $1.wanUp }
+        let todayDown = aiApps.reduce(UInt64(0)) { $0 &+ $1.wanDown }
+        let sampleNote: String = {
+            if let t = guardSvc.lastProcessSampleTime {
+                return "仅在本页可见时低频采样（最近采样 \(Fmt.timeHMSFormatter.string(from: t))）· 同应用多终端实例已自动合并显示"
             }
-            .padding(DS.Space.md)
-        }
-        .onAppear {
-            appState.refreshAIGuardNow(forceProcessRefresh: true)
-            guardSvc.scanLocalLLMExposuresAsync()
-            if claudeProxyDraft.isEmpty {
-                claudeProxyDraft = guardSvc.claudeCLIStatus.configuredHTTPSProxy.isEmpty
-                    ? guardSvc.claudeCLIStatus.recommendedProxyURL
-                    : guardSvc.claudeCLIStatus.configuredHTTPSProxy
-            }
-        }
-    }
-
-    // MARK: - Danger Alert Banner
-
-    private func dangerAlertBanner(_ message: String) -> some View {
-        HStack(spacing: DS.Space.sm) {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(DS.Colors.statusAnomaly)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(guardSvc.isShieldEnabled ? "防漏护航盾已介入拦截" : "检测到 AI 网络暴露风险（当前未开启自动拦截）")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(DS.Colors.statusAnomaly)
-                Text(verbatim: message)
-                    .font(DS.Typography.secondary)
-                    .foregroundStyle(.primary.opacity(0.9))
-            }
-
-            Spacer()
-
-            if !guardSvc.frozenPIDs.isEmpty {
-                Button("立即解冻恢复") {
-                    guardSvc.resumeAllFrozenProcesses(reason: "用户在告警横幅手动点击恢复")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(DS.Colors.download)
-                .controlSize(.small)
-                .fixedSize()
-            } else if !guardSvc.isShieldEnabled {
-                Button("开启自动冻结保护") {
-                    guardSvc.isShieldEnabled = true
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(DS.Colors.statusAnomaly)
-                .controlSize(.small)
-                .fixedSize()
-            }
-        }
-        .padding(DS.Space.md)
-        .background(DS.Colors.statusAnomaly.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                .strokeBorder(DS.Colors.statusAnomaly.opacity(0.42), lineWidth: 1)
-        )
-    }
-
-    // MARK: - 1. 防漏护航盾核心控制台
-
-    private var shieldControlHeroCard: some View {
-        let currentProxyIP = !guardSvc.verifiedAIExitIP.isEmpty ? guardSvc.verifiedAIExitIP : appState.diagnostics.proxyPublicIP
-        let validProxy = currentProxyIP.contains(".") && currentProxyIP != "未开启代理" && currentProxyIP != appState.diagnostics.directPublicIP
-        let verifiedBadgeText: String? = {
-            if !guardSvc.verifiedAIExitIP.isEmpty {
-                let flag = NetworkDiagnosticsService.isoCountryFlag(guardSvc.verifiedAICountryCode)
-                let colo = guardSvc.verifiedAIColo.isEmpty ? "" : "(\(guardSvc.verifiedAIColo))"
-                return "Claude/GPT 实测出口: \(flag) \(guardSvc.verifiedAICountryCode)\(colo) · \(maskIP(guardSvc.verifiedAIExitIP))"
-            }
-            if guardSvc.isVerifyingAIRoute {
-                return "正在核验 Claude 隧道出口…"
-            }
-            return nil
+            return "仅在本页可见时低频采样，关闭页面后后台零扫描开销"
         }()
 
-        return DSCard(padding: DS.Space.md) {
-            VStack(alignment: .leading, spacing: DS.Space.md) {
-                HStack(alignment: .center, spacing: DS.Space.md) {
-                    ZStack {
-                        Circle()
-                            .fill((guardSvc.isShieldEnabled ? DS.Colors.statusNormal : DS.Colors.download).opacity(0.15))
-                            .frame(width: 44, height: 44)
-                        Image(systemName: guardSvc.isShieldEnabled ? "checkmark.shield.fill" : "brain.head.profile")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(guardSvc.isShieldEnabled ? DS.Colors.statusNormal : DS.Colors.download)
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 7) {
-                            Text("AI 防漏护航盾 (Kill Switch)")
-                                .font(.system(size: 15, weight: .bold))
-                            DSInfoHint(
-                                text: "开启后一旦检测到代理闪断、误切香港/大陆禁区或同国跳 IP，将毫秒级向 Claude/ChatGPT/Cursor 发送 SIGSTOP 冻结信号暂停发包（完整保留终端与对话上下文），待代理恢复自动发送 SIGCONT 无感续传。",
-                                id: "aiguard_hint_killswitch"
-                            )
-                            if let _ = guardSvc.pauseUntilDate {
-                                DSStatusBadge(level: .notice, customText: String(format: "暂停中 %02d:%02d", guardSvc.pauseRemainingSeconds / 60, guardSvc.pauseRemainingSeconds % 60))
-                            } else if guardSvc.isShieldEnabled {
-                                DSStatusBadge(level: guardSvc.activeDangerBanner == nil ? .normal : .anomaly, customText: guardSvc.activeDangerBanner == nil ? "实时护航中" : "已冻结拦截")
-                            } else {
-                                DSStatusBadge(level: .notice, customText: "仅被动透视")
-                            }
-                            if let verifiedBadgeText {
-                                Text(verbatim: verifiedBadgeText)
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(validProxy ? DS.Colors.statusNormal : .secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2.5)
-                                    .background((validProxy ? DS.Colors.statusNormal : Color.secondary).opacity(0.12), in: Capsule())
-                                    .lineLimit(1)
-                            }
-                        }
-                        Text("防止代理闪断、订阅刷新、Mac 合盖唤醒或分流漏配瞬间把真实国内 IP 发给 Anthropic / OpenAI 导致连坐封号")
-                            .font(DS.Typography.secondary)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    Toggle("启用自动护航", isOn: $guardSvc.isShieldEnabled)
-                        .toggleStyle(.switch)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .fixedSize()
-                }
-
-                Divider().opacity(0.55)
-
-                // 策略选择 + 唤醒保护 + Sticky IP 围栏 + 切节点暂停窗口
-                HStack(spacing: DS.Space.md) {
-                    HStack(spacing: 6) {
-                        Text("触发动作")
-                            .font(DS.Typography.secondaryMedium)
-                            .foregroundStyle(.secondary)
-                        Picker("", selection: $guardSvc.actionMode) {
-                            ForEach(AIShieldActionMode.allCases) { m in
-                                Text(m.rawValue).tag(m)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 234)
-                    }
-
-                    Toggle("合盖唤醒头 5s 防抢跑", isOn: $guardSvc.wakeProtectionEnabled)
-                        .toggleStyle(.checkbox)
-                        .font(DS.Typography.secondaryMedium)
-                        .fixedSize()
-
-                    DSInfoHint(
-                        text: "Mac 开盖唤醒瞬间 Wi‑Fi 往往先于 Clash/Surge 恢复，未保护的 AI 客户端会在头 2 秒直连重连暴露国内 IP。开启后唤醒头 5 秒自动暂挂 AI 发包。",
-                        id: "aiguard_hint_wake"
-                    )
-
-                    Spacer(minLength: 4)
-
-                    // Sticky IP 固定出口锁定
-                    if guardSvc.isStickyIPLocked {
-                        HStack(spacing: 5) {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(DS.Colors.upload)
-                            Text(verbatim: "围栏: \(maskIP(guardSvc.lockedStickyIP))")
-                                .font(DS.Typography.monoCaption)
-                            Button("解锁") {
-                                guardSvc.unlockStickyIP()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(DS.Colors.upload.opacity(0.12), in: Capsule())
-                        .fixedSize()
-                    } else {
-                        Button {
-                            guardSvc.lockCurrentExitIP(currentProxyIP)
-                        } label: {
-                            Label("锁定当前出口 IP", systemImage: "lock.shield")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!validProxy)
-                        .fixedSize()
-                        .dsTooltip("锁定当前代理 IP 为唯一合法出口；若自动测速在同国切换到其他节点也将立即冻结告警", id: "aiguard_lock_sticky", preferredEdge: .bottom)
-                    }
-
-                    // 临时暂停倒计时菜单（方便用户主动切节点）
-                    if guardSvc.pauseUntilDate != nil {
-                        Button("结束暂停") {
-                            guardSvc.resumeFromPause()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .fixedSize()
-                    } else {
-                        Menu {
-                            Button("暂停 5 分钟（切节点推荐）") { guardSvc.pauseShield(minutes: 5) }
-                            Button("暂停 15 分钟") { guardSvc.pauseShield(minutes: 15) }
-                            Button("暂停 30 分钟") { guardSvc.pauseShield(minutes: 30) }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "pause.circle")
-                                    .font(.system(size: 11))
-                                Text("切节点暂停")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                        }
-                        .menuStyle(.borderedButton)
-                        .controlSize(.small)
-                        .fixedSize()
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 2. AI 应用三跳动态链路透视 + 今日 AI 上下文流量账本
-
-    private var threeHopProcessRouteCard: some View {
-        let aiApps = todayAIAppsTraffic
-        let todayAIUp = aiApps.reduce(UInt64(0)) { $0 &+ $1.wanUp }
-        let todayAIDown = aiApps.reduce(UInt64(0)) { $0 &+ $1.wanDown }
-
-        return DSCard(padding: DS.Space.md) {
+        DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.md) {
                 HStack {
-                    Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DS.Colors.download)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
-                            Text("AI 进程三跳动态链路透视与遥测分裂监测")
+                            Text("AI 进程三跳链路与活跃连接观察")
                                 .font(DS.Typography.sectionTitle)
                             DSInfoHint(
-                                text: "实时还原「AI 进程 → 本地代理端口/TUN 隧道 → 远端落地出口」完整三跳。若主对话走代理但内置风控遥测 (statsig/sentry) 走物理网卡直连，将标红提示「遥测分裂泄漏」。",
-                                id: "aiguard_hint_3hop"
+                                text: "按精确 PID 关联本机 AI 进程的活跃套接字，再按应用合并展示「本地进程 → 代理端口 / 虚拟网卡 / 物理网卡 → 出口状态」，诊断是否存在部分遥测连接绕过代理直连。",
+                                id: "aiguard_hint_conn_obs"
                             )
                         }
-                        Text(verbatim: "今日 AI 上下文累计：上传 \(Fmt.bytes(todayAIUp)) · 流式接收 \(Fmt.bytes(todayAIDown))")
+                        Text(verbatim: sampleNote)
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer()
-
-                    if !guardSvc.frozenPIDs.isEmpty {
-                        Button("一键解冻全部 (\(guardSvc.frozenPIDs.count))") {
-                            guardSvc.resumeAllFrozenProcesses(reason: "用户点击一键解冻")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .fixedSize()
-                    }
 
                     Button {
                         appState.refreshAIGuardNow(forceProcessRefresh: true)
@@ -307,49 +744,42 @@ struct AIGuardPageView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .fixedSize()
+                    .dsPointingHand()
                 }
 
                 if guardSvc.watchedProcesses.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "Checkmark.circle".lowercased())
-                            .foregroundStyle(DS.Colors.statusNormal)
-                        Text("当前未检测到运行中的海外 AI 桌面端或 CLI 代理进程（支持自动发现 Claude、Claude Code、ChatGPT、Codex、Cursor、Windsurf、Antigravity、Ollama 等）。")
-                            .font(DS.Typography.secondary)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
+                    Text("当前未检测到运行中的 AI 客户端或命令行工具。")
+                        .font(DS.Typography.secondary)
+                        .foregroundStyle(.secondary)
+                        .padding(11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
                 } else {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 7) {
                         ForEach(guardSvc.watchedProcesses) { item in
-                            watchedProcessRow(item)
+                            processThreeHopRow(item)
                         }
                     }
                 }
 
-                // 今日 AI 上下文流量排行条（含 Agent 暴走高频上传提示）
                 if !aiApps.isEmpty {
                     Divider().opacity(0.5)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("今日 AI 应用上下文消耗明细（Prompt/代码库上传 ↑ · Token 流式生成 ↓）")
-                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(verbatim: "今日 AI 应用流量统计（上传 \(Fmt.bytes(todayUp)) · 下载 \(Fmt.bytes(todayDown))）")
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            if todayAIUp >= 500_000_000 {
-                                DSStatusBadge(level: .notice, customText: "Agent 大体积上下文上传偏高")
-                            }
                         }
 
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 7) {
                             ForEach(aiApps.prefix(6)) { app in
                                 HStack(spacing: 8) {
                                     VStack(alignment: .leading, spacing: 1.5) {
-                                        Text(verbatim: app.displayName)
+                                        Text(verbatim: app.displayName.replacingOccurrences(of: ".exe", with: ""))
                                             .font(.system(size: 11.5, weight: .semibold))
                                             .lineLimit(1)
-                                        Text(verbatim: app.isProxiedEstimate ? "经代理归因" : "直接套接字")
+                                        Text(verbatim: app.isProxiedEstimate ? "经代理归因" : "直接统计")
                                             .font(.system(size: 9.5))
                                             .foregroundStyle(.tertiary)
                                     }
@@ -357,9 +787,11 @@ struct AIGuardPageView: View {
                                     VStack(alignment: .trailing, spacing: 1.5) {
                                         Text(verbatim: "↑ \(Fmt.bytes(app.wanUp))")
                                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .monospacedDigit()
                                             .foregroundStyle(DS.Colors.upload)
                                         Text(verbatim: "↓ \(Fmt.bytes(app.wanDown))")
                                             .font(.system(size: 10.5, design: .monospaced))
+                                            .monospacedDigit()
                                             .foregroundStyle(DS.Colors.download)
                                     }
                                 }
@@ -374,96 +806,78 @@ struct AIGuardPageView: View {
         }
     }
 
-    private func watchedProcessRow(_ item: AIWatchedProcessItem) -> some View {
-        let isLeak = !item.isLocalModelOnly && (item.hasSplitTelemetryLeak || !item.relayHop.isSafeForOverseasAI)
-        let hopTint: Color = isLeak ? DS.Colors.statusAnomaly : (item.isFrozenSIGSTOP ? DS.Colors.statusNotice : DS.Colors.download)
+    private func processThreeHopRow(_ item: AIWatchedProcessItem) -> some View {
+        let isRisk = !item.isLocalInferenceProduct && (item.hasSplitTelemetryLeak || !item.relayHop.isSafeForOverseasAI)
+        let hopTint: Color = isRisk ? DS.Colors.statusAnomaly : (item.relayHop == .standby ? .secondary : DS.Colors.download)
+        let instanceText = item.instanceCount > 1 ? "共 \(item.instanceCount) 个实例" : "PID \(item.pid)"
 
-        return HStack(spacing: 10) {
-            // Hop 1: AI 应用与 PID
+        return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(verbatim: item.displayName)
                         .font(.system(size: 12.5, weight: .bold))
                         .lineLimit(1)
-                    if item.isFrozenSIGSTOP {
-                        Text("已冻结保上下文")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(DS.Colors.statusNotice)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(DS.Colors.statusNotice.opacity(0.16), in: Capsule())
-                    } else if item.hasSplitTelemetryLeak {
-                        Text("遥测分裂泄漏")
+                    if item.hasSplitTelemetryLeak {
+                        Text("混合路径泄露")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(DS.Colors.statusAnomaly)
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
-                            .background(DS.Colors.statusAnomaly.opacity(0.16), in: Capsule())
+                            .background(DS.Colors.statusAnomaly.opacity(0.15), in: Capsule())
                     }
                 }
-                let pidDesc = item.memberPIDs.count > 1 ? "共 \(item.memberPIDs.count) 个实例" : "PID \(item.pid)"
-                Text(verbatim: "\(item.roleTag) · \(pidDesc) · \(item.activeSocketCount) 连接")
+                Text(verbatim: "\(item.roleTag) · \(instanceText) · \(item.activeSocketCount) 活动连接")
                     .font(DS.Typography.monoCaption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .frame(width: 215, alignment: .leading)
+            .frame(width: 235, alignment: .leading)
 
-            // 三跳可视化链路胶囊：App -> Relay -> Exit
+            // 三跳可视化胶囊：[进程] → [中继跳点] → [实测出口状态]
             HStack(spacing: 6) {
                 Text(verbatim: item.rawProcess)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.primary.opacity(0.85))
                     .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2.5)
                     .background(Color.primary.opacity(0.06), in: Capsule())
                     .lineLimit(1)
 
                 Image(systemName: "arrow.right")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.tertiary)
 
                 Text(verbatim: item.relayHop.badgeText)
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(hopTint)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2.5)
                     .background(hopTint.opacity(0.13), in: Capsule())
                     .lineLimit(1)
 
                 Image(systemName: "arrow.right")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.tertiary)
 
-                Text(verbatim: maskExitString(item.exitBadge))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isLeak ? DS.Colors.statusAnomaly : .primary)
+                Text(verbatim: maskIP(item.exitBadge))
+                    .font(.system(size: 11, weight: isRisk ? .semibold : .regular))
+                    .foregroundStyle(isRisk ? DS.Colors.statusAnomaly : .secondary)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // 实时速率与单进程冻结控制
-            HStack(spacing: 8) {
-                if item.upRate > 1 || item.downRate > 1 {
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text(verbatim: "↑ \(Fmt.menuRate(item.upRate))")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(DS.Colors.upload)
-                        Text(verbatim: "↓ \(Fmt.menuRate(item.downRate))")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(DS.Colors.download)
-                    }
-                    .frame(width: 78, alignment: .trailing)
+            if item.upRate > 1 || item.downRate > 1 {
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(verbatim: "↑ \(Fmt.menuRate(item.upRate))")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(DS.Colors.upload)
+                    Text(verbatim: "↓ \(Fmt.menuRate(item.downRate))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(DS.Colors.download)
                 }
-
-                if !item.isHostProtected && !item.isLocalModelOnly && item.pid > 100 {
-                    Button(item.isFrozenSIGSTOP ? "恢复" : "冻结") {
-                        guardSvc.toggleFreezeSingleProcess(item)
-                        appState.refreshAIGuardNow(forceProcessRefresh: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .fixedSize()
-                }
+                .frame(width: 82, alignment: .trailing)
             }
         }
         .padding(.horizontal, 11)
@@ -471,213 +885,376 @@ struct AIGuardPageView: View {
         .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
-                .strokeBorder(isLeak ? DS.Colors.statusAnomaly.opacity(0.45) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.85)
+                .strokeBorder(isRisk ? DS.Colors.statusAnomaly.opacity(0.42) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
         )
     }
+}
 
-    private func maskExitString(_ text: String) -> String {
-        guard appState.settings.maskPublicIPs else { return text }
-        let parts = text.split(separator: " ")
-        return parts.map { token in
-            let s = String(token)
-            if s.filter({ $0 == "." }).count == 3 {
-                return Fmt.maskIP(s, masked: true)
-            }
-            return s
-        }.joined(separator: " ")
+// MARK: - Section 3: 账号环境与防漏综合评估（100 分六维 + CLI 与 Clash 规则细项）
+
+private struct AIConfigAndBypassSectionView: View {
+    let appState: AppState
+    @ObservedObject var guardSvc: AIGuardService
+    @Environment(\.colorScheme) private var colorScheme
+
+    private func maskIP(_ raw: String) -> String {
+        appState.settings.maskPublicIPs ? Fmt.maskIP(raw, masked: true) : raw
     }
 
-    // MARK: - 3. Claude / ChatGPT 6 维防封环境一致性雷达
-
-    private var fingerprintRadarCard: some View {
+    var body: some View {
         let radar = guardSvc.fingerprintRadar
-        return DSCard(padding: DS.Space.md) {
+        let cli = guardSvc.claudeDeepAudit
+        let clash = guardSvc.clashSixPillars
+
+        DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.md) {
-                HStack {
-                    Image(systemName: "person.text.rectangle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(DS.Colors.upload)
+                HStack(alignment: .center, spacing: DS.Space.sm) {
+                    Image(systemName: "shield.checkered")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(radar.level.color)
+
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text("Claude / ChatGPT 环境自洽与防封号风险评估 (6 维雷达)")
+                        HStack(spacing: 7) {
+                            Text("账号环境与防漏综合评估")
                                 .font(DS.Typography.sectionTitle)
-                            DSInfoHint(
-                                text: "综合本机系统时区 (TimeZone)、系统语言 (Locale)、出口地区禁令、IP 原生/住宅血统、WebRTC 旁路及会话 Sticky IP 固定性打分，精准定位触发 Anthropic/OpenAI 风控的短板。",
-                                id: "aiguard_hint_radar"
-                            )
+                            if radar.isEvaluated {
+                                Text(verbatim: "\(radar.score) / 100 分")
+                                    .font(.system(size: 12, weight: .heavy, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(radar.level.color)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 1.5)
+                                    .background(radar.level.color.opacity(0.13), in: Capsule())
+                            }
+                            DSStatusBadge(level: radar.level, customText: radar.gradeLabel)
                         }
-                        Text("很多账号并非因为代理不通被封，而是「东八区系统时区 + 频繁跳变机房 IP + 遥测直连侧漏」叠加触发了自动化风控")
+                        Text("整合出口地区、原生 UDP (STUN) 与 IPv6 旁路、代理规则完备度、本机时区与浏览器语言信号（零重复计分）")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+
                     Spacer()
 
-                    HStack(spacing: 8) {
-                        Text(verbatim: "\(radar.score) / 100 分")
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
-                            .foregroundStyle(radar.level.color)
-                        DSStatusBadge(level: radar.level, customText: radar.gradeLabel)
+                    Button("WebRTC / DNS 深度体检…") {
+                        appState.selectedDashboardSection = .ipAudit
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .dsPointingHand()
 
                     Button {
-                        appState.ipAudit.runFullAudit(diagnostics: appState.diagnostics)
+                        guardSvc.refreshPassiveLocalAuditAsync(
+                            diagnostics: appState.diagnostics,
+                            ipAudit: appState.ipAudit
+                        )
                     } label: {
                         HStack(spacing: 4) {
-                            if appState.ipAudit.isRunningFullAudit { ProgressView().controlSize(.mini) }
-                            Text("联动深查 IP 血统")
+                            if guardSvc.isAuditingLocalEnv { ProgressView().controlSize(.mini) }
+                            Text("刷新核查")
                         }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .fixedSize()
+                    .dsPointingHand()
                 }
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    ForEach(radar.dimensions) { dim in
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack {
-                                Text(verbatim: dim.title)
-                                    .font(.system(size: 12, weight: .bold))
-                                Spacer()
-                                Text(verbatim: "\(dim.earnedPoints)/\(dim.weightPoints) 分 · \(dim.statusBadge)")
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(dim.level.color)
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 2)
-                                    .background(dim.level.color.opacity(0.14), in: Capsule())
-                            }
+                // 6 维综合评估网格
+                if !radar.dimensions.isEmpty {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 8),
+                            GridItem(.flexible(), spacing: 8),
+                            GridItem(.flexible(), spacing: 8),
+                        ],
+                        spacing: 8
+                    ) {
+                        ForEach(radar.dimensions) { dim in
+                            dimensionCard(dim)
+                        }
+                    }
+                }
 
-                            Text(verbatim: maskExitString(dim.currentFact))
+                // CLI 安装渠道、多路径冲突与配置作用域核查
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 8) {
+                        Text("Claude Code CLI 环境核查")
+                            .font(.system(size: 12, weight: .bold))
+                        DSStatusBadge(
+                            level: cli.hasMultiInstallConflict ? .notice : (cli.isInstalled ? .normal : .notice),
+                            customText: cli.isInstalled ? cli.installChannel : "未检测到 claude"
+                        )
+                        if cli.isInstalled {
+                            Text(verbatim: "版本线索: \(cli.passiveVersionHint) · \(cli.maskedAccountHint)")
                                 .font(DS.Typography.monoCaption)
-                                .foregroundStyle(.primary.opacity(0.88))
-                                .lineLimit(1)
-
-                            Text(verbatim: dim.advice)
-                                .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .lineLimit(1)
                         }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
-                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
-                                .strokeBorder(dim.level == .anomaly ? DS.Colors.statusAnomaly.opacity(0.42) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                        )
+                        Spacer()
+                        if cli.hasMultiInstallConflict {
+                            Text(verbatim: "发现多处安装: \(cli.installLocationsFound.joined(separator: " / "))")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(DS.Colors.statusNotice)
+                                .lineLimit(1)
+                        }
                     }
-                }
-            }
-        }
-    }
 
-    // MARK: - 4. AI 网关流式响应健康度 (TTFB)
-
-    private var gatewayStreamingHealthCard: some View {
-        DSCard(padding: DS.Space.md) {
-            VStack(alignment: .leading, spacing: DS.Space.md) {
-                HStack {
-                    Image(systemName: "waveform.path.ecg.rectangle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(DS.Colors.statusNormal)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text("五大 AI 官方网关流式首包响应健康度 (TTFB)")
-                                .font(DS.Typography.sectionTitle)
-                            DSInfoHint(
-                                text: "TTFB (Time To First Byte) 衡量 TLS 握手到收到网关首个响应字节的耗时：< 350ms 流式打字丝滑；> 900ms 或超时会导致 Claude Code / Cursor 频繁报连接中断。",
-                                id: "aiguard_hint_ttfb"
-                            )
-                        }
-                        Text("一键并发实测 Anthropic、OpenAI、Cursor、Gemini 与 DeepSeek 边缘网关真实握手延迟与区域放行状态")
-                            .font(DS.Typography.secondary)
-                            .foregroundStyle(.secondary)
+                    if !cli.binaryPath.isEmpty {
+                        Text(verbatim: "可执行路径: \(cli.binaryPath)" + (cli.resolvedPath != cli.binaryPath ? " → \(cli.resolvedPath)" : ""))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
                             .lineLimit(1)
                     }
-                    Spacer()
 
-                    Button {
-                        guardSvc.runGatewayHealthProbe()
-                    } label: {
-                        HStack(spacing: 4) {
-                            if guardSvc.isProbingGateways { ProgressView().controlSize(.mini) }
-                            Text(guardSvc.isProbingGateways ? "探测中…" : "测试网关 TTFB")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(guardSvc.isProbingGateways)
-                    .fixedSize()
-                }
+                    if cli.envOverrides.isEmpty {
+                        Text(verbatim: "✓ ~/.claude/settings.json 未发现异常端点覆盖（\(guardSvc.claudeCLIStatus.statusMessage)）。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(cli.envOverrides) { env in
+                                HStack(spacing: 8) {
+                                    Text(verbatim: env.source)
+                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(env.isRiskyOverride ? DS.Colors.statusNotice : DS.Colors.download)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background((env.isRiskyOverride ? DS.Colors.statusNotice : DS.Colors.download).opacity(0.12), in: Capsule())
 
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 8) {
-                    ForEach(guardSvc.gatewayItems) { gw in
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(verbatim: gw.name)
-                                .font(.system(size: 11.5, weight: .bold))
-                                .lineLimit(1)
-                            Text(verbatim: gw.providerTag)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                    Text(verbatim: "\(env.key) = \(maskIP(env.maskedValue))")
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .lineLimit(1)
 
-                            Spacer(minLength: 2)
+                                    Spacer(minLength: 4)
 
-                            if gw.isChecking {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Text(verbatim: gw.statusLabel)
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(gw.statusLabel == "待探测" ? .secondary : gw.level.color)
-                                    .lineLimit(1)
+                                    Text(verbatim: env.note)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(env.isRiskyOverride ? DS.Colors.statusNotice : .secondary)
+                                        .lineLimit(1)
+                                }
                             }
                         }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
-                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
-                                .strokeBorder(gw.level == .anomaly && gw.statusLabel != "待探测" ? DS.Colors.statusAnomaly.opacity(0.4) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                        )
                     }
+
+                    Text(verbatim: cli.scopePrecedenceNote)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
                 }
-            }
-        }
-    }
+                .padding(11)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
 
-    // MARK: - 5. 一键防漏加固百宝箱
-
-    private var hardeningToolkitCard: some View {
-        let cli = guardSvc.claudeCLIStatus
-        let ruleSnippet = AIGuardService.generateAntiBanRules(format: guardSvc.selectedRuleFormat)
-
-        return DSCard(padding: DS.Space.md) {
-            VStack(alignment: .leading, spacing: DS.Space.md) {
-                HStack {
-                    Image(systemName: "wrench.and.screwdriver.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(DS.Colors.download)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("AI 防封与本地推理安全加固百宝箱")
-                            .font(DS.Typography.sectionTitle)
-                        Text("涵盖 Claude Code 终端显式代理加固、5 大代理客户端防跳 IP 规则生成、以及 Ollama / LM Studio 局域网裸奔巡检")
-                            .font(DS.Typography.secondary)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                }
-
-                // 5A. Claude CLI ~/.claude/settings.json 代理绑定
+                // 本地 Clash / Mihomo 运行态六项规则细项
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        Image(systemName: cli.isBoundProperly ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(cli.isBoundProperly ? DS.Colors.statusNormal : DS.Colors.statusNotice)
-                        Text("Claude Code CLI (~/.claude/settings.json) 显式代理绑定核查")
+                        Text("本地 Clash / Mihomo 规则完备度核查")
                             .font(.system(size: 12, weight: .bold))
                         Spacer()
-                        if cli.backupExists {
-                            Button("回滚恢复原配置") {
+                        DSStatusBadge(level: clash.level, customText: clash.evidenceSource.rawValue)
+                    }
+
+                    if clash.isClashDetected && !clash.pillars.isEmpty {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                            ForEach(clash.pillars) { p in
+                                HStack(alignment: .top, spacing: 7) {
+                                    Circle()
+                                        .fill(p.level.color)
+                                        .frame(width: 6.5, height: 6.5)
+                                        .padding(.top, 4)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack {
+                                            Text(verbatim: p.title)
+                                                .font(.system(size: 11, weight: .semibold))
+                                            Spacer()
+                                            Text(verbatim: p.statusLabel)
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(p.level.color)
+                                        }
+                                        Text(verbatim: p.detail)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .padding(8.5)
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                            }
+                        }
+                    } else {
+                        Text("未检测到本地 Clash / Mihomo 运行实例；若使用 Surge、Sing-box 等其他客户端，可在下方工具区复制参考分流规则。")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(11)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
+            }
+        }
+    }
+
+    private func dimensionCard(_ dim: AIFingerprintDimension) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Text(verbatim: dim.title)
+                    .font(.system(size: 11.5, weight: .bold))
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(verbatim: "\(dim.earnedPoints)/\(dim.weightPoints)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(dim.level.color)
+                DSStatusBadge(level: dim.level, customText: dim.statusBadge)
+            }
+            Text(verbatim: maskIP(dim.currentFact))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.primary.opacity(0.85))
+                .lineLimit(2)
+            Text(verbatim: dim.advice)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .padding(9.5)
+        .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
+        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
+                .strokeBorder(dim.level == .anomaly ? DS.Colors.statusAnomaly.opacity(0.42) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+        )
+    }
+}
+
+// MARK: - Section 4: 官方接口首包测试 · CLI 代理配置 · 多客户端规则导出 · 本机推理监听检查
+
+private struct AIToolsAndExportSectionView: View {
+    let appState: AppState
+    @ObservedObject var guardSvc: AIGuardService
+    @Environment(\.colorScheme) private var colorScheme
+
+    private enum ExportTabKind: String, CaseIterable, Identifiable {
+        case proxyRules = "代理客户端分流规则"
+        case shellGate = "终端启动前出口检查函数"
+        case claudeSettingsJSON = "Claude CLI 代理变量片段"
+        var id: String { rawValue }
+    }
+
+    @State private var selectedExportTab: ExportTabKind = .proxyRules
+    @State private var copiedTag: String? = nil
+    @State private var customCLIProxyInput: String = ""
+
+    private func maskIP(_ raw: String) -> String {
+        appState.settings.maskPublicIPs ? Fmt.maskIP(raw, masked: true) : raw
+    }
+
+    private func copySnippet(_ text: String, tag: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copiedTag = tag
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            if copiedTag == tag { copiedTag = nil }
+        }
+    }
+
+    private var activeExportSnippet: String {
+        switch selectedExportTab {
+        case .proxyRules:
+            let grp = guardSvc.clashSixPillars.detectedAIGroupName
+            return AIGuardService.generateAntiBanRules(format: guardSvc.selectedRuleFormat, groupName: grp)
+        case .shellGate:
+            return AICLIEnvironmentAuditor.generatePreLaunchShellGuardScript()
+        case .claudeSettingsJSON:
+            let rec = guardSvc.claudeCLIStatus.recommendedProxyURL
+            return """
+            // 可按需合并至 ~/.claude/settings.json（若已开启 TUN 虚拟网卡则无需添加）：
+            {
+              "env": {
+                "HTTPS_PROXY": "\(rec)",
+                "HTTP_PROXY": "\(rec)"
+              }
+            }
+            """
+        }
+    }
+
+    var body: some View {
+        DSCard(padding: DS.Space.md) {
+            VStack(alignment: .leading, spacing: DS.Space.md) {
+                // 4A. 官方接口 HTTP 连通与首包响应时间
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Image(systemName: "waveform.path.ecg.rectangle")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(DS.Colors.download)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("五大 AI 官方接口连通与首包延迟（按需测试）")
+                                .font(DS.Typography.sectionTitle)
+                            Text("测量本机经当前代理连接官方网关的首字节响应时间（无凭据请求，返回 401/404 即代表网关链路正常）")
+                                .font(DS.Typography.secondary)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+
+                        Button {
+                            guardSvc.runGatewayHealthProbe()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if guardSvc.isProbingGateways { ProgressView().controlSize(.mini) }
+                                Text(guardSvc.isProbingGateways ? "测试中…" : "测试连通与延迟")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(guardSvc.isProbingGateways)
+                        .fixedSize()
+                        .dsPointingHand(!guardSvc.isProbingGateways)
+                    }
+
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 8) {
+                        ForEach(guardSvc.gatewayItems) { gw in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: gw.name)
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .lineLimit(1)
+                                Text(verbatim: gw.providerTag)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                if gw.isChecking {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Text(verbatim: gw.statusLabel)
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(gw.statusLabel == "尚未测试" ? .secondary : gw.level.color)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(9.5)
+                            .frame(maxWidth: .infinity, minHeight: 70, alignment: .topLeading)
+                            .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
+                                    .strokeBorder(gw.level == .anomaly && gw.statusLabel != "尚未测试" ? DS.Colors.statusAnomaly.opacity(0.4) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                            )
+                        }
+                    }
+                }
+
+                Divider().opacity(0.5)
+
+                // 4B. Claude CLI 代理快捷绑定（自动备份原文件，可随时一键还原）
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("Claude Code CLI 代理端口快捷配置（可选 · 自动备份 ~/.claude/settings.json）")
+                            .font(.system(size: 12, weight: .bold))
+                        Spacer()
+                        if guardSvc.claudeCLIStatus.backupExists {
+                            Button("还原修改前备份") {
                                 guardSvc.restoreClaudeCLIBackup()
                             }
                             .buttonStyle(.bordered)
@@ -686,40 +1263,94 @@ struct AIGuardPageView: View {
                         }
                     }
 
-                    Text(verbatim: cli.statusMessage)
-                        .font(DS.Typography.secondary)
-                        .foregroundStyle(.secondary)
-
-                    HStack(spacing: DS.Space.xs) {
-                        TextField("例如 http://127.0.0.1:7897", text: $claudeProxyDraft)
+                    HStack(spacing: 8) {
+                        TextField(guardSvc.claudeCLIStatus.recommendedProxyURL, text: $customCLIProxyInput)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12, design: .monospaced))
-                            .frame(maxWidth: 260)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(maxWidth: 280)
 
-                        Button("一键写入代理绑定（自动备份）") {
-                            guardSvc.applyClaudeCLIProxyBinding(proxyURL: claudeProxyDraft)
+                        Button("备份并写入 ~/.claude/settings.json") {
+                            let target = customCLIProxyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? guardSvc.claudeCLIStatus.recommendedProxyURL
+                                : customCLIProxyInput
+                            guardSvc.applyClaudeCLIProxyBinding(proxyURL: target)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .fixedSize()
 
-                        Spacer()
+                        Text(verbatim: guardSvc.claudeCLIStatus.statusMessage)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 .padding(11)
                 .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
+                .onAppear {
+                    if customCLIProxyInput.isEmpty {
+                        customCLIProxyInput = guardSvc.claudeCLIStatus.recommendedProxyURL
+                    }
+                }
 
-                // 5B. 本地大模型端口局域网暴露巡检
+                // 4C. 多客户端防漏分流规则与启动前出口门禁脚本导出
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("防漏分流规则与终端门禁片段导出")
+                            .font(.system(size: 12, weight: .bold))
+                        Spacer()
+
+                        Picker("", selection: $selectedExportTab) {
+                            ForEach(ExportTabKind.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 205)
+
+                        if selectedExportTab == .proxyRules {
+                            Picker("", selection: $guardSvc.selectedRuleFormat) {
+                                ForEach(ProxyRuleClientFormat.allCases) { fmt in
+                                    Text(fmt.rawValue).tag(fmt)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 150)
+                        }
+
+                        Button {
+                            copySnippet(activeExportSnippet, tag: "export_main")
+                        } label: {
+                            Label(copiedTag == "export_main" ? "已复制片段" : "复制片段", systemImage: copiedTag == "export_main" ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .dsPointingHand()
+                    }
+
+                    Text(verbatim: activeExportSnippet)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .textSelection(.enabled)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .padding(11)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
+
+                // 4D. 本地推理服务监听绑定地址检查
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("本机大模型与推理端口 (Ollama / LM Studio / vLLM / ComfyUI) 局域网暴露巡检")
+                        Text("本机推理服务监听地址检查")
                             .font(.system(size: 12, weight: .bold))
                         DSInfoHint(
-                            text: "若本地推理端口绑定在 0.0.0.0，咖啡厅或公司同一 Wi‑Fi 下的任何人都能免密调用你的本机大模型或读取上下文，应改为仅监听 127.0.0.1。",
+                            text: "检查 Ollama / LM Studio / vLLM 等本地模型进程是否绑定在 0.0.0.0（所有网卡），防止在公共 Wi-Fi 下被同网段设备扫描访问。",
                             id: "aiguard_hint_local_llm"
                         )
                         Spacer()
-                        Button("重新扫描端口") {
+                        Button("重新扫描") {
                             guardSvc.scanLocalLLMExposuresAsync()
                         }
                         .buttonStyle(.bordered)
@@ -728,24 +1359,24 @@ struct AIGuardPageView: View {
                     }
 
                     if guardSvc.localLLMExposures.isEmpty {
-                        Text("✓ 当前未发现暴露在局域网的 Ollama (:11434) / LM Studio (:1234) / ComfyUI (:8188) 本地大模型监听端口。")
+                        Text("未发现 Ollama / LM Studio / llama-server / vLLM 相关监听进程。")
                             .font(DS.Typography.secondary)
-                            .foregroundStyle(DS.Colors.statusNormal)
+                            .foregroundStyle(.secondary)
                     } else {
                         ForEach(guardSvc.localLLMExposures) { exp in
                             HStack(spacing: 8) {
                                 DSStatusBadge(
-                                    level: exp.isExposedToLAN ? .anomaly : .normal,
-                                    customText: exp.isExposedToLAN ? "局域网裸奔" : "仅本机安全"
+                                    level: exp.isExposedToLAN ? .notice : .normal,
+                                    customText: exp.isExposedToLAN ? "绑定全网卡" : "仅本机回环"
                                 )
-                                Text(verbatim: "\(exp.serviceName) (:\(exp.port)) · \(exp.bindSummary)")
-                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                Text(verbatim: "\(exp.serviceName) · 进程 \(exp.processName) (:\(exp.port)) · \(maskIP(exp.bindSummary))")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
                                 Spacer()
                                 if exp.isExposedToLAN {
-                                    Button(copiedHardenCmdId == exp.id ? "已复制加固方案" : "复制收敛方案") {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(exp.hardenCommand, forType: .string)
-                                        copiedHardenCmdId = exp.id
+                                    let tag = "llm_\(exp.id)"
+                                    Button(copiedTag == tag ? "已复制参数 ✓" : "复制收敛命令") {
+                                        copySnippet(exp.hardenCommand, tag: tag)
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
@@ -757,78 +1388,194 @@ struct AIGuardPageView: View {
                 }
                 .padding(11)
                 .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
-
-                // 5C. 5 大代理客户端防封规则生成器
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        Text("代理客户端「固定单节点 + 禁 QUIC + 禁 STUN + 遥测同出口」防封规则导出")
-                            .font(.system(size: 12, weight: .bold))
-                        Spacer()
-                        Picker("", selection: $guardSvc.selectedRuleFormat) {
-                            ForEach(ProxyRuleClientFormat.allCases) { fmt in
-                                Text(fmt.rawValue).tag(fmt)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 160)
-
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(ruleSnippet, forType: .string)
-                            copiedRuleToast = true
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                copiedRuleToast = false
-                            }
-                        } label: {
-                            Label(copiedRuleToast ? "已复制规则" : "复制规则片段", systemImage: copiedRuleToast ? "checkmark" : "doc.on.doc")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .fixedSize()
-                    }
-
-                    Text(verbatim: ruleSnippet)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.primary.opacity(0.86))
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .padding(11)
-                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous))
             }
         }
     }
+}
 
-    // MARK: - 6. 护航事件日志
+// MARK: - 配置建议预览与安全应用弹窗（写文件类默认不勾选 · 先讲清影响与撤销方式）
 
-    private var eventTimelineCard: some View {
-        DSCard(padding: DS.Space.md) {
-            VStack(alignment: .leading, spacing: DS.Space.sm) {
-                Text("AI 护航动作日志")
-                    .font(DS.Typography.sectionTitle)
+private struct AIRepairChecklistSheet: View {
+    let appState: AppState
+    @ObservedObject var guardSvc: AIGuardService
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
-                ForEach(guardSvc.shieldLogs.prefix(8)) { log in
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(verbatim: Fmt.timeHMSFormatter.string(from: log.timestamp))
-                            .font(DS.Typography.monoCaption)
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 64, alignment: .leading)
-                        DSStatusBadge(level: log.level)
-                        VStack(alignment: .leading, spacing: 1.5) {
-                            Text(verbatim: log.title)
-                                .font(.system(size: 11.5, weight: .semibold))
-                            Text(verbatim: log.detail)
-                                .font(DS.Typography.secondary)
-                                .foregroundStyle(.secondary)
+    @State private var selectedIDs: Set<String> = []
+    @State private var expandedSnippetIDs: Set<String> = []
+    @State private var copiedItemID: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            HStack {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(DS.Colors.download)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AI 出口保护 · 配置建议与预览")
+                        .font(.system(size: 15, weight: .bold))
+                    Text("默认不自动勾选任何改文件项；您可以仅复制片段手动粘贴，或确认影响说明后勾选由系统先备份再应用")
+                        .font(DS.Typography.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            if guardSvc.repairPlanItems.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(DS.Colors.statusNormal)
+                    Text("当前未发现需要调整的本地代理或 CLI 配置项")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("您的 AI 分流与终端环境已就绪；如需用于其他设备的规则模板，可在页面下方工具区复制。")
+                        .font(DS.Typography.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 180)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(guardSvc.repairPlanItems) { item in
+                            repairItemCard(item)
                         }
-                        Spacer()
                     }
-                    .padding(.vertical, 3)
+                }
+                .frame(minHeight: 240, maxHeight: 420)
+            }
+
+            Divider()
+
+            HStack {
+                Text("提示：所有文件类修改均会先创建 .netmeter.bak 备份，随时可一键还原。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") {
+                    dismiss()
+                }
+                .buttonStyle(.bordered)
+
+                let touchesFiles = guardSvc.repairPlanItems.contains {
+                    selectedIDs.contains($0.id) && $0.kind != .lockCurrentStickyExitIP
+                }
+                if selectedIDs.isEmpty {
+                    Button("请先勾选要应用的项目") {}
+                        .buttonStyle(.bordered)
+                        .disabled(true)
+                } else {
+                    Button {
+                        guardSvc.executeSelectedRepairs(
+                            selectedIDs: selectedIDs,
+                            diagnostics: appState.diagnostics,
+                            ipAudit: appState.ipAudit
+                        )
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if guardSvc.isExecutingRepair { ProgressView().controlSize(.small) }
+                            Text(touchesFiles
+                                 ? "备份原文件并写入配置 (\(selectedIDs.count))"
+                                 : "保存本地提醒设置 (\(selectedIDs.count))")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(guardSvc.isExecutingRepair)
                 }
             }
         }
+        .padding(18)
+        .frame(width: 680)
+        .onAppear {
+            // 仅纯本地零文件改动项默认预选；涉及外部配置文件项一律默认不勾选，由用户知情后勾选！
+            selectedIDs = Set(
+                guardSvc.repairPlanItems
+                    .filter { $0.kind == .lockCurrentStickyExitIP }
+                    .map(\.id)
+            )
+        }
+    }
+
+    private func repairItemCard(_ item: AIRepairPlanItem) -> some View {
+        let isChecked = selectedIDs.contains(item.id)
+        let isExpanded = expandedSnippetIDs.contains(item.id)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Toggle("", isOn: Binding(
+                    get: { isChecked },
+                    set: { val in
+                        if val { selectedIDs.insert(item.id) } else { selectedIDs.remove(item.id) }
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    let writesExternalFile = (item.kind != .lockCurrentStickyExitIP)
+                    HStack(spacing: 6) {
+                        Text(verbatim: item.title)
+                            .font(.system(size: 13, weight: .bold))
+                        Text(writesExternalFile ? "会改配置文件 · 自动备份" : "仅本地偏好 · 不改文件")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(writesExternalFile ? DS.Colors.statusNotice : DS.Colors.statusNormal)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background((writesExternalFile ? DS.Colors.statusNotice : DS.Colors.statusNormal).opacity(0.14), in: Capsule())
+                        Spacer()
+                        if let snippet = item.manualSnippet {
+                            Button(copiedItemID == item.id ? "已复制片段 ✓" : "仅复制配置片段（不自动改文件）") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(snippet, forType: .string)
+                                copiedItemID = item.id
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button(isExpanded ? "收起预览" : "预览内容") {
+                                if isExpanded { expandedSnippetIDs.remove(item.id) } else { expandedSnippetIDs.insert(item.id) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(DS.Colors.download)
+                            .dsPointingHand()
+                        }
+                    }
+
+                    Text(verbatim: item.summary)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.primary.opacity(0.9))
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(verbatim: "• 目标位置：\(item.targetPath)")
+                        Text(verbatim: "• 影响范围：\(item.impactNote)")
+                        Text(verbatim: "• 撤销方式：\(item.undoNote)")
+                    }
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+
+                    if isExpanded, let snippet = item.manualSnippet {
+                        Text(verbatim: snippet)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                .strokeBorder(isChecked ? DS.Colors.download.opacity(0.45) : DS.Colors.cardBorder(colorScheme), lineWidth: 1)
+        )
     }
 }

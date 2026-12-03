@@ -9,8 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let idx = args.firstIndex(of: "--db-path"), idx + 1 < args.count {
             return Database(customURL: URL(fileURLWithPath: args[idx + 1]))
         }
-        if args.contains("--verify-hover-layout") {
-            let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+        if args.contains("--verify-hover-layout") || (args.contains("--render-v4-screens") && !args.contains("--allow-user-db")) {
+            let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("netmeter_delegate_tmp_\(ProcessInfo.processInfo.processIdentifier).sqlite")
             return Database(customURL: tmp)
         }
@@ -86,7 +86,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.statusBarController?.showPopover()
             }
+        } else if !args.contains("--launched-at-login") && !Self.wasLaunchedAsLoginItem() && appState.settings.showInDock {
+            // 用户从访达 / 启动台交互式启动时直接呈现主面板，避免程序坞出现图标却无任何可见窗口反馈
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+                guard let self else { return }
+                self.dashboardWindowController?.showWindow(section: self.appState.selectedDashboardSection)
+            }
         }
+    }
+
+    private static func wasLaunchedAsLoginItem() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
+        guard event.eventID == kAEOpenApplication else { return false }
+        if let prop = event.paramDescriptor(forKeyword: keyAEPropData) {
+            return prop.enumCodeValue == keyAELaunchedAsLogInItem || prop.enumCodeValue == keyAELaunchedAsServiceItem
+        }
+        return false
     }
 
     private func setupGlobalHotKey() {
@@ -118,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    /// 退出前采用 AppKit 官方异步推迟机制落盘内存缓冲，零主线程阻塞
+    /// 退出前采用 AppKit 官方异步推迟机制落盘内存缓冲，附带 2.8s 超时保底杜绝子进程悬挂阻塞退出
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         AIGuardService.emergencyResumeAllFrozenProcessesSync()
         if isTerminatingAfterFlush {
@@ -126,8 +141,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         isTerminatingAfterFlush = true
         GlobalHotKeyManager.shared.unregister()
-        appState.collector.flushPendingAsync(finalizeEvents: true) {
-            NSApp.reply(toApplicationShouldTerminate: true)
+        appState.toolbox.stopAllActiveOperations()
+        appState.speedTest.cancelTest()
+        appState.vpsBenchmark.cancelBenchmark()
+
+        final class ReplyOnceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var replied = false
+            func fire() {
+                lock.lock()
+                let shouldFire = !replied
+                replied = true
+                lock.unlock()
+                if shouldFire {
+                    DispatchQueue.main.async {
+                        NSApp.reply(toApplicationShouldTerminate: true)
+                    }
+                }
+            }
+        }
+        let once = ReplyOnceBox()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
+            once.fire()
+        }
+        appState.collector.shutdownAndFlush {
+            once.fire()
         }
         return .terminateLater
     }

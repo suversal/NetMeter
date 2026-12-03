@@ -41,9 +41,17 @@ struct CollectorLiveSnapshot: Sendable {
 
 /// 后台采集协调器（v3：集成位置识别 A7、无人值守检测 A3、去向聚合 A4、上传突发事件检测 A2 与代理流量归因）
 final class TrafficCollector: @unchecked Sendable {
+    private struct WindowBudgetSlice: Sendable {
+        let minKey: Database.MinuteLocKey
+        let hrKey: Database.HourLocKey
+        var up: UInt64
+        var down: UInt64
+    }
+
     private let db: Database
     private let queue = DispatchQueue(label: "com.local.netmeter.collector", qos: .utility)
     private let flowQueue = DispatchQueue(label: "com.local.netmeter.flow", qos: .utility)
+    private let envQueue = DispatchQueue(label: "com.local.netmeter.collector.env", qos: .utility)
     private let interfaceSampler = InterfaceSampler()
     private let flowSampler = FlowSampler()
     private let eventDetector = UploadEventDetector()
@@ -51,6 +59,8 @@ final class TrafficCollector: @unchecked Sendable {
     private var interfaceTimer: DispatchSourceTimer?
     private var flushTimer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
+    private var envRefreshWorkItem: DispatchWorkItem?
+    private var isShuttingDown = false
     private var lastActiveTrafficAt: Date = Date()
 
     private var settings: AppSettingsData
@@ -70,6 +80,7 @@ final class TrafficCollector: @unchecked Sendable {
 
     private var windowIfUpBudget: UInt64 = 0
     private var windowIfDownBudget: UInt64 = 0
+    private var windowSliceShares: [WindowBudgetSlice] = []
     private var recentProxyClientSlices: [(ts: Date, clients: [String: ProxyClientSampleDelta])] = []
 
     private var latestWanUpRate: Double = 0
@@ -81,7 +92,7 @@ final class TrafficCollector: @unchecked Sendable {
     private var isFlowSampling = false
 
     private var rateRing: [RatePoint] = []
-    private let maxRingPoints = 300
+    private let maxRingPoints = 720
 
     private var pendingMinutes: [Database.MinuteLocKey: TrafficBucket] = [:]
     private var pendingHours: [Database.HourLocKey: TrafficBucket] = [:]
@@ -161,18 +172,48 @@ final class TrafficCollector: @unchecked Sendable {
             _ = self.flushLocked()
 
             let now = Date()
-            for i in stride(from: 30, through: 1, by: -1) {
-                let d = now.addingTimeInterval(TimeInterval(-i * 2))
-                self.rateRing.append(RatePoint(
-                    timestampMs: Int(d.timeIntervalSince1970 * 1000),
-                    date: d,
-                    totalUpRate: 0,
-                    totalDownRate: 0,
-                    wanUpRate: 0,
-                    wanDownRate: 0,
-                    lanUpRate: 0,
-                    lanDownRate: 0
-                ))
+            let curMinTs = TimeBucket.startOfMinute(now)
+            let tenMinStart = curMinTs - 600
+            let recentMinutes = self.db.queryMinuteSeriesRaw(from: tenMinStart, to: curMinTs, locationFilter: .allLocations)
+            if !recentMinutes.isEmpty {
+                for mTs in stride(from: tenMinStart, to: curMinTs, by: 60) {
+                    guard let b = recentMinutes[mTs] else { continue }
+                    let totalUp = Double(max(b.totalUp, b.wanUp &+ b.lanUp)) / 60.0
+                    let totalDown = Double(max(b.totalDown, b.wanDown &+ b.lanDown)) / 60.0
+                    let wanUp = Double(b.wanUp) / 60.0
+                    let wanDown = Double(b.wanDown) / 60.0
+                    let lanUp = Double(b.lanUp) / 60.0
+                    let lanDown = Double(b.lanDown) / 60.0
+                    for offset in stride(from: 2, to: 60, by: 5) {
+                        let ts = mTs + offset
+                        let d = Date(timeIntervalSince1970: TimeInterval(ts))
+                        self.rateRing.append(RatePoint(
+                            timestampMs: ts * 1000,
+                            date: d,
+                            totalUpRate: totalUp,
+                            totalDownRate: totalDown,
+                            wanUpRate: wanUp,
+                            wanDownRate: wanDown,
+                            lanUpRate: lanUp,
+                            lanDownRate: lanDown
+                        ))
+                    }
+                }
+            }
+            if self.rateRing.isEmpty {
+                for i in stride(from: 30, through: 1, by: -1) {
+                    let d = now.addingTimeInterval(TimeInterval(-i * 2))
+                    self.rateRing.append(RatePoint(
+                        timestampMs: Int(d.timeIntervalSince1970 * 1000),
+                        date: d,
+                        totalUpRate: 0,
+                        totalDownRate: 0,
+                        wanUpRate: 0,
+                        wanDownRate: 0,
+                        lanUpRate: 0,
+                        lanDownRate: 0
+                    ))
+                }
             }
 
             self.scheduleTimersLocked()
@@ -185,21 +226,47 @@ final class TrafficCollector: @unchecked Sendable {
         pathMonitor?.cancel()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] _ in
-            guard let self else { return }
-            self.cachedNetwork = NetworkInfoReader.current()
-            let det = LocationDetector.detectCurrent()
-            if det.locationId != "loc_offline" {
-                self.currentLocation = self.db.registerOrTouchLocation(det)
-            }
-            self.lastNetworkCheckAt = Date()
+            self?.scheduleEnvironmentRefreshOnEnvQueue(delay: 0.25)
         }
-        monitor.start(queue: queue)
+        monitor.start(queue: envQueue)
         pathMonitor = monitor
+    }
+
+    private func triggerEnvironmentRefreshAsync(delay: TimeInterval = 0) {
+        envQueue.async { [weak self] in
+            self?.scheduleEnvironmentRefreshOnEnvQueue(delay: delay)
+        }
+    }
+
+    private func scheduleEnvironmentRefreshOnEnvQueue(delay: TimeInterval) {
+        envRefreshWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let net = NetworkInfoReader.current()
+            let det = LocationDetector.detectCurrent()
+            let registeredLoc: NetworkLocationRecord? = (det.locationId != "loc_offline")
+                ? self.db.registerOrTouchLocation(det)
+                : nil
+            self.queue.async { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                self.cachedNetwork = net
+                if let registeredLoc {
+                    self.currentLocation = registeredLoc
+                }
+                self.lastNetworkCheckAt = Date()
+            }
+        }
+        envRefreshWorkItem = work
+        if delay <= 0 {
+            envQueue.async(execute: work)
+        } else {
+            envQueue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     func updateSettings(_ newSettings: AppSettingsData) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isShuttingDown else { return }
             let intervalChanged = self.settings.interfaceSampleSeconds != newSettings.interfaceSampleSeconds
             self.settings = newSettings
             self.customRules = newSettings.parsedCustomRules
@@ -215,13 +282,15 @@ final class TrafficCollector: @unchecked Sendable {
                 if let completion { DispatchQueue.main.async { completion() } }
                 return
             }
-            let ifRes = self.interfaceSampler.sample()
-            self.recordInterfaceDeltaLocked(ifRes)
-            if finalizeEvents {
-                self.eventDetector.finalizeIfNeeded(db: self.db)
-                self.latestOngoingEvent = nil
+            if !self.isShuttingDown {
+                let ifRes = self.interfaceSampler.sample()
+                self.recordInterfaceDeltaLocked(ifRes)
+                if finalizeEvents {
+                    self.eventDetector.finalizeIfNeeded(db: self.db)
+                    self.latestOngoingEvent = nil
+                }
+                _ = self.flushLocked()
             }
-            _ = self.flushLocked()
             if let completion {
                 DispatchQueue.main.async { completion() }
             }
@@ -230,53 +299,109 @@ final class TrafficCollector: @unchecked Sendable {
 
     func handleSystemDidWake() {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.cachedNetwork = NetworkInfoReader.current()
-            let det = LocationDetector.detectCurrent()
-            if det.locationId != "loc_offline" {
-                self.currentLocation = self.db.registerOrTouchLocation(det)
-            }
-            self.lastNetworkCheckAt = Date()
+            guard let self, !self.isShuttingDown else { return }
             let wakeRes = self.interfaceSampler.reconcileAfterWake()
             self.recordInterfaceDeltaLocked(wakeRes)
             _ = self.flushLocked()
             let idle = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
             self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: idle, didFlush: true)
+            self.triggerEnvironmentRefreshAsync(delay: 0.05)
+        }
+    }
+
+    func shutdownAndFlush(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else {
+                if let completion { DispatchQueue.main.async { completion() } }
+                return
+            }
+            self.performShutdownAndFlushLocked()
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
         }
     }
 
     func flushForSignalExitOnBackground() {
         queue.sync {
-            let ifRes = self.interfaceSampler.sample()
-            self.recordInterfaceDeltaLocked(ifRes)
-            self.eventDetector.finalizeIfNeeded(db: self.db)
-            self.latestOngoingEvent = nil
-            _ = self.flushLocked()
+            self.performShutdownAndFlushLocked()
         }
+    }
+
+    private func performShutdownAndFlushLocked() {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        interfaceTimer?.cancel()
+        interfaceTimer = nil
+        flushTimer?.cancel()
+        flushTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        envQueue.async { [weak self] in
+            self?.envRefreshWorkItem?.cancel()
+            self?.envRefreshWorkItem = nil
+        }
+        flowSampler.suspendStreaming()
+
+        let ifRes = interfaceSampler.sample()
+        recordInterfaceDeltaLocked(ifRes)
+        eventDetector.finalizeIfNeeded(db: db)
+        latestOngoingEvent = nil
+        _ = flushLocked()
     }
 
     func resetAllDataAsync(completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.resetGeneration &+= 1
-            self.pendingMinutes.removeAll()
-            self.pendingHours.removeAll()
-            self.pendingProcHours.removeAll()
-            self.pendingProxyAttrHours.removeAll()
-            self.pendingDestHours.removeAll()
-            self.recentProxyClientSlices.removeAll()
-            self.cachedConnections.removeAll()
-            self.cachedLiveProxyRates.removeAll()
-            self.eventDetector.reset()
-            self.latestOngoingEvent = nil
-            self.windowIfUpBudget = 0
-            self.windowIfDownBudget = 0
-            self.sinceDate = Date()
+            guard let self else {
+                if let completion { DispatchQueue.main.async { completion(false) } }
+                return
+            }
             let ok = self.db.resetAllTrafficData(
                 currentBootTime: self.interfaceSampler.bootTime,
                 currentIfLast: self.interfaceSampler.ifLastDictionary
             )
-            self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: false, didFlush: ok)
+            if ok {
+                self.resetGeneration &+= 1
+                self.pendingMinutes.removeAll()
+                self.pendingHours.removeAll()
+                self.pendingProcHours.removeAll()
+                self.pendingProxyAttrHours.removeAll()
+                self.pendingDestHours.removeAll()
+                self.recentProxyClientSlices.removeAll()
+                self.cachedConnections.removeAll()
+                self.cachedLiveProxyRates.removeAll()
+                self.eventDetector.reset()
+                self.latestOngoingEvent = nil
+                self.windowIfUpBudget = 0
+                self.windowIfDownBudget = 0
+                self.windowSliceShares.removeAll()
+                self.latestWanUpRate = 0
+                self.latestWanDownRate = 0
+                self.latestLanUpRate = 0
+                self.latestLanDownRate = 0
+
+                let now = Date()
+                self.sinceDate = now
+                self.rateRing.removeAll(keepingCapacity: true)
+                for i in stride(from: 30, through: 1, by: -1) {
+                    let d = now.addingTimeInterval(TimeInterval(-i * 2))
+                    self.rateRing.append(RatePoint(
+                        timestampMs: Int(d.timeIntervalSince1970 * 1000),
+                        date: d,
+                        totalUpRate: 0,
+                        totalDownRate: 0,
+                        wanUpRate: 0,
+                        wanDownRate: 0,
+                        lanUpRate: 0,
+                        lanDownRate: 0
+                    ))
+                }
+                self.flowSampler.suspendStreaming()
+                self.flowQueue.async { [weak self] in
+                    self?.flowSampler.resetBaseline()
+                }
+                self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: false, didFlush: true)
+            }
             if let completion {
                 DispatchQueue.main.async { completion(ok) }
             }
@@ -324,6 +449,7 @@ final class TrafficCollector: @unchecked Sendable {
     }
 
     private func tickLocked() {
+        guard !isShuttingDown else { return }
         let ifRes = interfaceSampler.sample()
         recordInterfaceDeltaLocked(ifRes)
 
@@ -338,12 +464,15 @@ final class TrafficCollector: @unchecked Sendable {
             targetFlowInterval = settings.flowRefreshMode.baseInterval
         }
 
-        if !isFlowSampling && elapsedFlow >= (targetFlowInterval - 0.15) {
+        let hasMeaningfulTraffic = (windowIfUpBudget &+ windowIfDownBudget) >= 512 || (ifRes.deltaUp &+ ifRes.deltaDown) >= 512
+        if !isFlowSampling && hasMeaningfulTraffic && elapsedFlow >= (targetFlowInterval - 0.15) && flowSampler.prepareOrHasReadySample() {
             isFlowSampling = true
             let snapBudgetUp = windowIfUpBudget
             let snapBudgetDown = windowIfDownBudget
+            let snapSlices = windowSliceShares
             windowIfUpBudget = 0
             windowIfDownBudget = 0
+            windowSliceShares.removeAll(keepingCapacity: true)
             let rulesSnap = customRules
             let curTotalUpRate = ifRes.totalUpRate
             let curTotalDownRate = ifRes.totalDownRate
@@ -360,8 +489,8 @@ final class TrafficCollector: @unchecked Sendable {
                 )
                 self.queue.async { [weak self] in
                     guard let self else { return }
-                    // 若在途采样期间用户触发了清空统计，立即丢弃旧代际样本，杜绝旧数据复活
-                    guard self.resetGeneration == sampleGen else {
+                    // 若在途采样期间触发了清空统计或停机，立即丢弃旧代际样本，杜绝旧数据复活
+                    guard !self.isShuttingDown && self.resetGeneration == sampleGen else {
                         self.isFlowSampling = false
                         return
                     }
@@ -370,8 +499,20 @@ final class TrafficCollector: @unchecked Sendable {
                     if !flowRes.discoveredProxyPorts.isEmpty {
                         self.cachedDiscoveredProxyPorts = flowRes.discoveredProxyPorts
                     }
-                    let totalBudgetUp = snapBudgetUp &+ self.windowIfUpBudget
-                    let totalBudgetDown = snapBudgetDown &+ self.windowIfDownBudget
+
+                    // 严格从新窗口预算扣除被在途 nettop 借用的增量并同步迁移分片份额，彻底杜绝物理字节二次重复抵扣
+                    var effectiveSlices = snapSlices
+                    let sumUp = flowRes.wanUpDelta &+ flowRes.lanUpDelta
+                    let sumDown = flowRes.wanDownDelta &+ flowRes.lanDownDelta
+                    let borrowedUp = sumUp > snapBudgetUp
+                        ? self.consumeFromLiveWindowUpLocked(needed: sumUp - snapBudgetUp, into: &effectiveSlices)
+                        : 0
+                    let borrowedDown = sumDown > snapBudgetDown
+                        ? self.consumeFromLiveWindowDownLocked(needed: sumDown - snapBudgetDown, into: &effectiveSlices)
+                        : 0
+                    let totalBudgetUp = snapBudgetUp &+ borrowedUp
+                    let totalBudgetDown = snapBudgetDown &+ borrowedDown
+
                     self.clampFlowToInterfaceBudget(&flowRes, budgetUp: totalBudgetUp, budgetDown: totalBudgetDown)
                     self.lastFlowSampleAt = flowRes.now
                     let safeDt = max(0.25, flowRes.dt)
@@ -390,11 +531,12 @@ final class TrafficCollector: @unchecked Sendable {
                     let idleNow = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
                     let (eventApps, eventDests) = self.recordFlowDeltaLocked(
                         flowRes,
-                        locationId: sampleLocationId,
+                        slices: effectiveSlices,
+                        fallbackLocationId: sampleLocationId,
                         isIdle: idleNow
                     )
 
-                    let effectiveWanRate = min(self.latestWanUpRate, max(curTotalUpRate, self.latestWanUpRate))
+                    let effectiveWanRate = curTotalUpRate > 0 ? min(self.latestWanUpRate, curTotalUpRate) : self.latestWanUpRate
                     let prevOngoing = self.latestOngoingEvent
                     self.latestOngoingEvent = self.eventDetector.processSample(
                         now: flowRes.now,
@@ -406,7 +548,8 @@ final class TrafficCollector: @unchecked Sendable {
                         minDurationSeconds: self.settings.eventMinDurationSeconds,
                         appSlices: eventApps,
                         destSlices: eventDests,
-                        db: self.db
+                        db: self.db,
+                        sampleDt: safeDt
                     )
                     self.isFlowSampling = false
                     if (prevOngoing == nil && self.latestOngoingEvent != nil) || (prevOngoing != nil && self.latestOngoingEvent == nil) {
@@ -428,14 +571,10 @@ final class TrafficCollector: @unchecked Sendable {
             lastActiveTrafficAt = ifRes.now
         }
 
-        // 已由 NWPathMonitor 毫秒级驱动切网事件，低频 180s 兜底校验即可，消除每 20s 轮询开销
+        // 已由 NWPathMonitor 驱动切网事件，低频 180s 兜底刷新统一投递至独立 envQueue，绝不阻塞采集定时器队列
         if ifRes.now.timeIntervalSince(lastNetworkCheckAt) >= 180.0 {
-            cachedNetwork = NetworkInfoReader.current()
-            let det = LocationDetector.detectCurrent()
-            if det.locationId != "loc_offline" {
-                currentLocation = db.registerOrTouchLocation(det)
-            }
             lastNetworkCheckAt = ifRes.now
+            triggerEnvironmentRefreshAsync(delay: 0)
         }
 
         let effectiveWanUp = min(latestWanUpRate, ifRes.totalUpRate)
@@ -459,6 +598,197 @@ final class TrafficCollector: @unchecked Sendable {
         }
 
         emitSnapshotLocked(totalUpRate: ifRes.totalUpRate, totalDownRate: ifRes.totalDownRate, isIdle: isIdle, didFlush: false)
+    }
+
+    private func appendOrMergeSlice(_ item: WindowBudgetSlice, into list: inout [WindowBudgetSlice]) {
+        guard item.up > 0 || item.down > 0 else { return }
+        if let idx = list.firstIndex(where: { $0.minKey == item.minKey && $0.hrKey == item.hrKey }) {
+            list[idx].up &+= item.up
+            list[idx].down &+= item.down
+        } else {
+            list.append(item)
+        }
+    }
+
+    private func consumeFromLiveWindowUpLocked(needed: UInt64, into effectiveSlices: inout [WindowBudgetSlice]) -> UInt64 {
+        guard needed > 0 && windowIfUpBudget > 0 else { return 0 }
+        let target = min(needed, windowIfUpBudget)
+        let total = windowIfUpBudget
+        var deducted: [UInt64] = windowSliceShares.map { s in
+            min(s.up, UInt64((Double(target) * Double(s.up)) / Double(total)))
+        }
+        var rem = target - deducted.reduce(0, &+)
+        for i in windowSliceShares.indices where rem > 0 && windowSliceShares[i].up > deducted[i] {
+            let add = min(rem, windowSliceShares[i].up - deducted[i])
+            deducted[i] &+= add
+            rem -= add
+        }
+        var consumedSum: UInt64 = 0
+        for i in windowSliceShares.indices where deducted[i] > 0 {
+            let take = deducted[i]
+            windowSliceShares[i].up -= take
+            consumedSum &+= take
+            appendOrMergeSlice(
+                WindowBudgetSlice(minKey: windowSliceShares[i].minKey, hrKey: windowSliceShares[i].hrKey, up: take, down: 0),
+                into: &effectiveSlices
+            )
+        }
+        windowIfUpBudget = windowIfUpBudget >= consumedSum ? (windowIfUpBudget - consumedSum) : 0
+        windowSliceShares.removeAll { $0.up == 0 && $0.down == 0 }
+        return consumedSum
+    }
+
+    private func consumeFromLiveWindowDownLocked(needed: UInt64, into effectiveSlices: inout [WindowBudgetSlice]) -> UInt64 {
+        guard needed > 0 && windowIfDownBudget > 0 else { return 0 }
+        let target = min(needed, windowIfDownBudget)
+        let total = windowIfDownBudget
+        var deducted: [UInt64] = windowSliceShares.map { s in
+            min(s.down, UInt64((Double(target) * Double(s.down)) / Double(total)))
+        }
+        var rem = target - deducted.reduce(0, &+)
+        for i in windowSliceShares.indices where rem > 0 && windowSliceShares[i].down > deducted[i] {
+            let add = min(rem, windowSliceShares[i].down - deducted[i])
+            deducted[i] &+= add
+            rem -= add
+        }
+        var consumedSum: UInt64 = 0
+        for i in windowSliceShares.indices where deducted[i] > 0 {
+            let take = deducted[i]
+            windowSliceShares[i].down -= take
+            consumedSum &+= take
+            appendOrMergeSlice(
+                WindowBudgetSlice(minKey: windowSliceShares[i].minKey, hrKey: windowSliceShares[i].hrKey, up: 0, down: take),
+                into: &effectiveSlices
+            )
+        }
+        windowIfDownBudget = windowIfDownBudget >= consumedSum ? (windowIfDownBudget - consumedSum) : 0
+        windowSliceShares.removeAll { $0.up == 0 && $0.down == 0 }
+        return consumedSum
+    }
+
+    /// 将已钳制的 (wan, lan) 按各分片物理容量等比切分，严格保证每个分片内 wan_i + lan_i <= capacity_i 且总和精确守恒
+    private static func apportionClassified(
+        wan: UInt64,
+        lan: UInt64,
+        capacities: [UInt64]
+    ) -> [(wan: UInt64, lan: UInt64)] {
+        let n = capacities.count
+        guard n > 0 else { return [] }
+        let capSum = capacities.reduce(0, &+)
+        let clampedWan = min(wan, capSum)
+        let clampedLan = min(lan, capSum - clampedWan)
+        let totalClassified = clampedWan &+ clampedLan
+        guard totalClassified > 0 && capSum > 0 else {
+            return Array(repeating: (0, 0), count: n)
+        }
+
+        var c = capacities.map { min($0, UInt64((Double(totalClassified) * Double($0)) / Double(capSum))) }
+        var remC = totalClassified - c.reduce(0, &+)
+        for i in 0..<n where remC > 0 && capacities[i] > c[i] {
+            let add = min(remC, capacities[i] - c[i])
+            c[i] &+= add
+            remC -= add
+        }
+
+        var w = c.map { min($0, UInt64((Double($0) * Double(clampedWan)) / Double(totalClassified))) }
+        var remW = clampedWan - w.reduce(0, &+)
+        for i in 0..<n where remW > 0 && c[i] > w[i] {
+            let add = min(remW, c[i] - w[i])
+            w[i] &+= add
+            remW -= add
+        }
+
+        return (0..<n).map { (w[$0], c[$0] - w[$0]) }
+    }
+
+    /// 二维容量受限整数分配矩阵：将 M 个条目（进程或远端去向）按比例分配到 K 个 (hourTs, locationId) 分桶，
+    /// 严格保证：1) 每个分桶 j 的列和 sum_i matrix[i][j] <= bucketCaps[j]；2) 每个条目 i 的行和精确守恒（<= itemTotals[i]）。
+    static func apportionMatrix(itemTotals: [UInt64], bucketCaps: [UInt64]) -> [[UInt64]] {
+        let m = itemTotals.count
+        let k = bucketCaps.count
+        guard m > 0 && k > 0 else {
+            return Array(repeating: Array(repeating: 0, count: k), count: m)
+        }
+        let totalCap = bucketCaps.reduce(UInt64(0), &+)
+        let rawItemSum = itemTotals.reduce(UInt64(0), &+)
+        guard totalCap > 0 && rawItemSum > 0 else {
+            return Array(repeating: Array(repeating: 0, count: k), count: m)
+        }
+
+        // 若条目之和超出总容量上限，先按最大余数法无损钳制到 totalCap
+        var effItems = itemTotals
+        if rawItemSum > totalCap {
+            var scaled = itemTotals.map { min($0, UInt64((Double($0) * Double(totalCap)) / Double(rawItemSum))) }
+            var remScale = totalCap - scaled.reduce(UInt64(0), &+)
+            if remScale > 0 {
+                let order = (0..<m).sorted { a, b in
+                    let fa = (Double(itemTotals[a]) * Double(totalCap)) / Double(rawItemSum) - Double(scaled[a])
+                    let fb = (Double(itemTotals[b]) * Double(totalCap)) / Double(rawItemSum) - Double(scaled[b])
+                    return fa != fb ? (fa > fb) : (a < b)
+                }
+                for idx in order where remScale > 0 && scaled[idx] < itemTotals[idx] {
+                    let add = min(remScale, itemTotals[idx] - scaled[idx])
+                    scaled[idx] &+= add
+                    remScale -= add
+                }
+            }
+            effItems = scaled
+        }
+
+        if k == 1 {
+            return effItems.map { [$0] }
+        }
+
+        var matrix = Array(repeating: Array(repeating: UInt64(0), count: k), count: m)
+        var remItem = effItems
+        var remBucket = bucketCaps
+        var fractionalCells: [(i: Int, j: Int, frac: Double)] = []
+        fractionalCells.reserveCapacity(m * k)
+
+        for i in 0..<m where effItems[i] > 0 {
+            for j in 0..<k where bucketCaps[j] > 0 {
+                let ideal = (Double(effItems[i]) * Double(bucketCaps[j])) / Double(totalCap)
+                let fl = min(remItem[i], min(remBucket[j], UInt64(ideal)))
+                if fl > 0 {
+                    matrix[i][j] = fl
+                    remItem[i] -= fl
+                    remBucket[j] -= fl
+                }
+                let frac = ideal - Double(fl)
+                if frac > 0 {
+                    fractionalCells.append((i, j, frac))
+                }
+            }
+        }
+
+        fractionalCells.sort { a, b in
+            if a.frac != b.frac { return a.frac > b.frac }
+            if a.i != b.i { return a.i < b.i }
+            return a.j < b.j
+        }
+        for cell in fractionalCells {
+            if remItem[cell.i] > 0 && remBucket[cell.j] > 0 {
+                matrix[cell.i][cell.j] &+= 1
+                remItem[cell.i] -= 1
+                remBucket[cell.j] -= 1
+            }
+        }
+
+        // 兜底扫尾（因每次扣减同时减少 remItem 与 remBucket，始终满足 sum(remItem) <= sum(remBucket)）
+        var jCursor = 0
+        for i in 0..<m {
+            while remItem[i] > 0 && jCursor < k {
+                if remBucket[jCursor] == 0 {
+                    jCursor += 1
+                    continue
+                }
+                let take = min(remItem[i], remBucket[jCursor])
+                matrix[i][jCursor] &+= take
+                remItem[i] -= take
+                remBucket[jCursor] -= take
+            }
+        }
+        return matrix
     }
 
     private func clampFlowToInterfaceBudget(
@@ -517,6 +847,14 @@ final class TrafficCollector: @unchecked Sendable {
         let locId = currentLocation.locationId
         let minKey = Database.MinuteLocKey(ts: TimeBucket.startOfMinute(res.now), locationId: locId)
         let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(res.now), locationId: locId)
+        if let lastIdx = windowSliceShares.indices.last,
+           windowSliceShares[lastIdx].minKey == minKey,
+           windowSliceShares[lastIdx].hrKey == hrKey {
+            windowSliceShares[lastIdx].up &+= res.deltaUp
+            windowSliceShares[lastIdx].down &+= res.deltaDown
+        } else {
+            windowSliceShares.append(WindowBudgetSlice(minKey: minKey, hrKey: hrKey, up: res.deltaUp, down: res.deltaDown))
+        }
         let b = TrafficBucket(totalUp: res.deltaUp, totalDown: res.deltaDown)
         pendingMinutes[minKey, default: TrafficBucket()].add(b)
         pendingHours[hrKey, default: TrafficBucket()].add(b)
@@ -524,10 +862,13 @@ final class TrafficCollector: @unchecked Sendable {
 
     private func recordFlowDeltaLocked(
         _ res: FlowSampleOutput,
-        locationId: String,
+        slices: [WindowBudgetSlice],
+        fallbackLocationId: String,
         isIdle: Bool
     ) -> (eventApps: [UploadEventAppSlice], eventDests: [UploadEventDestSlice]) {
-        cachedConnections = res.activeConnections
+        if !res.activeConnections.isEmpty || (res.wanUpDelta == 0 && res.wanDownDelta == 0 && res.lanUpDelta == 0 && res.lanDownDelta == 0 && cachedConnections.isEmpty) {
+            cachedConnections = res.activeConnections
+        }
         if res.nettopAvailable {
             latestWanUpRate = Double(res.wanUpDelta) / res.dt
             latestWanDownRate = Double(res.wanDownDelta) / res.dt
@@ -548,71 +889,194 @@ final class TrafficCollector: @unchecked Sendable {
         let hasDelta = res.wanUpDelta > 0 || res.wanDownDelta > 0 || res.lanUpDelta > 0 || res.lanDownDelta > 0
         guard hasDelta else { return ([], []) }
 
-        let locId = locationId
-        let minKey = Database.MinuteLocKey(ts: TimeBucket.startOfMinute(res.now), locationId: locId)
-        let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(res.now), locationId: locId)
-        let idleWanUp = isIdle ? res.wanUpDelta : 0
+        // 按窗口内各分钟/小时/位置物理分片容量精确分摊公网与局域网增量，确保跨午夜、跨整点、切网时每一桶均严格满足 wan + lan <= total
+        var hrOrderedKeys: [Database.HourLocKey] = []
+        var hrShareMap: [Database.HourLocKey: (wanUp: UInt64, wanDown: UInt64, lanUp: UInt64, lanDown: UInt64)] = [:]
 
-        // 严禁在此处抬高 totalUp / totalDown：物理网卡增量只由 recordInterfaceDeltaLocked 写入，
-        // 避免跨 30s 落盘或整点边界把已落盘的网卡字节二次累加造成总账膨胀
-        let b = TrafficBucket(
-            wanUp: res.wanUpDelta,
-            wanDown: res.wanDownDelta,
-            lanUp: res.lanUpDelta,
-            lanDown: res.lanDownDelta,
-            totalUp: 0,
-            totalDown: 0,
-            idleWanUp: idleWanUp
-        )
-        pendingMinutes[minKey, default: TrafficBucket()].add(b)
-        pendingHours[hrKey, default: TrafficBucket()].add(b)
+        if !slices.isEmpty {
+            let upShares = Self.apportionClassified(wan: res.wanUpDelta, lan: res.lanUpDelta, capacities: slices.map(\.up))
+            let downShares = Self.apportionClassified(wan: res.wanDownDelta, lan: res.lanDownDelta, capacities: slices.map(\.down))
 
-        var eventApps: [UploadEventAppSlice] = []
-        var procMap = pendingProcHours[hrKey] ?? [:]
+            for i in slices.indices {
+                let wu = upShares[i].wan
+                let lu = upShares[i].lan
+                let wd = downShares[i].wan
+                let ld = downShares[i].lan
+                guard wu > 0 || lu > 0 || wd > 0 || ld > 0 else { continue }
+                let b = TrafficBucket(
+                    wanUp: wu,
+                    wanDown: wd,
+                    lanUp: lu,
+                    lanDown: ld,
+                    totalUp: 0,
+                    totalDown: 0,
+                    idleWanUp: isIdle ? wu : 0,
+                    idleWanDown: isIdle ? wd : 0
+                )
+                pendingMinutes[slices[i].minKey, default: TrafficBucket()].add(b)
+                pendingHours[slices[i].hrKey, default: TrafficBucket()].add(b)
 
-        for (proc, rec) in res.processRecords where (rec.wanUp > 0 || rec.wanDown > 0 || rec.lanUp > 0 || rec.lanDown > 0) {
-            var cur = procMap[proc] ?? Database.ProcessDeltaRecord(
-                process: proc,
-                bundleId: rec.bundleId,
-                path: rec.path
+                let hk = slices[i].hrKey
+                if hrShareMap[hk] == nil {
+                    hrOrderedKeys.append(hk)
+                    hrShareMap[hk] = (wu, wd, lu, ld)
+                } else if var ex = hrShareMap[hk] {
+                    ex.wanUp &+= wu
+                    ex.wanDown &+= wd
+                    ex.lanUp &+= lu
+                    ex.lanDown &+= ld
+                    hrShareMap[hk] = ex
+                }
+            }
+        } else {
+            let minKey = Database.MinuteLocKey(ts: TimeBucket.startOfMinute(res.now), locationId: fallbackLocationId)
+            let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(res.now), locationId: fallbackLocationId)
+            let b = TrafficBucket(
+                wanUp: res.wanUpDelta,
+                wanDown: res.wanDownDelta,
+                lanUp: res.lanUpDelta,
+                lanDown: res.lanDownDelta,
+                totalUp: 0,
+                totalDown: 0,
+                idleWanUp: isIdle ? res.wanUpDelta : 0,
+                idleWanDown: isIdle ? res.wanDownDelta : 0
             )
-            if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
-            if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
-            cur.wanUp &+= rec.wanUp
-            cur.wanDown &+= rec.wanDown
-            cur.lanUp &+= rec.lanUp
-            cur.lanDown &+= rec.lanDown
-            if isIdle { cur.idleWanUp &+= rec.wanUp }
-            procMap[proc] = cur
+            pendingMinutes[minKey, default: TrafficBucket()].add(b)
+            pendingHours[hrKey, default: TrafficBucket()].add(b)
+            hrOrderedKeys = [hrKey]
+            hrShareMap[hrKey] = (res.wanUpDelta, res.wanDownDelta, res.lanUpDelta, res.lanDownDelta)
+        }
 
-            if ProxyDetector.isProxyCore(proc) && (rec.wanUp > 0 || rec.wanDown > 0) {
-                let attributedSlices = attributeProxyTrafficLocked(
+        if hrOrderedKeys.isEmpty {
+            let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(res.now), locationId: fallbackLocationId)
+            hrOrderedKeys = [hrKey]
+            hrShareMap[hrKey] = (res.wanUpDelta, res.wanDownDelta, res.lanUpDelta, res.lanDownDelta)
+        }
+
+        var eventAppsByName: [String: UploadEventAppSlice] = [:]
+        func mergeEventAppSlice(_ s: UploadEventAppSlice) {
+            guard s.bytes > 0 else { return }
+            if let ex = eventAppsByName[s.displayName] {
+                eventAppsByName[s.displayName] = UploadEventAppSlice(
+                    process: ex.process,
+                    displayName: ex.displayName,
+                    bundleId: ex.bundleId.isEmpty ? s.bundleId : ex.bundleId,
+                    path: ex.path.isEmpty ? s.path : ex.path,
+                    bytes: ex.bytes &+ s.bytes,
+                    isProxied: ex.isProxied || s.isProxied
+                )
+            } else {
+                eventAppsByName[s.displayName] = s
+            }
+        }
+
+        // 按二维受限容量矩阵将进程流量分摊到各 (hourTs, locationId) 分桶，严格保证每个桶的应用之和 <= 该桶公网/局域网容量，杜绝尾差越界灌入尾桶
+        let sortedProcEntries = res.processRecords
+            .filter { $0.value.wanUp > 0 || $0.value.wanDown > 0 || $0.value.lanUp > 0 || $0.value.lanDown > 0 }
+            .sorted { $0.key < $1.key }
+        let bucketWanUpCaps = hrOrderedKeys.map { hrShareMap[$0]?.wanUp ?? 0 }
+        let bucketWanDownCaps = hrOrderedKeys.map { hrShareMap[$0]?.wanDown ?? 0 }
+        let bucketLanUpCaps = hrOrderedKeys.map { hrShareMap[$0]?.lanUp ?? 0 }
+        let bucketLanDownCaps = hrOrderedKeys.map { hrShareMap[$0]?.lanDown ?? 0 }
+
+        let procWanUpMat = Self.apportionMatrix(itemTotals: sortedProcEntries.map(\.value.wanUp), bucketCaps: bucketWanUpCaps)
+        let procWanDownMat = Self.apportionMatrix(itemTotals: sortedProcEntries.map(\.value.wanDown), bucketCaps: bucketWanDownCaps)
+        let procLanUpMat = Self.apportionMatrix(itemTotals: sortedProcEntries.map(\.value.lanUp), bucketCaps: bucketLanUpCaps)
+        let procLanDownMat = Self.apportionMatrix(itemTotals: sortedProcEntries.map(\.value.lanDown), bucketCaps: bucketLanDownCaps)
+
+        for (hIdx, hrKey) in hrOrderedKeys.enumerated() {
+            var procMap = pendingProcHours[hrKey] ?? [:]
+            var activeProxyCoresInHour: [(proc: String, wanUp: UInt64, wanDown: UInt64)] = []
+
+            for (pIdx, entry) in sortedProcEntries.enumerated() {
+                let proc = entry.key
+                let rec = entry.value
+                let pWanUp = procWanUpMat[pIdx][hIdx]
+                let pWanDown = procWanDownMat[pIdx][hIdx]
+                let pLanUp = procLanUpMat[pIdx][hIdx]
+                let pLanDown = procLanDownMat[pIdx][hIdx]
+                guard pWanUp > 0 || pWanDown > 0 || pLanUp > 0 || pLanDown > 0 else { continue }
+
+                var cur = procMap[proc] ?? Database.ProcessDeltaRecord(
+                    process: proc,
+                    bundleId: rec.bundleId,
+                    path: rec.path
+                )
+                if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
+                if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
+                cur.wanUp &+= pWanUp
+                cur.wanDown &+= pWanDown
+                cur.lanUp &+= pLanUp
+                cur.lanDown &+= pLanDown
+                if isIdle { cur.idleWanUp &+= pWanUp }
+                procMap[proc] = cur
+
+                if ProxyDetector.isProxyCore(proc) {
+                    if pWanUp > 0 || pWanDown > 0 {
+                        activeProxyCoresInHour.append((proc: proc, wanUp: pWanUp, wanDown: pWanDown))
+                    }
+                } else if pWanUp > 0 {
+                    let disp = AppResolver.shared.displayName(for: proc, bundleId: rec.bundleId, path: rec.path)
+                    mergeEventAppSlice(UploadEventAppSlice(
+                        process: proc,
+                        displayName: disp,
+                        bundleId: rec.bundleId,
+                        path: rec.path,
+                        bytes: pWanUp,
+                        isProxied: false
+                    ))
+                }
+            }
+            pendingProcHours[hrKey] = procMap
+
+            // 合并处理本小时分片内的全部活跃代理核心（消除多代理核心并发时对每个核心各分配 100% 客户端增量）
+            if !activeProxyCoresInHour.isEmpty {
+                let attributedSlices = attributeProxyPoolLocked(
                     hrKey: hrKey,
-                    proxyProcess: proc,
-                    proxyWanUp: rec.wanUp,
-                    proxyWanDown: rec.wanDown,
+                    proxyCores: activeProxyCoresInHour,
                     isIdle: isIdle,
                     immediateClients: res.proxyClientDeltas
                 )
-                eventApps.append(contentsOf: attributedSlices)
-            } else if rec.wanUp > 0 {
-                let disp = AppResolver.shared.displayName(for: proc, bundleId: rec.bundleId, path: rec.path)
-                eventApps.append(UploadEventAppSlice(
-                    process: proc,
-                    displayName: disp,
-                    bundleId: rec.bundleId,
-                    path: rec.path,
-                    bytes: rec.wanUp,
-                    isProxied: false
-                ))
+                for s in attributedSlices {
+                    mergeEventAppSlice(s)
+                }
             }
         }
-        pendingProcHours[hrKey] = procMap
 
-        // A4: 记录公网远端去向（直连解析注册域名或 /24；代理流量若客户端 utun 暴露了真实非 Fake-IP 公网目标则解析域名，否则标记「经代理，真实去向不可见」）
+        // A4: 记录公网远端去向（内存待刷期间按独立 sampleRemoteIP 分键隔离，避免同 /24 不同主机的 PTR 互相抢占；跨整点/切网同样按二维受限矩阵分摊）
         let nowTs = Int(res.now.timeIntervalSince1970)
-        var destMap = pendingDestHours[hrKey] ?? [:]
-        var eventDests: [UploadEventDestSlice] = []
+        var eventDestsByKey: [String: UploadEventDestSlice] = [:]
+        func mergeEventDestSlice(_ d: UploadEventDestSlice) {
+            guard d.bytes > 0 else { return }
+            if let ex = eventDestsByKey[d.destKey] {
+                eventDestsByKey[d.destKey] = UploadEventDestSlice(
+                    destKey: ex.destKey,
+                    serviceName: ex.serviceName.isEmpty ? d.serviceName : ex.serviceName,
+                    bytes: ex.bytes &+ d.bytes,
+                    isProxied: ex.isProxied || d.isProxied
+                )
+            } else {
+                eventDestsByKey[d.destKey] = d
+            }
+        }
+
+        var rawDestItemsMap: [String: Database.DestinationDeltaRecord] = [:]
+        func accumulateSampleDest(_ rec: Database.DestinationDeltaRecord) {
+            guard rec.wanUp > 0 || rec.wanDown > 0 else { return }
+            // 以 sampleRemoteIP 参与内存键，确保落盘前每个远端主机只接受其自身 IP 的 PTR 反向解析标签升级
+            let pendingKey = "\(rec.destKey)|\(rec.sampleRemoteIP)|\(rec.appProcess)"
+            if var ex = rawDestItemsMap[pendingKey] {
+                ex.wanUp &+= rec.wanUp
+                ex.wanDown &+= rec.wanDown
+                if ex.serviceName.isEmpty && !rec.serviceName.isEmpty { ex.serviceName = rec.serviceName }
+                if ex.bundleId.isEmpty && !rec.bundleId.isEmpty { ex.bundleId = rec.bundleId }
+                ex.isProxied = ex.isProxied || rec.isProxied
+                ex.seenTs = max(ex.seenTs, rec.seenTs)
+                rawDestItemsMap[pendingKey] = ex
+            } else {
+                rawDestItemsMap[pendingKey] = rec
+            }
+        }
 
         for d in res.wanDestinationDeltas where (d.wanUp > 0 || d.wanDown > 0) {
             let isFakeTarget = LANClassifier.isFakeIP(d.remoteIP)
@@ -620,9 +1084,6 @@ final class TrafficCollector: @unchecked Sendable {
             let norm = DestinationAnalyzer.normalizeDestination(remoteIP: d.remoteIP, ptrHost: ptr)
 
             if d.isProxyCore {
-                // 消除 M×N 笛卡尔积膨胀：
-                // 1) 若活跃客户端暴露了真实非 Fake-IP 公网目标且分摊增量 ≥ 512B，则精准记录该真实去向；
-                // 2) 对于不透明的加密代理节点出口，仅关联到当前占比第 1 的主力客户端（或代理核心自身），杜绝后台微流量守护进程交叉乘积制造数万碎片行
                 let activeClients = !res.proxyClientDeltas.isEmpty
                     ? res.proxyClientDeltas
                     : (recentProxyClientSlices.last?.clients ?? [:])
@@ -631,36 +1092,76 @@ final class TrafficCollector: @unchecked Sendable {
                 var attributedDown: UInt64 = 0
 
                 if clientSumTotal > 0 {
-                    for (_, cli) in activeClients where !cli.remoteHintIP.isEmpty && (cli.upBytes > 0 || cli.downBytes > 0) {
+                    for (_, cli) in activeClients where (!cli.targetHints.isEmpty || !cli.remoteHintIP.isEmpty) && (cli.upBytes > 0 || cli.downBytes > 0) {
                         let weight = Double(cli.upBytes &+ cli.downBytes) / Double(clientSumTotal)
                         let shareUp = UInt64(Double(d.wanUp) * weight)
                         let shareDown = UInt64(Double(d.wanDown) * weight)
-                        guard (shareUp &+ shareDown) >= 512 else { continue }
+                        guard (shareUp &+ shareDown) >= 256 else { continue }
 
-                        let cPtr = ReverseDNSResolver.shared.cachedHostname(for: cli.remoteHintIP, enabled: settings.reverseDNSEnabled)
-                        let cNorm = DestinationAnalyzer.normalizeDestination(remoteIP: cli.remoteHintIP, ptrHost: cPtr)
-                        let effDest = cNorm.destKey
-                        let effSvc = cNorm.serviceName
-                        let effProxied = cPtr == nil && cNorm.serviceName.isEmpty
+                        if !cli.targetHints.isEmpty {
+                            let hintSum = max(1, cli.targetHints.values.reduce(UInt64(0)) { $0 &+ $1.upBytes &+ $1.downBytes })
+                            var cliAttrUp: UInt64 = 0
+                            var cliAttrDown: UInt64 = 0
+                            for (_, hint) in cli.targetHints {
+                                let hFrac = Double(hint.upBytes &+ hint.downBytes) / Double(hintSum)
+                                let hUp = UInt64(Double(shareUp) * hFrac)
+                                let hDown = UInt64(Double(shareDown) * hFrac)
+                                guard (hUp &+ hDown) >= 128 else { continue }
 
-                        let mapKey = "\(effDest)|\(cli.process)"
-                        var curD = destMap[mapKey] ?? Database.DestinationDeltaRecord(
-                            destKey: effDest,
-                            serviceName: effSvc,
-                            isProxied: effProxied,
-                            appProcess: cli.process,
-                            bundleId: cli.bundleId,
-                            seenTs: nowTs
-                        )
-                        curD.wanUp &+= shareUp
-                        curD.wanDown &+= shareDown
-                        curD.seenTs = nowTs
-                        destMap[mapKey] = curD
-                        attributedUp &+= shareUp
-                        attributedDown &+= shareDown
+                                let resolvedHost: String? = !hint.host.isEmpty
+                                    ? hint.host
+                                    : (hint.ip.isEmpty ? nil : ReverseDNSResolver.shared.cachedHostname(for: hint.ip, enabled: settings.reverseDNSEnabled))
+                                let cNorm = DestinationAnalyzer.normalizeDestination(
+                                    remoteIP: hint.ip.isEmpty ? d.remoteIP : hint.ip,
+                                    ptrHost: resolvedHost
+                                )
+                                let effDest = cNorm.destKey
+                                let effSvc = cNorm.serviceName
+                                let effProxied = resolvedHost == nil && cNorm.serviceName.isEmpty
 
-                        if shareUp > 0 {
-                            eventDests.append(UploadEventDestSlice(destKey: effDest, serviceName: effSvc, bytes: shareUp, isProxied: effProxied))
+                                accumulateSampleDest(Database.DestinationDeltaRecord(
+                                    destKey: effDest,
+                                    serviceName: effSvc,
+                                    isProxied: effProxied,
+                                    appProcess: cli.process,
+                                    bundleId: cli.bundleId,
+                                    wanUp: hUp,
+                                    wanDown: hDown,
+                                    seenTs: nowTs,
+                                    sampleRemoteIP: (!hint.ip.isEmpty && !LANClassifier.isFakeIP(hint.ip)) ? hint.ip : ""
+                                ))
+                                cliAttrUp &+= hUp
+                                cliAttrDown &+= hDown
+                                if hUp > 0 {
+                                    mergeEventDestSlice(UploadEventDestSlice(destKey: effDest, serviceName: effSvc, bytes: hUp, isProxied: effProxied))
+                                }
+                            }
+                            attributedUp &+= cliAttrUp
+                            attributedDown &+= cliAttrDown
+                        } else {
+                            let cPtr = ReverseDNSResolver.shared.cachedHostname(for: cli.remoteHintIP, enabled: settings.reverseDNSEnabled)
+                            let cNorm = DestinationAnalyzer.normalizeDestination(remoteIP: cli.remoteHintIP, ptrHost: cPtr)
+                            let effDest = cNorm.destKey
+                            let effSvc = cNorm.serviceName
+                            let effProxied = cPtr == nil && cNorm.serviceName.isEmpty
+
+                            accumulateSampleDest(Database.DestinationDeltaRecord(
+                                destKey: effDest,
+                                serviceName: effSvc,
+                                isProxied: effProxied,
+                                appProcess: cli.process,
+                                bundleId: cli.bundleId,
+                                wanUp: shareUp,
+                                wanDown: shareDown,
+                                seenTs: nowTs,
+                                sampleRemoteIP: LANClassifier.isFakeIP(cli.remoteHintIP) ? "" : cli.remoteHintIP
+                            ))
+                            attributedUp &+= shareUp
+                            attributedDown &+= shareDown
+
+                            if shareUp > 0 {
+                                mergeEventDestSlice(UploadEventDestSlice(destKey: effDest, serviceName: effSvc, bytes: shareUp, isProxied: effProxied))
+                            }
                         }
                     }
                 }
@@ -674,52 +1175,77 @@ final class TrafficCollector: @unchecked Sendable {
                         .max(by: { ($0.upBytes &+ $0.downBytes) < ($1.upBytes &+ $1.downBytes) })
                     let ownerProc = topOpaqueClient?.process ?? d.process
                     let ownerBundle = topOpaqueClient?.bundleId ?? d.bundleId
-                    let mapKey = "\(proxyDest)|\(ownerProc)"
-                    var curD = destMap[mapKey] ?? Database.DestinationDeltaRecord(
+                    accumulateSampleDest(Database.DestinationDeltaRecord(
                         destKey: proxyDest,
                         serviceName: norm.serviceName,
                         isProxied: true,
                         appProcess: ownerProc,
                         bundleId: ownerBundle,
-                        seenTs: nowTs
-                    )
-                    curD.wanUp &+= remUp
-                    curD.wanDown &+= remDown
-                    curD.seenTs = nowTs
-                    destMap[mapKey] = curD
+                        wanUp: remUp,
+                        wanDown: remDown,
+                        seenTs: nowTs,
+                        sampleRemoteIP: isFakeTarget ? "" : d.remoteIP
+                    ))
                     if remUp > 0 {
-                        eventDests.append(UploadEventDestSlice(destKey: proxyDest, serviceName: norm.serviceName, bytes: remUp, isProxied: true))
+                        mergeEventDestSlice(UploadEventDestSlice(destKey: proxyDest, serviceName: norm.serviceName, bytes: remUp, isProxied: true))
                     }
                 }
             } else {
-                let mapKey = "\(norm.destKey)|\(d.process)"
-                var curD = destMap[mapKey] ?? Database.DestinationDeltaRecord(
+                accumulateSampleDest(Database.DestinationDeltaRecord(
                     destKey: norm.destKey,
                     serviceName: norm.serviceName,
                     isProxied: false,
                     appProcess: d.process,
                     bundleId: d.bundleId,
-                    seenTs: nowTs
-                )
-                curD.wanUp &+= d.wanUp
-                curD.wanDown &+= d.wanDown
-                curD.seenTs = nowTs
-                destMap[mapKey] = curD
+                    wanUp: d.wanUp,
+                    wanDown: d.wanDown,
+                    seenTs: nowTs,
+                    sampleRemoteIP: isFakeTarget ? "" : d.remoteIP
+                ))
                 if d.wanUp > 0 {
-                    eventDests.append(UploadEventDestSlice(destKey: norm.destKey, serviceName: norm.serviceName, bytes: d.wanUp, isProxied: false))
+                    mergeEventDestSlice(UploadEventDestSlice(destKey: norm.destKey, serviceName: norm.serviceName, bytes: d.wanUp, isProxied: false))
                 }
             }
         }
-        pendingDestHours[hrKey] = destMap
 
-        return (eventApps, eventDests)
+        if !rawDestItemsMap.isEmpty {
+            let sortedDestEntries = rawDestItemsMap.sorted { $0.key < $1.key }
+            let destUpMat = Self.apportionMatrix(itemTotals: sortedDestEntries.map(\.value.wanUp), bucketCaps: bucketWanUpCaps)
+            let destDownMat = Self.apportionMatrix(itemTotals: sortedDestEntries.map(\.value.wanDown), bucketCaps: bucketWanDownCaps)
+
+            for (hIdx, hrKey) in hrOrderedKeys.enumerated() {
+                var destMap = pendingDestHours[hrKey] ?? [:]
+                for (dIdx, dEntry) in sortedDestEntries.enumerated() {
+                    let du = destUpMat[dIdx][hIdx]
+                    let dd = destDownMat[dIdx][hIdx]
+                    guard du > 0 || dd > 0 else { continue }
+                    let pendingKey = dEntry.key
+                    let src = dEntry.value
+                    if var curD = destMap[pendingKey] {
+                        curD.wanUp &+= du
+                        curD.wanDown &+= dd
+                        if curD.serviceName.isEmpty && !src.serviceName.isEmpty { curD.serviceName = src.serviceName }
+                        if curD.bundleId.isEmpty && !src.bundleId.isEmpty { curD.bundleId = src.bundleId }
+                        curD.isProxied = curD.isProxied || src.isProxied
+                        curD.seenTs = max(curD.seenTs, src.seenTs)
+                        destMap[pendingKey] = curD
+                    } else {
+                        var fresh = src
+                        fresh.wanUp = du
+                        fresh.wanDown = dd
+                        destMap[pendingKey] = fresh
+                    }
+                }
+                pendingDestHours[hrKey] = destMap
+            }
+        }
+
+        return (Array(eventAppsByName.values), Array(eventDestsByKey.values))
     }
 
-    private func attributeProxyTrafficLocked(
+    private func attributeProxyPoolLocked(
         hrKey: Database.HourLocKey,
-        proxyProcess: String,
-        proxyWanUp: UInt64,
-        proxyWanDown: UInt64,
+        proxyCores: [(proc: String, wanUp: UInt64, wanDown: UInt64)],
         isIdle: Bool,
         immediateClients: [String: ProxyClientSampleDelta]
     ) -> [UploadEventAppSlice] {
@@ -738,96 +1264,204 @@ final class TrafficCollector: @unchecked Sendable {
         var attrMap = pendingProxyAttrHours[hrKey] ?? [:]
         var eventSlices: [UploadEventAppSlice] = []
 
-        func distribute(totalProxyBytes: UInt64, isUpload: Bool) {
-            guard totalProxyBytes > 0 else { return }
+        func distributeAcrossPool(isUpload: Bool) {
+            let activeCores = proxyCores.filter { (isUpload ? $0.wanUp : $0.wanDown) > 0 }
+            let poolTotal = activeCores.reduce(UInt64(0)) { $0 &+ (isUpload ? $1.wanUp : $1.wanDown) }
+            guard poolTotal > 0 else { return }
+
             let immSum = immediateClients.values.reduce(UInt64(0)) { $0 &+ (isUpload ? $1.upBytes : $1.downBytes) }
             let sourceMap = immSum > 0 ? immediateClients : rollingClients
             let weightSum = sourceMap.values.reduce(UInt64(0)) { $0 &+ (isUpload ? $1.upBytes : $1.downBytes) }
 
             if weightSum > 0 {
-                let sortedApps = sourceMap.values.sorted {
-                    (isUpload ? $0.upBytes : $0.downBytes) > (isUpload ? $1.upBytes : $1.downBytes)
-                }
-                var allocated: UInt64 = 0
+                let sortedApps = sourceMap.values
+                    .filter { (isUpload ? $0.upBytes : $0.downBytes) > 0 }
+                    .sorted { (isUpload ? $0.upBytes : $0.downBytes) > (isUpload ? $1.upBytes : $1.downBytes) }
+
+                // 先对代理总池统一计算一次各客户端总配额，再按各代理核心物理占比拆分落账（严格保证每个核心内分配和 <= 核心物理量）
+                var clientPoolShares: [(client: ProxyClientSampleDelta, bytes: UInt64)] = []
+                var poolAllocated: UInt64 = 0
                 for (idx, client) in sortedApps.enumerated() {
                     let w = isUpload ? client.upBytes : client.downBytes
-                    guard w > 0 else { continue }
                     let share: UInt64
-                    if idx == sortedApps.count - 1 || sortedApps.dropFirst(idx + 1).allSatisfy({ (isUpload ? $0.upBytes : $0.downBytes) == 0 }) {
-                        share = totalProxyBytes > allocated ? (totalProxyBytes - allocated) : 0
+                    if idx == sortedApps.count - 1 {
+                        share = poolTotal > poolAllocated ? (poolTotal - poolAllocated) : 0
                     } else {
-                        share = UInt64((Double(totalProxyBytes) * Double(w)) / Double(weightSum))
+                        share = UInt64((Double(poolTotal) * Double(w)) / Double(weightSum))
                     }
-                    allocated &+= share
-                    guard share > 0 else { continue }
-                    let key = "\(proxyProcess)|\(client.process)"
-                    var rec = attrMap[key] ?? Database.ProxyAttributionRecord(
-                        proxyProcess: proxyProcess,
-                        appProcess: client.process,
-                        bundleId: client.bundleId,
-                        path: client.path
-                    )
-                    if rec.bundleId.isEmpty && !client.bundleId.isEmpty { rec.bundleId = client.bundleId }
-                    if rec.path.isEmpty && !client.path.isEmpty { rec.path = client.path }
-                    if isUpload {
-                        rec.estWanUp &+= share
-                        if isIdle { rec.estIdleWanUp &+= share }
-                        let disp = AppResolver.shared.displayName(for: client.process, bundleId: client.bundleId, path: client.path)
-                        eventSlices.append(UploadEventAppSlice(
-                            process: client.process,
-                            displayName: disp,
+                    poolAllocated &+= share
+                    if share > 0 {
+                        clientPoolShares.append((client, share))
+                        if isUpload {
+                            let disp = AppResolver.shared.displayName(for: client.process, bundleId: client.bundleId, path: client.path)
+                            eventSlices.append(UploadEventAppSlice(
+                                process: client.process,
+                                displayName: disp,
+                                bundleId: client.bundleId,
+                                path: client.path,
+                                bytes: share,
+                                isProxied: true
+                            ))
+                        }
+                    }
+                }
+
+                var coreRemaining: [String: UInt64] = [:]
+                for c in activeCores {
+                    coreRemaining[c.proc, default: 0] &+= (isUpload ? c.wanUp : c.wanDown)
+                }
+
+                for (client, totalShare) in clientPoolShares {
+                    var clientRem = totalShare
+                    for (cIdx, core) in activeCores.enumerated() {
+                        let coreCap = coreRemaining[core.proc] ?? 0
+                        guard coreCap > 0 && clientRem > 0 else { continue }
+                        let coreOrig = isUpload ? core.wanUp : core.wanDown
+                        let rawPiece: UInt64
+                        if cIdx == activeCores.count - 1 {
+                            rawPiece = min(coreCap, clientRem)
+                        } else {
+                            rawPiece = min(coreCap, min(clientRem, UInt64((Double(totalShare) * Double(coreOrig)) / Double(poolTotal))))
+                        }
+                        guard rawPiece > 0 else { continue }
+                        coreRemaining[core.proc] = coreCap - rawPiece
+                        clientRem -= rawPiece
+
+                        let key = "\(core.proc)|\(client.process)"
+                        var rec = attrMap[key] ?? Database.ProxyAttributionRecord(
+                            proxyProcess: core.proc,
+                            appProcess: client.process,
                             bundleId: client.bundleId,
-                            path: client.path,
-                            bytes: share,
-                            isProxied: true
-                        ))
-                    } else {
-                        rec.estWanDown &+= share
+                            path: client.path
+                        )
+                        if rec.bundleId.isEmpty && !client.bundleId.isEmpty { rec.bundleId = client.bundleId }
+                        if rec.path.isEmpty && !client.path.isEmpty { rec.path = client.path }
+                        if isUpload {
+                            rec.estWanUp &+= rawPiece
+                            if isIdle { rec.estIdleWanUp &+= rawPiece }
+                        } else {
+                            rec.estWanDown &+= rawPiece
+                        }
+                        attrMap[key] = rec
                     }
-                    attrMap[key] = rec
+                    // 若因整数截断有极微量余数，填入仍有剩余容量的核心
+                    if clientRem > 0 {
+                        for core in activeCores where clientRem > 0 {
+                            let avail = coreRemaining[core.proc] ?? 0
+                            guard avail > 0 else { continue }
+                            let add = min(avail, clientRem)
+                            coreRemaining[core.proc] = avail - add
+                            clientRem -= add
+                            let key = "\(core.proc)|\(client.process)"
+                            var rec = attrMap[key] ?? Database.ProxyAttributionRecord(
+                                proxyProcess: core.proc,
+                                appProcess: client.process,
+                                bundleId: client.bundleId,
+                                path: client.path
+                            )
+                            if isUpload {
+                                rec.estWanUp &+= add
+                                if isIdle { rec.estIdleWanUp &+= add }
+                            } else {
+                                rec.estWanDown &+= add
+                            }
+                            attrMap[key] = rec
+                        }
+                    }
                 }
             } else {
                 let selfProc = "__proxy_direct__"
-                let key = "\(proxyProcess)|\(selfProc)"
-                var rec = attrMap[key] ?? Database.ProxyAttributionRecord(
-                    proxyProcess: proxyProcess,
-                    appProcess: selfProc,
-                    bundleId: "",
-                    path: ""
-                )
-                if isUpload {
-                    rec.estWanUp &+= totalProxyBytes
-                    if isIdle { rec.estIdleWanUp &+= totalProxyBytes }
-                    let disp = AppResolver.shared.displayName(for: proxyProcess)
-                    eventSlices.append(UploadEventAppSlice(
-                        process: proxyProcess,
-                        displayName: disp,
+                for core in activeCores {
+                    let amt = isUpload ? core.wanUp : core.wanDown
+                    guard amt > 0 else { continue }
+                    let key = "\(core.proc)|\(selfProc)"
+                    var rec = attrMap[key] ?? Database.ProxyAttributionRecord(
+                        proxyProcess: core.proc,
+                        appProcess: selfProc,
                         bundleId: "",
-                        path: "",
-                        bytes: totalProxyBytes,
-                        isProxied: true
-                    ))
-                } else {
-                    rec.estWanDown &+= totalProxyBytes
+                        path: ""
+                    )
+                    if isUpload {
+                        rec.estWanUp &+= amt
+                        if isIdle { rec.estIdleWanUp &+= amt }
+                        let disp = AppResolver.shared.displayName(for: core.proc)
+                        eventSlices.append(UploadEventAppSlice(
+                            process: core.proc,
+                            displayName: disp,
+                            bundleId: "",
+                            path: "",
+                            bytes: amt,
+                            isProxied: true
+                        ))
+                    } else {
+                        rec.estWanDown &+= amt
+                    }
+                    attrMap[key] = rec
                 }
-                attrMap[key] = rec
             }
         }
 
-        distribute(totalProxyBytes: proxyWanUp, isUpload: true)
-        distribute(totalProxyBytes: proxyWanDown, isUpload: false)
+        distributeAcrossPool(isUpload: true)
+        distributeAcrossPool(isUpload: false)
         pendingProxyAttrHours[hrKey] = attrMap
         return eventSlices
     }
 
+    private func buildUpgradedDestinationsForFlushLocked() -> [Database.HourLocKey: [String: Database.DestinationDeltaRecord]] {
+        guard !pendingDestHours.isEmpty else { return [:] }
+        let useRDNS = settings.reverseDNSEnabled
+        var resolved: [Database.HourLocKey: [String: Database.DestinationDeltaRecord]] = [:]
+        resolved.reserveCapacity(pendingDestHours.count)
+
+        for (hrKey, dMap) in pendingDestHours where !dMap.isEmpty {
+            var upgradedMap: [String: Database.DestinationDeltaRecord] = [:]
+            upgradedMap.reserveCapacity(dMap.count)
+            for (_, var rec) in dMap {
+                if useRDNS,
+                   !rec.sampleRemoteIP.isEmpty,
+                   rec.destKey.contains("/"),
+                   let ptr = ReverseDNSResolver.shared.cachedHostname(for: rec.sampleRemoteIP, enabled: true),
+                   !ptr.isEmpty {
+                    let norm = DestinationAnalyzer.normalizeDestination(remoteIP: rec.sampleRemoteIP, ptrHost: ptr)
+                    if !norm.destKey.contains("/") {
+                        let hasProxyNodeSuffix = rec.destKey.hasSuffix(" (代理节点)")
+                        rec.destKey = hasProxyNodeSuffix ? "\(norm.destKey) (代理节点)" : norm.destKey
+                        if !norm.serviceName.isEmpty {
+                            rec.serviceName = norm.serviceName
+                        }
+                        if !hasProxyNodeSuffix {
+                            rec.isProxied = false
+                        }
+                    }
+                }
+                let mergedKey = "\(rec.destKey)|\(rec.appProcess)"
+                if var ex = upgradedMap[mergedKey] {
+                    ex.wanUp &+= rec.wanUp
+                    ex.wanDown &+= rec.wanDown
+                    if ex.serviceName.isEmpty && !rec.serviceName.isEmpty { ex.serviceName = rec.serviceName }
+                    if ex.bundleId.isEmpty && !rec.bundleId.isEmpty { ex.bundleId = rec.bundleId }
+                    if ex.sampleRemoteIP.isEmpty && !rec.sampleRemoteIP.isEmpty { ex.sampleRemoteIP = rec.sampleRemoteIP }
+                    ex.isProxied = ex.isProxied || rec.isProxied
+                    ex.seenTs = max(ex.seenTs, rec.seenTs)
+                    upgradedMap[mergedKey] = ex
+                } else {
+                    upgradedMap[mergedKey] = rec
+                }
+            }
+            resolved[hrKey] = upgradedMap
+        }
+        return resolved
+    }
+
     @discardableResult
     private func flushLocked() -> Bool {
+        let destHoursToFlush = buildUpgradedDestinationsForFlushLocked()
         let committed = db.flushBatch(
             minutes: pendingMinutes,
             hours: pendingHours,
             procHours: pendingProcHours,
             proxyAttrHours: pendingProxyAttrHours,
-            destHours: pendingDestHours,
+            destHours: destHoursToFlush,
             bootTime: interfaceSampler.bootTime,
             ifLast: interfaceSampler.ifLastDictionary,
             lastLocationId: currentLocation.locationId

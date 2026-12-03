@@ -41,6 +41,7 @@ struct CommandPaletteView: View {
                 icon: "server.rack",
                 keywords: "vps 买前 验机 晚高峰 cn2 gia 9929 cmin2 丢包 压测 直连",
                 run: {
+                    appState.requestedIPAuditFilter = .vpsBench
                     appState.selectedDashboardSection = .ipAudit
                 }
             ),
@@ -58,11 +59,12 @@ struct CommandPaletteView: View {
             ),
             QuickActionItem(
                 id: "act_ip_audit",
-                title: "一键运行 All-in-One 出口、流媒体解锁与隐私体检",
+                title: "一键运行网络出口、流媒体解锁与隐私全面体检",
                 subtitle: "原生/广播 IP、6 大黑名单、Netflix/AI 解锁、多源瀑布流、DNS/WebRTC 泄露、NAT 类型与 IPv6 评分",
                 icon: "shield.lefthalf.filled.badge.checkmark",
                 keywords: "ip audit webrtc dns leak split netflix nat ipv6 dnsbl 体检 分流 泄露 纯净度 流媒体 解锁 原生ip 黑名单",
                 run: {
+                    appState.requestedIPAuditFilter = .all
                     appState.selectedDashboardSection = .ipAudit
                     appState.ipAudit.runFullAudit(diagnostics: appState.diagnostics)
                 }
@@ -74,6 +76,8 @@ struct CommandPaletteView: View {
                 icon: "waveform.path.ecg",
                 keywords: "bufferbloat 缓冲膨胀 跳ping 游戏 队列 sqm waveform 测速",
                 run: {
+                    appState.requestedIPAuditFilter = .bufferbloat
+                    appState.requestedScrollToBufferbloat = true
                     appState.selectedDashboardSection = .ipAudit
                     appState.ipAudit.runBufferbloatSpeedTest()
                 }
@@ -108,6 +112,7 @@ struct CommandPaletteView: View {
                 keywords: "copy markdown 诊断 排障 复制 快照",
                 run: {
                     _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
+                    appState.showDashboardToast("已复制网络诊断快照到剪贴板")
                 }
             ),
             QuickActionItem(
@@ -117,6 +122,7 @@ struct CommandPaletteView: View {
                 icon: "globe.asia.australia.fill",
                 keywords: "country geoip 国家 地区 国旗 去向",
                 run: {
+                    appState.requestedDestinationsGroup = .country
                     appState.selectedDashboardSection = .destinations
                 }
             ),
@@ -128,6 +134,7 @@ struct CommandPaletteView: View {
                 keywords: "hotspot session 热点 会话 清零 重置",
                 run: {
                     appState.resetCurrentSessionMeter()
+                    appState.showDashboardToast("已重置本次连接会话流量统计")
                 }
             ),
             QuickActionItem(
@@ -138,6 +145,7 @@ struct CommandPaletteView: View {
                 keywords: "dns flush 缓存 刷新 解析",
                 run: {
                     appState.networkControl.flushDNSCache(deepSystemFlush: false)
+                    appState.showDashboardToast("已刷新本机 DNS 解析缓存")
                 }
             ),
             QuickActionItem(
@@ -147,6 +155,7 @@ struct CommandPaletteView: View {
                 icon: "globe.badge.chevron.backward",
                 keywords: "dns switch 1.1.1.1 223.5.5.5 切换 测速",
                 run: {
+                    appState.requestedNetworkControlTab = .dns
                     appState.selectedDashboardSection = .networkControl
                     appState.networkControl.runDNSBenchmark()
                 }
@@ -160,6 +169,7 @@ struct CommandPaletteView: View {
                 run: {
                     let cur = appState.networkControl.proxySnapshot.anyEnabled
                     appState.networkControl.setUnifiedSystemProxy(enabled: !cur)
+                    appState.showDashboardToast(cur ? "已关闭系统代理" : "已开启本地系统代理")
                 }
             ),
             QuickActionItem(
@@ -169,6 +179,7 @@ struct CommandPaletteView: View {
                 icon: "doc.text.below.ecg",
                 keywords: "hosts switchhosts 域名 映射 本地开发",
                 run: {
+                    appState.requestedNetworkControlTab = .hosts
                     appState.selectedDashboardSection = .networkControl
                 }
             ),
@@ -179,6 +190,7 @@ struct CommandPaletteView: View {
                 icon: "wrench.and.screwdriver",
                 keywords: "mtr traceroute dig ssl port wol wifi 工具箱 路由 唤醒",
                 run: {
+                    appState.requestedToolboxTab = .mtr
                     appState.selectedDashboardSection = .toolbox
                 }
             ),
@@ -325,8 +337,14 @@ struct CommandPaletteView: View {
                                             RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
                                                 .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
                                         )
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .onHover { hovering in
+                                        if hovering, let idx = entries.firstIndex(where: { $0.id == rowID }), selectedIndex != idx {
+                                            selectedIndex = idx
+                                        }
+                                    }
                                     .id(rowID)
                                 }
                             }
@@ -353,7 +371,7 @@ struct CommandPaletteView: View {
                                                 .foregroundStyle(.secondary)
                                             Spacer()
                                             if let key = sec.shortcutKey {
-                                                Text(verbatim: "⌘\(key)")
+                                                Text(verbatim: "⌘\(String(key).uppercased())")
                                                     .font(DS.Typography.monoCaption)
                                                     .foregroundStyle(.secondary)
                                             }
@@ -368,8 +386,14 @@ struct CommandPaletteView: View {
                                             RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
                                                 .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
                                         )
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .onHover { hovering in
+                                        if hovering, let idx = entries.firstIndex(where: { $0.id == rowID }), selectedIndex != idx {
+                                            selectedIndex = idx
+                                        }
+                                    }
                                     .id(rowID)
                                 }
                             }
@@ -382,7 +406,6 @@ struct CommandPaletteView: View {
                                     let rowID = "app_\(app.id)"
                                     let isSel = (selectedEntryID == rowID)
                                     Button {
-                                        appState.sharedSearchText = app.displayName
                                         appState.openDashboard(section: .apps, focusProcess: app.process)
                                         dismiss()
                                     } label: {
@@ -396,6 +419,7 @@ struct CommandPaletteView: View {
                                             Spacer()
                                             Text(verbatim: "↑ \(Fmt.bytes(app.wanUp))")
                                                 .font(DS.Typography.monoSmall)
+                                                .monospacedDigit()
                                                 .foregroundStyle(DS.Colors.upload)
                                         }
                                         .padding(.horizontal, DS.Space.xs)
@@ -408,8 +432,14 @@ struct CommandPaletteView: View {
                                             RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
                                                 .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
                                         )
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .onHover { hovering in
+                                        if hovering, let idx = entries.firstIndex(where: { $0.id == rowID }), selectedIndex != idx {
+                                            selectedIndex = idx
+                                        }
+                                    }
                                     .id(rowID)
                                 }
                             }
@@ -421,8 +451,10 @@ struct CommandPaletteView: View {
                                 ForEach(matchedDests) { d in
                                     let rowID = "dest_\(d.id)"
                                     let isSel = (selectedEntryID == rowID)
+                                    let cleanKey = DestinationAnalyzer.cleanDisplayKey(d.destKey)
+                                    let shownKey = Fmt.maskIP(cleanKey, masked: appState.settings.maskPublicIPs)
                                     Button {
-                                        appState.sharedSearchText = d.destKey
+                                        appState.sharedSearchText = cleanKey
                                         appState.selectedDashboardSection = .destinations
                                         dismiss()
                                     } label: {
@@ -430,7 +462,7 @@ struct CommandPaletteView: View {
                                             Image(systemName: "globe")
                                                 .foregroundStyle(DS.Colors.download)
                                                 .frame(width: 18)
-                                            Text(verbatim: DestinationAnalyzer.cleanDisplayKey(d.destKey))
+                                            Text(verbatim: shownKey)
                                                 .font(DS.Typography.monoSmall)
                                                 .lineLimit(1)
                                                 .truncationMode(.middle)
@@ -449,8 +481,14 @@ struct CommandPaletteView: View {
                                             RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
                                                 .strokeBorder(isSel ? DS.Colors.download.opacity(0.45) : Color.clear, lineWidth: 1)
                                         )
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .onHover { hovering in
+                                        if hovering, let idx = entries.firstIndex(where: { $0.id == rowID }), selectedIndex != idx {
+                                            selectedIndex = idx
+                                        }
+                                    }
                                     .id(rowID)
                                 }
                             }
@@ -460,7 +498,7 @@ struct CommandPaletteView: View {
                 }
                 .onChange(of: selectedEntryID) { _, newID in
                     if let newID {
-                        withAnimation(.easeOut(duration: 0.12)) {
+                        withAnimation(DS.Motion.hoverMicro) {
                             scrollProxy.scrollTo(newID, anchor: .center)
                         }
                     }
@@ -517,10 +555,9 @@ struct CommandPaletteView: View {
         case .section(let sec):
             appState.selectedDashboardSection = sec
         case .app(let app):
-            appState.sharedSearchText = app.displayName
             appState.openDashboard(section: .apps, focusProcess: app.process)
         case .dest(let d):
-            appState.sharedSearchText = d.destKey
+            appState.sharedSearchText = DestinationAnalyzer.cleanDisplayKey(d.destKey)
             appState.selectedDashboardSection = .destinations
         }
         dismiss()

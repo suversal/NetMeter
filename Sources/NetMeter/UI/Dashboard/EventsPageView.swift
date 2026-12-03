@@ -5,14 +5,16 @@ import SwiftUI
 struct EventsPageView: View {
     @ObservedObject var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dsBandwidthUnit) private var dsBandwidthUnit
 
     @State private var onlyIdleEvents: Bool = false
-    @State private var customStart: Date = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
-    @State private var customEnd: Date = Date()
     @State private var dbEvents: [UploadEventRecord]
     @State private var selectedEventID: Int64? = nil
-    @State private var showInspector: Bool = true
+    @State private var showInspector: Bool
+    @State private var userToggledInspector: Bool = false
+    @State private var isLoading: Bool
     @State private var hoveredSampleIndex: Int?
+    private let hasInitialHoverInjection: Bool
 
     init(
         appState: AppState,
@@ -20,8 +22,16 @@ struct EventsPageView: View {
         initialHoveredSampleIndex: Int? = nil
     ) {
         self.appState = appState
+        self.hasInitialHoverInjection = initialHoveredSampleIndex != nil
+        _showInspector = State(initialValue: appState.dashboardWindowWidth >= 1100 || initialHoveredSampleIndex != nil)
+        _isLoading = State(initialValue: initialEvents.isEmpty && appState.ongoingEvent == nil)
         _dbEvents = State(initialValue: initialEvents)
         _hoveredSampleIndex = State(initialValue: initialHoveredSampleIndex)
+    }
+
+    private func displayDestKey(_ rawKey: String) -> String {
+        let clean = DestinationAnalyzer.cleanDisplayKey(rawKey)
+        return Fmt.maskIP(clean, masked: appState.settings.maskPublicIPs)
     }
 
     private var activeRangeTimestamps: (start: Int, end: Int) {
@@ -43,7 +53,9 @@ struct EventsPageView: View {
             let cyc = TimeBucket.billingCycleRange(now: now, startDay: appState.settings.billingStartDay)
             return (Int(cyc.start.timeIntervalSince1970), Int(cyc.end.timeIntervalSince1970))
         case .custom:
-            return (TimeBucket.startOfDay(min(customStart, customEnd)), TimeBucket.endOfDay(max(customStart, customEnd)))
+            let s = min(appState.sharedCustomStart, appState.sharedCustomEnd)
+            let e = max(appState.sharedCustomStart, appState.sharedCustomEnd)
+            return (TimeBucket.startOfDay(s), TimeBucket.endOfDay(e))
         }
     }
 
@@ -105,7 +117,15 @@ struct EventsPageView: View {
                 }
                 Divider()
 
-                if mergedEvents.isEmpty {
+                if isLoading && mergedEvents.isEmpty {
+                    VStack(spacing: DS.Space.sm) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            DSSkeletonBar(height: 64)
+                        }
+                    }
+                    .padding(DS.Space.lg)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                } else if mergedEvents.isEmpty {
                     DSEmptyStateView(
                         symbol: "bolt.horizontal.circle",
                         title: "暂无持续高上传事件",
@@ -133,6 +153,7 @@ struct EventsPageView: View {
                                             .font(DS.Typography.sectionTitle)
                                         Text(verbatim: "\(group.events.count) 次")
                                             .font(DS.Typography.secondary)
+                                            .monospacedDigit()
                                             .foregroundStyle(.secondary)
                                         Spacer()
                                     }
@@ -152,16 +173,24 @@ struct EventsPageView: View {
                 .foregroundStyle(DS.Colors.primaryText(colorScheme))
         }
         .onAppear {
-            showInspector = appState.dashboardWindowWidth >= 1100
-            reloadEvents(flushFirst: false)
+            if !userToggledInspector && !hasInitialHoverInjection {
+                showInspector = appState.dashboardWindowWidth >= 1100
+            }
+            if dbEvents.isEmpty {
+                reloadEvents(flushFirst: false)
+            } else {
+                isLoading = false
+            }
         }
         .onChange(of: appState.dashboardWindowWidth) { _, newW in
-            showInspector = newW >= 1100
+            if !userToggledInspector && !hasInitialHoverInjection {
+                showInspector = newW >= 1100
+            }
         }
         .onChange(of: appState.sharedTimeRange) { _, _ in reloadEvents(flushFirst: false) }
         .onChange(of: appState.settings.selectedLocationFilterKey) { _, _ in reloadEvents(flushFirst: false) }
-        .onChange(of: customStart) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
-        .onChange(of: customEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
+        .onChange(of: appState.sharedCustomStart) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
+        .onChange(of: appState.sharedCustomEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
         .onChange(of: appState.todayEventsCount) { _, _ in reloadEvents(flushFirst: false) }
         .onChange(of: appState.ongoingEvent) { _, _ in reloadEvents(flushFirst: false) }
     }
@@ -194,8 +223,10 @@ struct EventsPageView: View {
             .controlSize(.small)
             .font(DS.Typography.secondary)
             .fixedSize()
+            .dsPointingHand()
 
             Button {
+                userToggledInspector = true
                 showInspector.toggle()
             } label: {
                 Image(systemName: "sidebar.trailing")
@@ -213,6 +244,8 @@ struct EventsPageView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .dsPointingHand()
+            .accessibilityLabel(showInspector ? "收起事件详情栏" : "展开事件详情栏")
             .dsTooltip(showInspector ? "收起详情栏" : "展开详情栏", id: "events_inspector_toggle", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
@@ -220,18 +253,20 @@ struct EventsPageView: View {
     }
 
     private var customDateSubbar: some View {
-        HStack(spacing: DS.Space.sm) {
+        let now = Date()
+        let lowerEnd = min(appState.sharedCustomStart, now)
+        return HStack(spacing: DS.Space.sm) {
             Image(systemName: "calendar.badge.clock")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Text("自定义时段")
                 .font(DS.Typography.secondaryMedium)
                 .foregroundStyle(.secondary)
-            DatePicker("从", selection: $customStart, displayedComponents: .date)
+            DatePicker("从", selection: $appState.sharedCustomStart, in: ...appState.sharedCustomEnd, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
-            DatePicker("至", selection: $customEnd, displayedComponents: .date)
+            DatePicker("至", selection: $appState.sharedCustomEnd, in: lowerEnd...now, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
@@ -264,6 +299,7 @@ struct EventsPageView: View {
 
                             Text(verbatim: Fmt.durationText(ev.durationSeconds))
                                 .font(DS.Typography.secondaryMedium)
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
@@ -293,7 +329,7 @@ struct EventsPageView: View {
                                     Image(systemName: "arrow.up.right.circle")
                                         .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
-                                    Text(verbatim: DestinationAnalyzer.cleanDisplayKey(leadDest.destKey))
+                                    Text(verbatim: displayDestKey(leadDest.destKey))
                                         .font(DS.Typography.monoCaption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -326,7 +362,7 @@ struct EventsPageView: View {
                     // 右侧累计量与峰值速率（固定最小槽位防左挤迷你波形，速率单位与全局设置一致）
                     VStack(alignment: .trailing, spacing: 2) {
                         DSMetricBytesText(bytes: ev.totalWanUp, size: 19, color: DS.Colors.upload, prefix: "↑")
-                        Text(verbatim: "峰值 \(Fmt.menuRate(ev.peakRateBps))")
+                        Text(verbatim: "峰值 \(Fmt.menuRate(ev.peakRateBps, unit: dsBandwidthUnit))")
                             .font(DS.Typography.monoCaption)
                             .monospacedDigit()
                             .lineLimit(1)
@@ -341,6 +377,7 @@ struct EventsPageView: View {
             )
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
     }
 
     private var eventDetailInspector: some View {
@@ -358,6 +395,7 @@ struct EventsPageView: View {
                         }
                         Text(verbatim: "\(Fmt.fullDateTimeFormatter.string(from: ev.startDate)) 起 · 持续 \(Fmt.durationText(ev.durationSeconds))")
                             .font(DS.Typography.secondary)
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
 
@@ -399,12 +437,6 @@ struct EventsPageView: View {
                                     .lineStyle(StrokeStyle(lineWidth: 1.8))
                                     .foregroundStyle(DS.Colors.upload)
                             }
-
-                            if let hi = hoveredSampleIndex, hi >= 0 && hi < ev.rateSeries.count {
-                                RuleMark(x: .value("悬停", hi))
-                                    .foregroundStyle(Color.secondary.opacity(0.45))
-                                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                            }
                         }
                         .chartXAxis(.hidden)
                         .chartYAxis {
@@ -413,7 +445,7 @@ struct EventsPageView: View {
                                     .foregroundStyle(DS.Colors.chartGrid)
                                 AxisValueLabel {
                                     if let d = v.as(Double.self) {
-                                        Text(verbatim: Fmt.menuRate(d))
+                                        Text(verbatim: Fmt.menuRate(d, unit: dsBandwidthUnit))
                                             .font(DS.Typography.monoCaption)
                                             .monospacedDigit()
                                             .frame(width: 52, alignment: .trailing)
@@ -436,18 +468,22 @@ struct EventsPageView: View {
                                             }
                                             switch phase {
                                             case .active(let loc):
+                                                var nextIdx: Int? = nil
                                                 if let plotFrame = proxy.plotFrame, !ev.rateSeries.isEmpty {
                                                     let plotRect = geo[plotFrame]
                                                     let x = loc.x - plotRect.origin.x
                                                     if x >= -2 && x <= plotRect.width + 2,
                                                        let rawIdx: Double = proxy.value(atX: min(max(0, x), plotRect.width)) {
-                                                        hoveredSampleIndex = min(ev.rateSeries.count - 1, max(0, Int(round(rawIdx))))
-                                                    } else {
-                                                        hoveredSampleIndex = nil
+                                                        nextIdx = min(ev.rateSeries.count - 1, max(0, Int(round(rawIdx))))
                                                     }
                                                 }
+                                                if hoveredSampleIndex != nextIdx {
+                                                    hoveredSampleIndex = nextIdx
+                                                }
                                             case .ended:
-                                                hoveredSampleIndex = nil
+                                                if hoveredSampleIndex != nil {
+                                                    hoveredSampleIndex = nil
+                                                }
                                             }
                                         }
 
@@ -464,7 +500,7 @@ struct EventsPageView: View {
                                         ) {
                                             DSSingleMetricTooltipChip(
                                                 title: "样本 #\(hi + 1)",
-                                                valueText: "↑\(Fmt.menuRate(rateVal))",
+                                                valueText: "↑\(Fmt.menuRate(rateVal, unit: dsBandwidthUnit))",
                                                 width: 144,
                                                 height: 20,
                                                 accent: DS.Colors.upload
@@ -529,12 +565,13 @@ struct EventsPageView: View {
                             ForEach(ev.topDestinations) { d in
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack {
-                                        Text(verbatim: DestinationAnalyzer.cleanDisplayKey(d.destKey))
+                                        Text(verbatim: displayDestKey(d.destKey))
                                             .font(DS.Typography.monoCaption)
                                             .lineLimit(1)
                                         Spacer()
                                         Text(verbatim: Fmt.bytes(d.bytes))
                                             .font(DS.Typography.monoCaption)
+                                            .monospacedDigit()
                                             .foregroundStyle(.secondary)
                                     }
                                     if d.isProxied || !d.serviceName.isEmpty {
@@ -564,6 +601,7 @@ struct EventsPageView: View {
         let work: @MainActor @Sendable () -> Void = {
             appState.db.queryUploadEventsAsync(from: range.start, to: range.end, locationFilter: loc) { list in
                 dbEvents = list
+                isLoading = false
                 if selectedEventID == nil || !mergedEvents.contains(where: { $0.id == selectedEventID }) {
                     selectedEventID = mergedEvents.first?.id
                 }

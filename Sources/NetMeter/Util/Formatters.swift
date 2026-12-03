@@ -87,31 +87,178 @@ enum Fmt {
         }
     }
 
-    /// IP 隐私打码辅助（如 "114.221.35.88" -> "114.•••.•••.88"，状态文案保持原样）
+    /// 统一主/副双单位速率文案（确保 MB/s 与 Mbps 全局切换时主副单位互为补充、绝不重复显示两遍 Mbps）
+    static func primaryAndSecondaryRate(
+        _ bytesPerSec: Double,
+        unit: BandwidthUnitFormat = Fmt.activeBandwidthUnit
+    ) -> (primary: String, secondary: String) {
+        if unit == .bitsPerSec {
+            return (menuRate(bytesPerSec, unit: .bitsPerSec), rate(bytesPerSec, useBits: false))
+        } else {
+            return (menuRate(bytesPerSec, unit: .bytesPerSec), mbps(bytesPerSec))
+        }
+    }
+
+    private static let ipv4TokenRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![0-9A-Fa-f:])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9])"#
+    )
+    private static let ipv6EmbeddedRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:\[[0-9A-Fa-f:.%]+\](?::\d{1,5})?(?:/\d{1,3})?)|(?:(?:(?<![0-9A-Za-z])[0-9A-Fa-f]{1,4}:|::)[0-9A-Fa-f:.%]*(?:/\d{1,3})?)"#
+    )
+    private static let macTokenRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![0-9A-Fa-f:])([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2})(?![0-9A-Fa-f:])"#
+    )
+
+    private static func maskStandaloneIPv6Token(_ token: String) -> String? {
+        guard token.contains(":") else { return nil }
+        var prefixPart = ""
+        var suffixPart = ""
+        var core = token
+
+        // 支持 [2001:db8::1]:443
+        if core.hasPrefix("["), let closeIdx = core.firstIndex(of: "]") {
+            prefixPart = "["
+            suffixPart = String(core[closeIdx...])
+            core = String(core[core.index(after: core.startIndex)..<closeIdx])
+        } else if let slashIdx = core.firstIndex(of: "/") {
+            // 支持 240e::/48 或 2001:db8::1/64
+            suffixPart = String(core[slashIdx...])
+            core = String(core[..<slashIdx])
+        }
+
+        var zonePart = ""
+        if let pctIdx = core.firstIndex(of: "%") {
+            zonePart = String(core[pctIdx...])
+            core = String(core[..<pctIdx])
+        }
+
+        // 处理 ::ffff:114.221.35.88 映射地址
+        if core.lowercased().hasPrefix("::ffff:"), core.contains(".") {
+            let v4Part = String(core.dropFirst("::ffff:".count))
+            let maskedV4 = maskIP(v4Part, masked: true)
+            return "\(prefixPart)::ffff:\(maskedV4)\(zonePart)\(suffixPart)"
+        }
+
+        var addr6 = in6_addr()
+        guard inet_pton(AF_INET6, core, &addr6) == 1 else { return nil }
+
+        let parts = core.split(separator: ":", omittingEmptySubsequences: true).map(String.init)
+        let maskedCore: String
+        if parts.isEmpty {
+            maskedCore = "::"
+        } else if parts.count == 1 {
+            maskedCore = core.hasPrefix("::") ? "::••••:\(parts[0])" : "\(parts[0]):••••"
+        } else {
+            maskedCore = "\(parts[0]):••••:\(parts[parts.count - 1])"
+        }
+        return "\(prefixPart)\(maskedCore)\(zonePart)\(suffixPart)"
+    }
+
+    /// IP 隐私打码辅助（支持独立 IPv4/IPv6、2001:: 压缩段、::ffff: 映射地址、/24 与 /48 网段、端口后缀及内嵌复合文本）
     static func maskIP(_ ip: String, masked: Bool) -> String {
         guard masked else { return ip }
         let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        let v4Parts = trimmed.split(separator: ".")
-        if v4Parts.count == 4, v4Parts.allSatisfy({ UInt8($0) != nil }) {
-            return "\(v4Parts[0]).•••.•••.\(v4Parts[3])"
+        guard !trimmed.isEmpty, trimmed != "—" else { return ip }
+
+        // 先尝试整串 IPv6（含 CIDR / 端口 / 压缩零段如 2001::、240e::/48）
+        if !trimmed.contains(" "), let maskedV6 = maskStandaloneIPv6Token(trimmed) {
+            return maskedV6
         }
-        if trimmed.contains(":") && trimmed.count > 6 {
-            let v6Parts = trimmed.split(separator: ":", omittingEmptySubsequences: true)
-            if let first = v6Parts.first, let last = v6Parts.last, v6Parts.count >= 2 {
-                return "\(first):••••:\(last)"
+
+        var working = ip
+
+        // 1. 先扫描并替换任意位置内嵌的合法 IPv6 片段（支持 =、全角冒号/标点、括号、引号、[] 端口、%zone、/48、::ffff: 映射地址）
+        if working.contains(":"), let v6Regex = ipv6EmbeddedRegex {
+            let ns = working as NSString
+            let matches = v6Regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                let mutable = NSMutableString(string: working)
+                for m in matches.reversed() {
+                    let rawCandidate = ns.substring(with: m.range)
+                    if let mv6 = maskStandaloneIPv6Token(rawCandidate) {
+                        mutable.replaceCharacters(in: m.range, with: mv6)
+                    } else {
+                        // 剥离句末英文句点或多余冒号重试（例如 "IPv6: 2001:db8::1."）
+                        var coreEnd = rawCandidate.endIndex
+                        while coreEnd > rawCandidate.startIndex {
+                            let prev = rawCandidate.index(before: coreEnd)
+                            let ch = rawCandidate[prev]
+                            if ch == "." || (ch == ":" && !rawCandidate[..<coreEnd].hasSuffix("::")) {
+                                coreEnd = prev
+                            } else {
+                                break
+                            }
+                        }
+                        if coreEnd < rawCandidate.endIndex && coreEnd > rawCandidate.startIndex {
+                            let stripped = String(rawCandidate[..<coreEnd])
+                            let tail = String(rawCandidate[coreEnd...])
+                            if let mv6 = maskStandaloneIPv6Token(stripped) {
+                                mutable.replaceCharacters(in: m.range, with: "\(mv6)\(tail)")
+                            }
+                        }
+                    }
+                }
+                working = mutable as String
             }
         }
-        return ip
+
+        // 2. 替换复合文本中的全部合法 IPv4 片段（自动保留 /24、:port、国旗前缀与上下文文案）
+        if let regex = ipv4TokenRegex {
+            let ns = working as NSString
+            let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                let mutable = NSMutableString(string: working)
+                for m in matches.reversed() where m.numberOfRanges == 5 {
+                    let o1 = ns.substring(with: m.range(at: 1))
+                    let o2 = ns.substring(with: m.range(at: 2))
+                    let o3 = ns.substring(with: m.range(at: 3))
+                    let o4 = ns.substring(with: m.range(at: 4))
+                    if UInt8(o1) != nil, UInt8(o2) != nil, UInt8(o3) != nil, UInt8(o4) != nil {
+                        mutable.replaceCharacters(in: m.range, with: "\(o1).•••.•••.\(o4)")
+                    }
+                }
+                working = mutable as String
+            }
+        }
+
+        return maskMAC(working, masked: true)
     }
 
-    /// MAC 地址隐私打码辅助（如 "72:22:6D:0D:AF:5B" -> "72:22:••:••:AF:5B"）
+    /// MAC 地址隐私打码辅助（如 "72:22:6D:0D:AF:5B" -> "72:22:••:••:AF:5B"，同时支持复合文本内嵌 MAC）
     static func maskMAC(_ mac: String, masked: Bool) -> String {
         guard masked else { return mac }
-        let parts = mac.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
-        if parts.count == 6 {
+        let trimmed = mac.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ":")
+        if parts.count == 6, parts.allSatisfy({ $0.count <= 2 && $0.allSatisfy(\.isHexDigit) }) {
             return "\(parts[0]):\(parts[1]):••:••:\(parts[4]):\(parts[5])"
         }
+        if let regex = macTokenRegex {
+            let ns = mac as NSString
+            let matches = regex.matches(in: mac, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                let mutable = NSMutableString(string: mac)
+                for m in matches.reversed() where m.numberOfRanges == 7 {
+                    let p1 = ns.substring(with: m.range(at: 1))
+                    let p2 = ns.substring(with: m.range(at: 2))
+                    let p5 = ns.substring(with: m.range(at: 5))
+                    let p6 = ns.substring(with: m.range(at: 6))
+                    mutable.replaceCharacters(in: m.range, with: "\(p1):\(p2):••:••:\(p5):\(p6)")
+                }
+                return mutable as String
+            }
+        }
         return mac
+    }
+
+    /// Wi‑Fi SSID 隐私打码辅助（如 "HomeWiFi_5G" -> "Ho•••5G"）
+    static func maskSSID(_ ssid: String, masked: Bool) -> String {
+        guard masked else { return ssid }
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "—", trimmed != "Wi-Fi", trimmed != "Wi‑Fi", !trimmed.contains("未连接") else {
+            return ssid
+        }
+        if trimmed.count <= 2 { return "•••" }
+        return "\(trimmed.prefix(1))•••\(trimmed.suffix(1))"
     }
 
     static func mbps(_ bytesPerSec: Double) -> String {
@@ -150,6 +297,7 @@ enum Fmt {
     static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
@@ -157,6 +305,7 @@ enum Fmt {
     static let monthKeyFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "yyyy-MM"
         return f
     }()
@@ -164,6 +313,7 @@ enum Fmt {
     static let shortDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "M月d日"
         return f
     }()
@@ -171,6 +321,7 @@ enum Fmt {
     static let fullDateTimeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "yyyy年M月d日 HH:mm"
         return f
     }()
@@ -178,6 +329,7 @@ enum Fmt {
     static let timeHMFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "HH:mm"
         return f
     }()
@@ -185,6 +337,7 @@ enum Fmt {
     static let timeHMSFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "HH:mm:ss"
         return f
     }()
@@ -192,6 +345,7 @@ enum Fmt {
     static let monthDayHMFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "M月d日 HH:mm"
         return f
     }()
@@ -199,6 +353,7 @@ enum Fmt {
     static let shortStartTimeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "MM-dd HH:mm"
         return f
     }()
@@ -207,7 +362,7 @@ enum Fmt {
     static func compactRecentTime(_ timestamp: Int, now: Date = Date()) -> String {
         guard timestamp > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-        let cal = Calendar.current
+        let cal = Calendar.autoupdatingCurrent
         if cal.isDateInToday(date) {
             return "今天 \(timeHMFormatter.string(from: date))"
         } else if cal.isDateInYesterday(date) {
@@ -238,26 +393,51 @@ enum TimeBucket {
         return (t / 60) * 60
     }
 
-    static func startOfHour(_ date: Date = Date()) -> Int {
-        let cal = Calendar.current
-        let comps = cal.dateComponents([.year, .month, .day, .hour], from: date)
-        return Int((cal.date(from: comps) ?? date).timeIntervalSince1970)
+    /// 基于绝对纪元小时或半小时时区边界精确取整（避免夏令时秋季回拨日两个 01:xx 小时坍缩进同一小时键）
+    static func startOfHour(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int {
+        let ts = Int(date.timeIntervalSince1970)
+        let tzOffset = calendar.timeZone.secondsFromGMT(for: date)
+        let subHourRemainder = ((tzOffset % 3600) + 3600) % 3600
+        let shifted = ts - subHourRemainder
+        let floored = shifted >= 0 ? (shifted / 3600) * 3600 : ((shifted - 3599) / 3600) * 3600
+        return floored + subHourRemainder
     }
 
-    static func startOfDay(_ date: Date = Date()) -> Int {
-        Int(Calendar.current.startOfDay(for: date).timeIntervalSince1970)
+    static func startOfDay(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int {
+        Int(calendar.startOfDay(for: date).timeIntervalSince1970)
     }
 
-    static func endOfDay(_ date: Date = Date()) -> Int {
-        let start = Calendar.current.startOfDay(for: date)
-        let next = Calendar.current.date(byAdding: .day, value: 1, to: start) ?? date
+    static func endOfDay(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int {
+        let start = calendar.startOfDay(for: date)
+        let next = calendar.date(byAdding: .day, value: 1, to: start) ?? date.addingTimeInterval(86400)
         return Int(next.timeIntervalSince1970)
     }
 
+    /// 枚举当日全部真实物理小时桶（平日在 24 个，夏令时春进 23 个、秋退 25 个且重复小时自动标注 `01:00+`）
+    static func hoursInDay(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> [(hourTs: Int, label: String)] {
+        let dayStart = startOfDay(date, calendar: calendar)
+        let dayEnd = endOfDay(date, calendar: calendar)
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = calendar.timeZone
+        fmt.dateFormat = "HH:mm"
+
+        var seenLabels = Set<String>()
+        var out: [(Int, String)] = []
+        var cur = dayStart
+        while cur < dayEnd {
+            let rawLabel = fmt.string(from: Date(timeIntervalSince1970: TimeInterval(cur)))
+            let finalLabel = seenLabels.insert(rawLabel).inserted ? rawLabel : "\(rawLabel)+"
+            out.append((cur, finalLabel))
+            cur += 3600
+        }
+        return out
+    }
+
     /// 计算当前计费周期起止时间（支持 1...31 日，自动兼容平闰年 2 月 28/29 日及大小月月末对齐）
-    static func billingCycleRange(now: Date = Date(), startDay: Int) -> (start: Date, end: Date) {
+    static func billingCycleRange(now: Date = Date(), startDay: Int, calendar: Calendar = .autoupdatingCurrent) -> (start: Date, end: Date) {
         let requestedDay = min(max(startDay, 1), 31)
-        let cal = Calendar.autoupdatingCurrent
+        let cal = calendar
         let nowComps = cal.dateComponents([.year, .month, .day], from: now)
         let curDay = nowComps.day ?? 1
 
@@ -285,8 +465,8 @@ enum TimeBucket {
         return (cycleStart, cycleEnd)
     }
 
-    static func startOfMonth(_ date: Date = Date()) -> (start: Date, end: Date) {
-        let cal = Calendar.current
+    static func startOfMonth(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> (start: Date, end: Date) {
+        let cal = calendar
         let comps = cal.dateComponents([.year, .month], from: date)
         let start = cal.date(from: comps) ?? cal.startOfDay(for: date)
         let end = cal.date(byAdding: .month, value: 1, to: start) ?? date

@@ -7,6 +7,11 @@ struct DashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isToolbarSearchFocused: Bool
     @Namespace private var sidebarSelectionNS
+    @State private var isWindowFullScreen: Bool = false
+
+    private var activeSearchBinding: Binding<String> {
+        appState.selectedDashboardSection == .toolbox ? $appState.toolboxSearchText : $appState.sharedSearchText
+    }
 
     private var supportsLocationFilter: Bool {
         switch appState.selectedDashboardSection {
@@ -37,11 +42,10 @@ struct DashboardView: View {
 
     private func badgeCount(for section: DashboardSection) -> Int {
         switch section {
-        case .overview: return 0
-        case .connections: return appState.activeConnectionsCount
+        case .overview, .connections: return 0
         case .apps: return appState.allTodayRealApps.count
         case .destinations: return appState.todayDestinationsCount
-        case .events: return appState.todayEventsCount + (appState.ongoingEvent != nil ? 1 : 0)
+        case .events: return appState.effectiveTodayEventsCount
         case .aiGuard: return appState.aiGuard.badgeAlertCount
         case .networkControl: return appState.networkControl.deadProxyAlert != nil ? 1 : 0
         case .history, .ipAudit, .toolbox, .report, .settings: return 0
@@ -116,8 +120,28 @@ struct DashboardView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+                .overlay(alignment: .bottom) {
+                    if let toast = appState.dashboardToastMessage {
+                        dashboardToastHUD(toast)
+                            .padding(.bottom, 18)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .animation(DS.Motion.snappySpring, value: appState.dashboardToastMessage)
             }
-            .ignoresSafeArea(.container, edges: .top)
+            .ignoresSafeArea(.container, edges: isWindowFullScreen ? [] : .top)
+        }
+        .onAppear {
+            if let win = NSApp.keyWindow ?? NSApp.mainWindow {
+                isWindowFullScreen = win.styleMask.contains(.fullScreen)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
+            isWindowFullScreen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+            isWindowFullScreen = false
         }
         .onChange(of: appState.searchFocusTrigger) { _, _ in
             if !supportsSearchField {
@@ -140,9 +164,9 @@ struct DashboardView: View {
 
     private var sidebarPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 顶栏红黄绿按钮区 + 品牌头部均支持拖拽移动与双击缩放窗口
+            // 顶栏红黄绿按钮区 + 品牌头部均支持拖拽移动与双击缩放窗口（原生全屏时自动收窄顶栏占位）
             VStack(alignment: .leading, spacing: 0) {
-                Spacer().frame(height: DS.Space.xl + DS.Space.xxs)
+                Spacer().frame(height: isWindowFullScreen ? DS.Space.sm : (DS.Space.xl + DS.Space.xxs))
 
                 HStack(spacing: 9) {
                     ZStack {
@@ -189,10 +213,7 @@ struct DashboardView: View {
                 }
                 .padding(.horizontal, DS.Space.sm)
                 .padding(.bottom, DS.Space.sm)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                WindowTitlebarInteractionArea.performSystemDoubleClickAction()
+                .allowsHitTesting(false)
             }
             .background(WindowTitlebarInteractionArea())
 
@@ -233,10 +254,18 @@ struct DashboardView: View {
                     .frame(width: 6.5, height: 6.5)
                 VStack(alignment: .leading, spacing: 1) {
                     let sidebarLocTitle: String = {
+                        let raw: String
                         if let act = appState.activeLocation, !act.isInternalGapBucket {
-                            return act.canonicalDisplayName
+                            raw = act.canonicalDisplayName
+                        } else {
+                            raw = appState.networkSummary.networkTitle
                         }
-                        return appState.networkSummary.networkTitle
+                        if appState.settings.maskPublicIPs,
+                           !appState.networkSummary.ssid.isEmpty,
+                           raw == appState.networkSummary.ssid {
+                            return Fmt.maskSSID(raw, masked: true)
+                        }
+                        return raw
                     }()
                     Text(verbatim: sidebarLocTitle)
                         .font(.system(size: 11, weight: .medium))
@@ -261,17 +290,28 @@ struct DashboardView: View {
         }
     }
 
+    @ViewBuilder
     private func sidebarRow(_ section: DashboardSection) -> some View {
-        SidebarRowButton(
-            section: section,
-            isSelected: appState.selectedDashboardSection == section,
-            count: badgeCount(for: section),
-            isOngoingEventBadge: (section == .events && appState.ongoingEvent != nil)
-                || (section == .networkControl && appState.networkControl.deadProxyAlert != nil)
-                || (section == .aiGuard && appState.aiGuard.badgeAlertCount > 0),
-            selectionNamespace: sidebarSelectionNS
-        ) {
-            appState.selectedDashboardSection = section
+        if section == .connections {
+            SidebarLiveConnectionsRow(
+                live: appState.live,
+                isSelected: appState.selectedDashboardSection == .connections,
+                selectionNamespace: sidebarSelectionNS
+            ) {
+                appState.selectedDashboardSection = .connections
+            }
+        } else {
+            SidebarRowButton(
+                section: section,
+                isSelected: appState.selectedDashboardSection == section,
+                count: badgeCount(for: section),
+                isOngoingEventBadge: (section == .events && appState.ongoingEvent != nil)
+                    || (section == .networkControl && appState.networkControl.deadProxyAlert != nil)
+                    || (section == .aiGuard && appState.aiGuard.badgeAlertCount > 0),
+                selectionNamespace: sidebarSelectionNS
+            ) {
+                appState.selectedDashboardSection = section
+            }
         }
     }
 
@@ -290,17 +330,10 @@ struct DashboardView: View {
             }
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(2)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                WindowTitlebarInteractionArea.performSystemDoubleClickAction()
-            }
+            .allowsHitTesting(false)
 
-            Color.clear
-                .frame(minWidth: DS.Space.xs, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    WindowTitlebarInteractionArea.performSystemDoubleClickAction()
-                }
+            WindowTitlebarInteractionArea()
+                .frame(minWidth: DS.Space.xs, maxWidth: .infinity, maxHeight: .infinity)
 
             // 1. A7 网络环境切换器（自动隐藏内部补算桶并合并同名拆分网络）
             if supportsLocationFilter {
@@ -384,6 +417,8 @@ struct DashboardView: View {
                     )
                 }
                 .menuStyle(.borderlessButton)
+                .buttonStyle(.plain)
+                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
             }
 
@@ -422,25 +457,34 @@ struct DashboardView: View {
                     )
                 }
                 .menuStyle(.borderlessButton)
+                .buttonStyle(.plain)
+                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            // 3. 搜索框（仅支持筛选页面显示输入框）+ ⌘K 快捷面板入口
+            // 3. 搜索框（仅支持筛选页面显示输入框，工具箱使用独立筛选状态避免污染其他页）+ ⌘K 快捷面板入口
             if supportsSearchField {
+                let searchPrompt = appState.selectedDashboardSection == .toolbox ? "筛选工具箱结果…" : "筛选当前列表…"
                 HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
 
-                    TextField("筛选当前列表…", text: $appState.sharedSearchText)
+                    TextField(searchPrompt, text: activeSearchBinding)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
                         .focused($isToolbarSearchFocused)
                         .frame(minWidth: 88, idealWidth: 122, maxWidth: 156)
+                        .onExitCommand {
+                            if !activeSearchBinding.wrappedValue.isEmpty {
+                                activeSearchBinding.wrappedValue = ""
+                            }
+                            isToolbarSearchFocused = false
+                        }
 
-                    if !appState.sharedSearchText.isEmpty {
+                    if !activeSearchBinding.wrappedValue.isEmpty {
                         Button {
-                            appState.sharedSearchText = ""
+                            activeSearchBinding.wrappedValue = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 11))
@@ -448,7 +492,9 @@ struct DashboardView: View {
                                 .frame(width: 13, height: 13)
                         }
                         .buttonStyle(.plain)
+                        .dsPointingHand()
                         .fixedSize()
+                        .accessibilityLabel("清除筛选关键词")
                     }
 
                     Button {
@@ -463,6 +509,7 @@ struct DashboardView: View {
                             .fixedSize()
                     }
                     .buttonStyle(.plain)
+                    .dsPointingHand()
                     .fixedSize()
                     .dsTooltip("快捷跳转与动作面板 (⌘K)", id: "dash_cmd_k", preferredEdge: .bottom)
                 }
@@ -505,6 +552,7 @@ struct DashboardView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
                 .dsTooltip("打开全局搜索与快捷命令面板 (⌘K)", id: "dash_cmd_k_btn", preferredEdge: .bottom)
             }
@@ -535,6 +583,7 @@ struct DashboardView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
             }
         }
@@ -554,6 +603,32 @@ struct DashboardView: View {
                 WindowTitlebarInteractionArea()
             }
         )
+    }
+
+    private func dashboardToastHUD(_ message: String) -> some View {
+        let isWarn = message.contains("失败") || message.contains("无法") || message.contains("错误")
+        return HStack(spacing: 6.5) {
+            Image(systemName: isWarn ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(isWarn ? DS.Colors.statusAnomaly : DS.Colors.statusNormal)
+            Text(verbatim: message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7.5)
+        .background(
+            Capsule()
+                .fill(DS.Colors.cardHoverSurface(colorScheme))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(DS.Colors.cardBorderGradient(colorScheme, hovered: true), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.12), radius: 10, x: 0, y: 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(message)
     }
 
     private func syncWindowWidth(toolbarWidth: CGFloat) {
@@ -624,6 +699,24 @@ private struct SidebarLiveRatePod: View {
     }
 }
 
+private struct SidebarLiveConnectionsRow: View {
+    @ObservedObject var live: LiveRateState
+    let isSelected: Bool
+    let selectionNamespace: Namespace.ID
+    let action: () -> Void
+
+    var body: some View {
+        SidebarRowButton(
+            section: .connections,
+            isSelected: isSelected,
+            count: live.activeConnectionsCount,
+            isOngoingEventBadge: false,
+            selectionNamespace: selectionNamespace,
+            action: action
+        )
+    }
+}
+
 private struct SidebarRowButton: View {
     let section: DashboardSection
     let isSelected: Bool
@@ -689,14 +782,22 @@ private struct SidebarRowButton: View {
                 }
             }
             .animation(DS.Motion.shouldReduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.86), value: isSelected)
+            .animation(DS.Motion.hoverMicro, value: isHovered)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
         .onHover { hovering in
             if isHovered != hovering {
                 isHovered = hovering
             }
         }
+        .dsTooltip(
+            section.shortcutKey.map { "\(section.rawValue) (⌘\(String($0).uppercased()))" } ?? section.rawValue,
+            id: "sidebar_row_\(section.id)",
+            preferredEdge: .bottom
+        )
+        .accessibilityLabel(count > 0 ? "\(section.rawValue)，\(count) 项" : section.rawValue)
     }
 }
 
@@ -736,7 +837,7 @@ struct WindowTitlebarInteractionArea: NSViewRepresentable {
                 }
                 return
             }
-            super.mouseDown(with: event)
+            self.window?.performDrag(with: event)
         }
     }
 }

@@ -25,6 +25,8 @@ final class InterfaceHoverCoordinator: ObservableObject {
     @Published private(set) var activeTarget: PopoverFlyoutTarget? = nil
     @Published fileprivate(set) var arrowEdge: HorizontalEdge = .trailing
     @Published fileprivate(set) var arrowMidY: CGFloat = 44
+    @Published fileprivate(set) var maxAllowedHeight: CGFloat = 560
+    @Published fileprivate(set) var isScrollClamped: Bool = false
 
     var onFlyoutStateChanged: (() -> Void)?
     var onDismissPopoverRequested: (() -> Void)?
@@ -33,6 +35,18 @@ final class InterfaceHoverCoordinator: ObservableObject {
     private var hoveringTriggerAnchor: PopoverHoverAnchor? = nil
     private var isHoveringSidePanel: Bool = false
     private var pendingTask: Task<Void, Never>? = nil
+
+    func toggleTrigger(anchor: PopoverHoverAnchor, target: PopoverFlyoutTarget) {
+        pendingTask?.cancel()
+        pendingTask = nil
+        if activeAnchor == anchor && activeTarget == target {
+            dismissImmediately()
+        } else {
+            activeAnchor = anchor
+            activeTarget = target
+            onFlyoutStateChanged?()
+        }
+    }
 
     func recordAnchorMidY(_ midY: CGFloat, for anchor: PopoverHoverAnchor) {
         guard midY > 0 else { return }
@@ -93,6 +107,7 @@ final class InterfaceHoverCoordinator: ObservableObject {
         pendingTask = nil
         hoveringTriggerAnchor = nil
         isHoveringSidePanel = false
+        isScrollClamped = false
         if activeAnchor != nil || activeTarget != nil {
             activeAnchor = nil
             activeTarget = nil
@@ -106,6 +121,7 @@ final class InterfaceHoverCoordinator: ObservableObject {
             try? await Task.sleep(nanoseconds: delayNs)
             guard let self, !Task.isCancelled else { return }
             if self.hoveringTriggerAnchor == nil && !self.isHoveringSidePanel {
+                self.isScrollClamped = false
                 if self.activeAnchor != nil || self.activeTarget != nil {
                     self.activeAnchor = nil
                     self.activeTarget = nil
@@ -207,10 +223,18 @@ final class InterfaceDetailPanelController {
     private weak var attachedContentView: NSView?
     private var diagCancellable: AnyCancellable?
     private var speedCancellable: AnyCancellable?
+    private var lastFittedHeight: CGFloat = 0
+    private var lastAnchorY: CGFloat = 0
+    private var lastTarget: PopoverFlyoutTarget? = nil
+    private var lastSpeedRunning: Bool = false
+    private var lastSpeedHasResult: Bool = false
+    private var lastSpeedHasError: Bool = false
 
     fileprivate static let bodyWidth: CGFloat = 264
     fileprivate static let arrowWidth: CGFloat = 6.5
-    fileprivate static var totalPanelWidth: CGFloat { bodyWidth + arrowWidth }
+    static var totalPanelWidth: CGFloat { bodyWidth + arrowWidth }
+    var currentPanelFrame: NSRect? { panel?.frame }
+    var currentHostingView: NSView? { hostingView }
 
     init(appState: AppState, coordinator: InterfaceHoverCoordinator) {
         self.appState = appState
@@ -223,7 +247,20 @@ final class InterfaceDetailPanelController {
         }
         self.speedCancellable = appState.speedTest.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
-                self?.repositionIfVisible()
+                guard let self else { return }
+                let st = self.appState.speedTest
+                let running = st.isRunning
+                let hasRes = st.latestResult != nil
+                let hasErr = st.errorMessage != nil
+                guard running != self.lastSpeedRunning
+                    || hasRes != self.lastSpeedHasResult
+                    || hasErr != self.lastSpeedHasError else {
+                    return
+                }
+                self.lastSpeedRunning = running
+                self.lastSpeedHasResult = hasRes
+                self.lastSpeedHasError = hasErr
+                self.repositionIfVisible()
             }
         }
     }
@@ -242,7 +279,7 @@ final class InterfaceDetailPanelController {
         hostingView?.appearance = popoverWindow.effectiveAppearance
         attachedContentView = vc.view
 
-        layoutAndPosition(panel: targetPanel, contentView: vc.view, popoverWindow: popoverWindow)
+        layoutAndPosition(panel: targetPanel, contentView: vc.view, popoverWindow: popoverWindow, force: true)
         DispatchQueue.main.async { [weak self] in
             self?.repositionIfVisible()
         }
@@ -256,11 +293,16 @@ final class InterfaceDetailPanelController {
         }
 
         if !targetPanel.isVisible {
-            targetPanel.alphaValue = 0
-            targetPanel.orderFront(nil)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.13
-                targetPanel.animator().alphaValue = 1
+            if DS.Motion.shouldReduceMotion {
+                targetPanel.alphaValue = 1
+                targetPanel.orderFront(nil)
+            } else {
+                targetPanel.alphaValue = 0
+                targetPanel.orderFront(nil)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.13
+                    targetPanel.animator().alphaValue = 1
+                }
             }
         }
     }
@@ -270,7 +312,7 @@ final class InterfaceDetailPanelController {
               let panel, panel.isVisible,
               let parent = attachedParentWindow, parent.isVisible,
               let contentView = attachedContentView else { return }
-        layoutAndPosition(panel: panel, contentView: contentView, popoverWindow: parent)
+        layoutAndPosition(panel: panel, contentView: contentView, popoverWindow: parent, force: false)
     }
 
     func hide() {
@@ -280,6 +322,7 @@ final class InterfaceDetailPanelController {
             attachedParentWindow = nil
         }
         attachedContentView = nil
+        lastTarget = nil
         if panel.isVisible {
             panel.orderOut(nil)
         }
@@ -307,7 +350,8 @@ final class InterfaceDetailPanelController {
             PopoverSideFlyoutView(appState: appState, coordinator: coordinator)
         )
         let hv = NSHostingView(rootView: root)
-        hv.frame = NSRect(x: 0, y: 0, width: w, height: 300)
+        hv.sizingOptions = [.intrinsicContentSize]
+        hv.frame = NSRect(x: 0, y: 0, width: w, height: 260)
         p.contentView = hv
 
         self.hostingView = hv
@@ -315,11 +359,8 @@ final class InterfaceDetailPanelController {
         return p
     }
 
-    private func layoutAndPosition(panel: NSPanel, contentView: NSView, popoverWindow: NSWindow) {
+    private func layoutAndPosition(panel: NSPanel, contentView: NSView, popoverWindow: NSWindow, force: Bool = false) {
         guard let hv = hostingView else { return }
-        hv.invalidateIntrinsicContentSize()
-        hv.layoutSubtreeIfNeeded()
-        let fitting = hv.fittingSize
 
         // 计算主弹窗真实可见内容区在屏幕坐标系中的精确矩形（剥离 NSPopoverWindow 约 13pt 透明阴影外框，彻底消除割裂感间距）
         let boundsInWin = contentView.convert(contentView.bounds, to: nil)
@@ -327,8 +368,54 @@ final class InterfaceDetailPanelController {
         let screenFrame = popoverWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         let totalW = Self.totalPanelWidth
-        let maxAllowedH = max(220, min(visiblePopRect.height + 40, screenFrame.height - 20))
-        let targetH = min(maxAllowedH, max(136, ceil(fitting.height)))
+        let maxAllowedH = max(220, min(visiblePopRect.height, screenFrame.height - 24))
+
+        // 计算当前触发行在屏幕坐标系中的精确垂直中心 Y
+        let anchor = coordinator.activeAnchor ?? .wifiRow
+        let fallbackLocalY: CGFloat = {
+            switch anchor {
+            case .headerNetwork: return 20
+            case .insightStrip: return 65
+            case .wifiRow: return 290
+            case .ethernetRow: return 312
+            case .pingRow: return 395
+            }
+        }()
+        let localMidY = coordinator.localMidY(for: anchor) ?? fallbackLocalY
+        let anchorScreenY = visiblePopRect.maxY - localMidY
+
+        // 测量内容真实固有高度（若上一状态启用了滚动限高，先还原以测得纯内容真实高度，彻底杜绝 ViewThatFits 把 maxAllowedHeight 当作最小高度撑出大片空白）
+        if coordinator.isScrollClamped {
+            coordinator.isScrollClamped = false
+        }
+        hv.invalidateIntrinsicContentSize()
+        hv.layoutSubtreeIfNeeded()
+        let fitting = hv.fittingSize
+
+        let naturalH = ceil(fitting.height)
+        let needsScroll = naturalH > (maxAllowedH + 1.0)
+        let targetH = needsScroll ? maxAllowedH : max(116, naturalH)
+
+        if abs(coordinator.maxAllowedHeight - maxAllowedH) > 1.0 {
+            coordinator.maxAllowedHeight = maxAllowedH
+        }
+        if coordinator.isScrollClamped != needsScroll {
+            coordinator.isScrollClamped = needsScroll
+            hv.invalidateIntrinsicContentSize()
+            hv.layoutSubtreeIfNeeded()
+        }
+
+        if !force,
+           panel.isVisible,
+           coordinator.activeTarget == lastTarget,
+           abs(targetH - lastFittedHeight) <= 0.5,
+           abs(anchorScreenY - lastAnchorY) <= 0.5 {
+            return
+        }
+        lastTarget = coordinator.activeTarget
+        lastFittedHeight = targetH
+        lastAnchorY = anchorScreenY
+
         let targetSize = NSSize(width: totalW, height: targetH)
 
         // 箭头尖端距主弹窗可见边缘仅留 2pt 微缝；若左右均空间局促，优先选择空余更大的一侧以防覆盖主弹窗悬停行
@@ -341,37 +428,29 @@ final class InterfaceDetailPanelController {
             : min(screenFrame.maxX - totalW - 6, visiblePopRect.maxX + tipGap)
         let desiredArrowEdge: HorizontalEdge = placeOnLeft ? .trailing : .leading
 
-        // 计算当前触发行在屏幕坐标系中的精确垂直中心 Y
-        let anchor = coordinator.activeAnchor ?? .wifiRow
-        let fallbackLocalY: CGFloat = {
-            switch anchor {
-            case .headerNetwork: return 24
-            case .insightStrip: return 65
-            case .wifiRow: return 290
-            case .ethernetRow: return 312
-            case .pingRow: return 395
-            }
-        }()
-        let localMidY = coordinator.localMidY(for: anchor) ?? fallbackLocalY
-        let anchorScreenY = visiblePopRect.maxY - localMidY
-
-        // 垂直对齐策略：顶部触发项与主弹窗顶对齐，中部触发项围绕悬停行就近对齐，且严格钳制在主弹窗上下界内不悬空超出
+        // 垂直对齐策略：顶部触发项与主弹窗顶对齐，中部触发项围绕悬停行就近居中，且保证指向箭头始终落在面板圆角安全区内
+        let arrowSafeInset: CGFloat = 22.0
         let preferredOriginY: CGFloat = {
             switch anchor {
-            case .headerNetwork, .insightStrip:
+            case .headerNetwork:
                 return visiblePopRect.maxY - targetH
+            case .insightStrip:
+                return min(visiblePopRect.maxY - targetH, anchorScreenY + 34 - targetH)
             case .wifiRow, .ethernetRow, .pingRow:
-                return anchorScreenY - targetH * 0.52
+                return anchorScreenY - targetH * 0.5
             }
         }()
 
-        let minOriginY = max(screenFrame.minY + 8, min(visiblePopRect.minY, anchorScreenY - targetH + 28))
-        let maxOriginY = min(visiblePopRect.maxY - targetH, anchorScreenY - 28)
+        let arrowMinOriginY = anchorScreenY + arrowSafeInset - targetH
+        let arrowMaxOriginY = anchorScreenY - arrowSafeInset
+        let minOriginY = max(screenFrame.minY + 8, max(visiblePopRect.minY, arrowMinOriginY))
+        let maxOriginY = min(screenFrame.maxY - targetH - 8, min(visiblePopRect.maxY - targetH + 4, arrowMaxOriginY))
         let finalY: CGFloat
         if minOriginY <= maxOriginY {
             finalY = min(max(preferredOriginY, minOriginY), maxOriginY)
         } else {
-            finalY = max(screenFrame.minY + 8, min(visiblePopRect.maxY - targetH, preferredOriginY))
+            let clampedArrowY = min(max(preferredOriginY, arrowMinOriginY), arrowMaxOriginY)
+            finalY = min(max(clampedArrowY, screenFrame.minY + 8), screenFrame.maxY - targetH - 8)
         }
 
         // 反算指向箭头在侧边面板顶向下 SwiftUI 坐标系中的精确 Y
@@ -386,9 +465,10 @@ final class InterfaceDetailPanelController {
         }
 
         let newFrame = NSRect(origin: NSPoint(x: round(finalX), y: round(finalY)), size: targetSize)
-        if panel.frame != newFrame {
+        if panel.frame != newFrame || hv.frame.size != targetSize {
             panel.setFrame(newFrame, display: true)
             hv.frame = NSRect(origin: .zero, size: targetSize)
+            hv.layoutSubtreeIfNeeded()
         }
     }
 }
@@ -400,6 +480,7 @@ struct PopoverSideFlyoutView: View {
     @ObservedObject var coordinator: InterfaceHoverCoordinator
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dsBandwidthUnit) private var dsBandwidthUnit
     @State private var copiedTag: String? = nil
     @State private var copyResetTask: Task<Void, Never>? = nil
 
@@ -435,7 +516,7 @@ struct PopoverSideFlyoutView: View {
             arrowHeight: 13
         )
 
-        Group {
+        let innerBody = Group {
             switch activeTarget {
             case .insight:
                 insightDetailBody
@@ -445,33 +526,53 @@ struct PopoverSideFlyoutView: View {
                 linkHealthAndSpeedTestBody
             }
         }
-        .padding(8.5)
-        .padding(.leading, arrowEdge == .leading ? aw : 0)
-        .padding(.trailing, arrowEdge == .trailing ? aw : 0)
-        .frame(width: InterfaceDetailPanelController.totalPanelWidth)
-        .fixedSize(horizontal: false, vertical: true)
-        .background {
-            ZStack {
-                DSVisualEffectView(
-                    material: .popover,
-                    blendingMode: .behindWindow,
-                    state: .active
-                )
-                Rectangle()
-                    .fill(.ultraThinMaterial)
+
+        let paddedInnerBody = innerBody
+            .padding(8.5)
+            .padding(.leading, arrowEdge == .leading ? aw : 0)
+            .padding(.trailing, arrowEdge == .trailing ? aw : 0)
+            .frame(width: InterfaceDetailPanelController.totalPanelWidth, alignment: .topLeading)
+            .fixedSize(horizontal: false, vertical: true)
+
+        DSInstantTooltipHost(coordinateSpaceName: "flyoutTooltipSpace") {
+            Group {
+                if coordinator.isScrollClamped {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        paddedInnerBody
+                    }
+                    .frame(
+                        width: InterfaceDetailPanelController.totalPanelWidth,
+                        height: max(220, coordinator.maxAllowedHeight),
+                        alignment: .top
+                    )
+                } else {
+                    paddedInnerBody
+                }
             }
-            .clipShape(callout)
-        }
-        .overlay(
-            callout
-                .stroke(rimBorderColor, lineWidth: 1)
-        )
-        .onHover { hovering in
-            coordinator.setSidePanelHover(hovering)
-        }
-        .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+            .frame(width: InterfaceDetailPanelController.totalPanelWidth, alignment: .top)
+            .background {
+                ZStack {
+                    DSVisualEffectView(
+                        material: .popover,
+                        blendingMode: .behindWindow,
+                        state: .active
+                    )
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                }
+                .clipShape(callout)
+            }
+            .overlay(
+                callout
+                    .stroke(rimBorderColor, lineWidth: 1)
+            )
+            .onHover { hovering in
+                coordinator.setSidePanelHover(hovering)
+            }
+            .onDisappear {
+                copyResetTask?.cancel()
+                copyResetTask = nil
+            }
         }
         .environment(\.dsPalette, appState.settings.accentPalette)
         .environment(\.dsBandwidthUnit, appState.settings.bandwidthUnit)
@@ -503,6 +604,7 @@ struct PopoverSideFlyoutView: View {
                                 .foregroundStyle(DS.Colors.download)
                         }
                         .buttonStyle(.plain)
+                        .dsPointingHand()
                     }
 
                     Text(verbatim: insight.headline)
@@ -562,6 +664,7 @@ struct PopoverSideFlyoutView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
             }
 
             // 3. 逐项评估规则明细组
@@ -616,6 +719,7 @@ struct PopoverSideFlyoutView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .dsPointingHand()
         }
     }
 
@@ -662,6 +766,9 @@ struct PopoverSideFlyoutView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .dsPointingHand()
+                        .accessibilityLabel("刷新网络质量诊断")
+                        .dsTooltip("重新检测链路健康度", id: "flyout_refresh_health", preferredEdge: .bottom)
                     }
 
                     Text(verbatim: h.summaryLabel)
@@ -735,6 +842,7 @@ struct PopoverSideFlyoutView: View {
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
                             .background(DS.Colors.statusAnomaly.opacity(0.14), in: Capsule())
+                            .dsPointingHand()
                         } else {
                             Button {
                                 st.startTest(preferredPhysicalBSD: primaryBSD)
@@ -748,9 +856,10 @@ struct PopoverSideFlyoutView: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 7.5)
                                 .padding(.vertical, 2.5)
-                                .background(DS.Colors.download, in: Capsule())
+                                .background(DS.Colors.downloadGradient, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .dsPointingHand()
                         }
                     }
 
@@ -761,20 +870,22 @@ struct PopoverSideFlyoutView: View {
                         Text(verbatim: primaryBSD.isEmpty ? "正在测试带宽与负载延迟…" : "正在通过 \(primaryBSD) 测试真实带宽…")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
+                    } else if let err = st.errorMessage {
+                        Text(verbatim: err)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(DS.Colors.statusNotice)
+                            .lineLimit(2)
                     } else if let res = st.latestResult {
+                        let dlFmt = Fmt.primaryAndSecondaryRate(res.downloadBytesPerSec, unit: dsBandwidthUnit)
+                        let ulFmt = Fmt.primaryAndSecondaryRate(res.uploadBytesPerSec, unit: dsBandwidthUnit)
                         HStack(spacing: 8) {
-                            miniStatPill(title: "下载带宽", value: String(format: "%.0f Mbps", res.downloadMbps), tint: DS.Colors.download)
-                            miniStatPill(title: "上传带宽", value: String(format: "%.0f Mbps", res.uploadMbps), tint: DS.Colors.upload)
+                            miniStatPill(title: "下载带宽", value: dlFmt.primary, tint: DS.Colors.download)
+                            miniStatPill(title: "上传带宽", value: ulFmt.primary, tint: DS.Colors.upload)
                             miniStatPill(title: "负载响应", value: "\(res.responsivenessRPM) RPM", tint: res.level.color)
                         }
                         Text(verbatim: "\(res.bufferbloatGrade) — \(res.adviceText)")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    } else if let err = st.errorMessage {
-                        Text(verbatim: err)
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(DS.Colors.statusNotice)
                             .lineLimit(2)
                     } else {
                         Text("测试当前网络的上下行带宽与满载延迟表现")
@@ -809,18 +920,20 @@ struct PopoverSideFlyoutView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .dsPointingHand()
         }
     }
 
     private func hopStatusRow(_ hop: LinkHopMetric) -> some View {
-        HStack(spacing: 6) {
+        let maskedDetail = Fmt.maskIP(hop.detail, masked: appState.settings.maskPublicIPs)
+        return HStack(spacing: 6) {
             DSStatusDot(level: hop.level, size: 6)
             Text(verbatim: hop.title)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            Text(verbatim: hop.detail)
+            Text(verbatim: maskedDetail)
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(hop.level == .normal ? .primary : hop.level.color)
@@ -838,7 +951,7 @@ struct PopoverSideFlyoutView: View {
             interfaceSectionGroup(d, masked: masked)
 
             if d.kind == .wifi {
-                wifiSectionGroup(d)
+                wifiSectionGroup(d, masked: masked)
             } else {
                 ethernetSectionGroup(d)
             }
@@ -893,6 +1006,9 @@ struct PopoverSideFlyoutView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .dsPointingHand()
+                    .accessibilityLabel(masked ? "显示完整地址" : "隐藏部分地址")
+                    .dsTooltip(masked ? "显示完整 IP 与 MAC 地址" : "隐藏部分 IP、MAC 与 Wi‑Fi 名称", id: "flyout_mask_btn", preferredEdge: .bottom)
                 }
 
                 kvCopyRow(
@@ -922,16 +1038,16 @@ struct PopoverSideFlyoutView: View {
 
     // MARK: - Wi-Fi 射频分组
 
-    private func wifiSectionGroup(_ d: NetworkInterfaceDetail) -> some View {
+    private func wifiSectionGroup(_ d: NetworkInterfaceDetail, masked: Bool) -> some View {
         let radio = d.wifiDetail ?? WiFiRadioDetail()
         let badgeLabel: String = {
             guard d.isConnected else {
                 return radio.powerOn ? "未连接" : "已关闭"
             }
-            if !radio.ssid.isEmpty { return radio.ssid }
+            if !radio.ssid.isEmpty { return Fmt.maskSSID(radio.ssid, masked: masked) }
             if appState.networkSummary.isWiFi,
                let locSSID = appState.activeLocation?.ssid, !locSSID.isEmpty {
-                return locSSID
+                return Fmt.maskSSID(locSSID, masked: masked)
             }
             return "已连接"
         }()
@@ -1101,7 +1217,7 @@ struct PopoverSideFlyoutView: View {
                         VStack(alignment: .trailing, spacing: 2) {
                             ForEach(Array(d.dnsServers.prefix(3).enumerated()), id: \.offset) { idx, dns in
                                 inlineCopyValueButton(
-                                    displayText: dns,
+                                    displayText: Fmt.maskIP(dns, masked: masked),
                                     rawValue: dns,
                                     tag: "v4_dns_\(idx)"
                                 )
@@ -1216,6 +1332,7 @@ struct PopoverSideFlyoutView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .dsPointingHand(canCopy)
     }
 
     private func inlineCopyValueButton(displayText: String, rawValue: String, tag: String) -> some View {
@@ -1235,6 +1352,7 @@ struct PopoverSideFlyoutView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .dsPointingHand(canCopy)
     }
 
     private func copyToClipboard(_ value: String, tag: String) {

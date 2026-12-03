@@ -195,6 +195,8 @@ enum InsightsEngine {
                     && !$0.displayName.contains("未归因")
                     && !$0.displayName.contains("代理自身")
                     && !prior7DaysKnownUploadApps.contains($0.displayName)
+                    && !prior7DaysKnownUploadApps.contains($0.process)
+                    && !$0.memberProcesses.contains(where: { prior7DaysKnownUploadApps.contains($0) })
             }
             if let firstNew = newUploaders.first {
                 elevate(.notice)
@@ -260,7 +262,7 @@ enum InsightsEngine {
 
         // 组装一句兼顾「下载 + 上传」的清晰总结
         let baseSentence = "今日互联网下载 \(Fmt.bytes(today.wanDown))、上传 \(Fmt.bytes(today.wanUp))，\(effectiveLevelWord)。"
-        let dominantAppPhrase = today.wanDown >= today.wanUp * 2 && !topDownPhrase.isEmpty ? topDownPhrase : topUpPhrase
+        let dominantAppPhrase = Double(today.wanDown) >= Double(today.wanUp) * 2.0 && !topDownPhrase.isEmpty ? topDownPhrase : topUpPhrase
         let tailPart = !idlePhrase.isEmpty ? idlePhrase : lanPhrase
         let headline = [baseSentence, dominantAppPhrase, tailPart]
             .filter { !$0.isEmpty }

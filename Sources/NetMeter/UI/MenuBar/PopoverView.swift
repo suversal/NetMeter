@@ -8,14 +8,13 @@ import SwiftUI
 /// + 常驻底部 iStat 快捷图标栏
 struct PopoverView: View {
     @ObservedObject var appState: AppState
-    @ObservedObject private var diagnostics: NetworkDiagnosticsService
     @ObservedObject private var networkControl: NetworkControlService
     @ObservedObject var hoverCoordinator: InterfaceHoverCoordinator
     var onDismissPopover: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showUnclassifiedPopover = false
-    @State private var hoveredRatePoint: RatePoint?
+    private let initialHoveredPoint: RatePoint?
     @State private var isInsightHovered: Bool
     @State private var insightHoverTask: Task<Void, Never>? = nil
     private enum ReconcileTopDirection: String, CaseIterable, Identifiable {
@@ -28,6 +27,9 @@ struct PopoverView: View {
     @State private var copyResetTask: Task<Void, Never>? = nil
     @State private var showAllIPsOverlay: Bool = false
     @State private var showTopCountPicker: Bool = false
+    @State private var confirmingQuitApp: Bool = false
+    @State private var quitConfirmResetTask: Task<Void, Never>? = nil
+    @State private var insightStripMaxY: CGFloat = 110
     @State private var lowerSectionTopY: CGFloat = 236
     @State private var topCountAnchorMaxY: CGFloat = 418
     @State private var reconcileTopDirection: ReconcileTopDirection = .upload
@@ -78,12 +80,21 @@ struct PopoverView: View {
         initialInsightHovered: Bool = false
     ) {
         self.appState = appState
-        self._diagnostics = ObservedObject(wrappedValue: appState.diagnostics)
         self._networkControl = ObservedObject(wrappedValue: appState.networkControl)
         _hoverCoordinator = ObservedObject(wrappedValue: hoverCoordinator ?? InterfaceHoverCoordinator())
         self.onDismissPopover = onDismissPopover
-        _hoveredRatePoint = State(initialValue: initialHoveredPoint)
+        self.initialHoveredPoint = initialHoveredPoint
         _isInsightHovered = State(initialValue: initialInsightHovered)
+    }
+
+    private func triggerCopiedFeedback(tag: String, durationNs: UInt64 = 1_200_000_000) {
+        copiedFieldTag = tag
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled else { return }
+            copiedFieldTag = nil
+        }
     }
 
     var body: some View {
@@ -109,7 +120,7 @@ struct PopoverView: View {
                 PopoverRealtimePanelView(
                     appState: appState,
                     live: appState.live,
-                    hoveredRatePoint: $hoveredRatePoint
+                    initialHoveredPoint: initialHoveredPoint
                 )
                 middleTabSwitcher
 
@@ -140,9 +151,7 @@ struct PopoverView: View {
             .overlay(alignment: .topLeading) {
                 if isInsightHovered {
                     GeometryReader { geo in
-                        let topOffset: CGFloat = appState.nettopAvailable
-                            ? (DS.Space.sm + 24 + 7 + 42 + 4)
-                            : (DS.Space.sm + 24 + 7 + 26 + 7 + 42 + 4)
+                        let topOffset: CGFloat = max(72, insightStripMaxY + 4)
                         let maxAvailableH = max(140, geo.size.height - topOffset - DS.Space.sm)
 
                         DSInsightPreviewOverlayCard(
@@ -170,15 +179,22 @@ struct PopoverView: View {
                                 .frame(width: geo.size.width, height: geo.size.height)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    withAnimation(.easeOut(duration: 0.12)) {
+                                    withAnimation(DS.Motion.hoverMicro) {
                                         showAllIPsOverlay = false
                                     }
                                 }
 
-                            allIPsFloatingCard(maxHeight: maxCardH)
-                                .frame(width: geo.size.width - DS.Space.sm * 2, height: maxCardH, alignment: .top)
-                                .padding(.horizontal, DS.Space.sm)
-                                .padding(.top, topOffset)
+                            PopoverAllIPsFloatingCardView(
+                                appState: appState,
+                                diagnostics: appState.diagnostics,
+                                maxHeight: maxCardH,
+                                showAllIPsOverlay: $showAllIPsOverlay,
+                                copiedFieldTag: $copiedFieldTag,
+                                onTriggerCopiedFeedback: { triggerCopiedFeedback(tag: $0) }
+                            )
+                            .frame(width: geo.size.width - DS.Space.sm * 2, height: maxCardH, alignment: .top)
+                            .padding(.horizontal, DS.Space.sm)
+                            .padding(.top, topOffset)
                         }
                     }
                     .zIndex(75)
@@ -194,7 +210,7 @@ struct PopoverView: View {
                                 .frame(width: geo.size.width, height: geo.size.height)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    withAnimation(.easeOut(duration: 0.12)) {
+                                    withAnimation(DS.Motion.hoverMicro) {
                                         showTopCountPicker = false
                                     }
                                 }
@@ -209,11 +225,33 @@ struct PopoverView: View {
                 }
             }
         }
+        .onExitCommand {
+            if showAllIPsOverlay {
+                withAnimation(DS.Motion.hoverMicro) {
+                    showAllIPsOverlay = false
+                }
+            } else if showTopCountPicker {
+                withAnimation(DS.Motion.hoverMicro) {
+                    showTopCountPicker = false
+                }
+            } else if confirmingQuitApp {
+                quitConfirmResetTask?.cancel()
+                quitConfirmResetTask = nil
+                withAnimation(DS.Motion.hoverMicro) {
+                    confirmingQuitApp = false
+                }
+            } else {
+                onDismissPopover()
+            }
+        }
         .onDisappear {
             insightHoverTask?.cancel()
             insightHoverTask = nil
             copyResetTask?.cancel()
             copyResetTask = nil
+            quitConfirmResetTask?.cancel()
+            quitConfirmResetTask = nil
+            confirmingQuitApp = false
             showAllIPsOverlay = false
             showTopCountPicker = false
             hoverCoordinator.dismissImmediately()
@@ -226,36 +264,56 @@ struct PopoverView: View {
 
     private var lightHeaderRow: some View {
         let isHeaderActive = (hoverCoordinator.activeAnchor == .headerNetwork)
+        let masked = appState.settings.maskPublicIPs
+        let rawTitle = appState.activeLocation?.name ?? appState.networkSummary.networkTitle
+        let displayTitle: String = {
+            guard masked else { return rawTitle }
+            let ssid = appState.networkSummary.ssid
+            if !ssid.isEmpty && rawTitle == ssid {
+                return Fmt.maskSSID(rawTitle, masked: true)
+            }
+            return Fmt.maskIP(rawTitle, masked: true)
+        }()
 
         return HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: appState.networkSummary.isWiFi ? "wifi" : "cable.connector.horizontal")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(appState.networkSummary.localIP == "—" ? Color.secondary : DS.Colors.download)
+            Button {
+                let primaryKind: HoveredInterfaceKind = appState.networkSummary.isWiFi
+                    ? .wifi
+                    : appState.diagnostics.primaryInterfaceKind
+                hoverCoordinator.toggleTrigger(anchor: .headerNetwork, target: .interface(primaryKind))
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: appState.networkSummary.isWiFi ? "wifi" : "cable.connector.horizontal")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(appState.networkSummary.localIP == "—" ? Color.secondary : DS.Colors.download)
 
-                Text(verbatim: appState.activeLocation?.name ?? appState.networkSummary.networkTitle)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
+                    Text(verbatim: displayTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
 
-                Text("·")
-                    .foregroundStyle(.tertiary)
+                    Text("·")
+                        .foregroundStyle(.tertiary)
 
-                Text(verbatim: Fmt.maskIP(appState.networkSummary.localIP, masked: appState.settings.maskPublicIPs))
-                    .font(DS.Typography.monoSmall)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    Text(verbatim: Fmt.maskIP(appState.networkSummary.localIP, masked: masked))
+                        .font(DS.Typography.monoSmall)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHeaderActive ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(isHeaderActive ? DS.Colors.download.opacity(0.70) : Color.clear, lineWidth: 1)
+                )
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHeaderActive ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(isHeaderActive ? DS.Colors.download.opacity(0.70) : Color.clear, lineWidth: 1)
-            )
+            .buttonStyle(.plain)
+            .dsPointingHand()
+            .accessibilityLabel("当前网络 \(displayTitle)，点击展开网络接口详情")
             .background(anchorGeometryTracker(.headerNetwork))
             .contentShape(Rectangle())
             .onHover { hovering in
@@ -346,7 +404,25 @@ struct PopoverView: View {
             )
         }
         .buttonStyle(.plain)
-        .background(anchorGeometryTracker(.insightStrip))
+        .dsPointingHand()
+        .background(
+            GeometryReader { geo in
+                let rect = geo.frame(in: .named("popoverTooltipSpace"))
+                Color.clear
+                    .onAppear {
+                        hoverCoordinator.recordAnchorMidY(rect.midY, for: .insightStrip)
+                        if rect.maxY > 0 { insightStripMaxY = rect.maxY }
+                    }
+                    .onChange(of: rect.midY) { _, newMid in
+                        hoverCoordinator.recordAnchorMidY(newMid, for: .insightStrip)
+                    }
+                    .onChange(of: rect.maxY) { _, newMax in
+                        if newMax > 0 && abs(insightStripMaxY - newMax) > 0.5 {
+                            insightStripMaxY = newMax
+                        }
+                    }
+            }
+        )
         .onHover { hovering in
             hoverCoordinator.setTriggerHover(anchor: .insightStrip, target: .insight, hovering: hovering)
         }
@@ -382,496 +458,20 @@ struct PopoverView: View {
 
     private func liveNetworkTabContent(metrics: LowerTabMetrics) -> some View {
         VStack(spacing: 6) {
-            networkInterfacesAndIPCard
-                .frame(height: networkCardFixedHeight)
+            PopoverNetworkAndIPCardView(
+                appState: appState,
+                diagnostics: appState.diagnostics,
+                hoverCoordinator: hoverCoordinator,
+                showAllIPsOverlay: $showAllIPsOverlay,
+                copiedFieldTag: $copiedFieldTag,
+                onTriggerCopiedFeedback: { triggerCopiedFeedback(tag: $0) }
+            )
+            .frame(height: networkCardFixedHeight)
 
             liveAndTodayProcessesCard(metrics: metrics)
                 .frame(height: metrics.tab1ProcessCardHeight)
         }
         .frame(height: metrics.lowerHeight, alignment: .top)
-    }
-
-    private var networkInterfacesAndIPCard: some View {
-        let hw = appState.diagnostics.hardwareStatus
-        let masked = appState.settings.maskPublicIPs
-        let pingMs = appState.diagnostics.latestPingMs
-        let isPingReady = (pingMs != nil || appState.diagnostics.pingTimedOut)
-        let pingLevel: InsightLevel = {
-            guard let ms = pingMs else { return appState.diagnostics.pingTimedOut ? .anomaly : .normal }
-            if ms < 50 { return .normal }
-            if ms <= 150 { return .notice }
-            return .anomaly
-        }()
-
-        return DSCard(padding: 8) {
-            VStack(alignment: .leading, spacing: 3.5) {
-                // 多网卡状态（Wi-Fi + 以太网：鼠标悬停高亮并在侧边弹出 iStat 风格详细接口参数面板）
-                interfaceHoverableRow(
-                    kind: .wifi,
-                    symbol: "wifi",
-                    title: "Wi‑Fi",
-                    summary: hw.wifiSummary,
-                    isConnected: hw.wifiConnected
-                )
-
-                interfaceHoverableRow(
-                    kind: .ethernet,
-                    symbol: "cable.connector.horizontal",
-                    title: "以太网",
-                    summary: hw.ethernetSummary,
-                    isConnected: hw.ethernetConnected
-                )
-
-                Divider().opacity(0.6)
-
-                // 直连公网 IP（绕过 TUN 物理网卡直连）+ 国旗运营商标签 + 小眼睛打码 + 悬停展开双栈与全网卡面板
-                VStack(spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text("直连公网")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Button {
-                            appState.settings.maskPublicIPs.toggle()
-                        } label: {
-                            Image(systemName: masked ? "eye.slash" : "eye")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .dsTooltip(masked ? "显示完整 IP 地址" : "隐藏部分 IP 段防截图泄露", id: "pop_ip_mask")
-
-                        if let badge = appState.diagnostics.directGeoBadge, !badge.displayText.isEmpty {
-                            Text(verbatim: badge.displayText)
-                                .font(.system(size: 8.5, weight: .medium))
-                                .lineLimit(1)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 0.5)
-                                .background(Color.primary.opacity(0.065), in: Capsule())
-                        }
-
-                        if !appState.diagnostics.directPublicIPv6.isEmpty {
-                            Text("+v6")
-                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(DS.Colors.upload)
-                                .padding(.horizontal, 3.5)
-                                .padding(.vertical, 0.5)
-                                .background(DS.Colors.upload.opacity(0.13), in: Capsule())
-                        }
-
-                        Spacer(minLength: 3)
-                        copyableIPButton(rawIP: appState.diagnostics.directPublicIP, tag: "direct", accent: DS.Colors.upload)
-                    }
-                    .frame(height: 15)
-
-                    // 代理 / TUN 出口 IP + 国家国旗标签
-                    HStack(spacing: 4) {
-                        Text("代理出口")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        if let modeTag = appState.diagnostics.detectedProxyModeLabel {
-                            Text(verbatim: modeTag)
-                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(DS.Colors.download)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 0.5)
-                                .background(DS.Colors.download.opacity(0.13), in: Capsule())
-                        }
-                        if let badge = appState.diagnostics.proxyGeoBadge, !badge.displayText.isEmpty {
-                            Text(verbatim: badge.displayText)
-                                .font(.system(size: 8.5, weight: .medium))
-                                .lineLimit(1)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 0.5)
-                                .background(Color.primary.opacity(0.065), in: Capsule())
-                        }
-                        Spacer(minLength: 3)
-                        copyableIPButton(rawIP: appState.diagnostics.proxyPublicIP, tag: "proxy", accent: DS.Colors.download)
-                    }
-                    .frame(height: 15)
-
-                    // 局域网 IP + 本机全网卡双栈计数胶囊（仅点击「共 N 个」胶囊时才弹出明细卡，悬停绝不误触阻挡）
-                    HStack(spacing: 4) {
-                        Text("本机地址")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-
-                        let totalLocalCount = appState.diagnostics.localAddresses.count
-                        let arrowChar = showAllIPsOverlay ? "▾" : "▸"
-                        Button {
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                showAllIPsOverlay.toggle()
-                            }
-                        } label: {
-                            Text(verbatim: totalLocalCount > 1 ? "共 \(totalLocalCount) 个 \(arrowChar)" : "双栈明细 \(arrowChar)")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundStyle(DS.Colors.download)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(DS.Colors.download.opacity(showAllIPsOverlay ? 0.22 : 0.13), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .dsTooltip("点击展开外网双栈与本机全部网卡地址", id: "pop_all_ips_btn")
-
-                        Spacer(minLength: 3)
-                        copyableIPButton(rawIP: appState.networkSummary.localIP, tag: "lan", accent: .primary)
-                    }
-                    .frame(height: 15)
-                }
-
-                Divider().opacity(0.6)
-
-                // 实时 PING 延迟 + 抖动丢包监测行（悬停唤出侧边四段式链路健康 & 原生测速面板）
-                let isPingHovered = (hoverCoordinator.activeAnchor == .pingRow)
-                HStack(spacing: 4) {
-                    if isPingReady {
-                        DSStatusDot(level: pingLevel, size: 6.5)
-                    } else {
-                        Circle()
-                            .fill(Color.secondary.opacity(0.42))
-                            .frame(width: 6.5, height: 6.5)
-                    }
-                    Button {
-                        cyclePingPreset()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(verbatim: appState.diagnostics.activePingDisplayTarget)
-                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 7.5, weight: .semibold))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.primary.opacity(0.065), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 2)
-
-                    if appState.diagnostics.packetLossPercent > 0 {
-                        Text(String(format: "丢%.0f%%", appState.diagnostics.packetLossPercent))
-                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(DS.Colors.statusAnomaly)
-                            .fixedSize()
-                    } else if let j = appState.diagnostics.jitterMs {
-                        Text(String(format: "±%.0f", j))
-                            .font(.system(size: 8.5, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-
-                    Text(verbatim: pingLatencyText(pingMs: pingMs, timedOut: appState.diagnostics.pingTimedOut))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .foregroundStyle(isPingReady ? pingLevel.color : Color.secondary)
-                        .frame(minWidth: 40, alignment: .trailing)
-
-                    pingSparkBars(history: appState.diagnostics.pingHistoryMs)
-                        .frame(width: 44, height: 12)
-                }
-                .padding(.horizontal, 5)
-                .frame(height: 18)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isPingHovered ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(isPingHovered ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1)
-                )
-                .padding(.horizontal, -3)
-                .background(anchorGeometryTracker(.pingRow))
-                .contentShape(Rectangle())
-                .onHover { hovering in
-                    hoverCoordinator.setTriggerHover(anchor: .pingRow, target: .linkHealth, hovering: hovering)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-    }
-
-    private func copyableIPButton(rawIP: String, tag: String, accent: Color) -> some View {
-        let isCopied = (copiedFieldTag == tag)
-        let canCopy = !rawIP.isEmpty && rawIP != "—" && !rawIP.contains("中") && !rawIP.contains("未开启") && !rawIP.contains("失败") && !rawIP.contains("超时")
-        let shown = isCopied ? "已复制 ✓" : Fmt.maskIP(rawIP, masked: appState.settings.maskPublicIPs)
-
-        return Button {
-            guard canCopy else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(rawIP, forType: .string)
-            copiedFieldTag = tag
-            copyResetTask?.cancel()
-            copyResetTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard !Task.isCancelled else { return }
-                copiedFieldTag = nil
-            }
-        } label: {
-            Text(verbatim: shown)
-                .font(.system(size: 10, weight: isCopied ? .semibold : .medium, design: .monospaced))
-                .monospacedDigit()
-                .lineLimit(1)
-                .foregroundStyle(isCopied ? DS.Colors.statusNormal : (canCopy ? accent : Color.secondary))
-        }
-        .buttonStyle(.plain)
-        .dsTooltip(canCopy ? "点击复制真实地址" : "", id: "pop_ip_\(tag)")
-    }
-
-    private func allIPsFloatingCard(maxHeight: CGFloat) -> some View {
-        let diag = appState.diagnostics
-        let masked = appState.settings.maskPublicIPs
-
-        let innerContent = VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "network.badge.shield.half.filled")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DS.Colors.download)
-                Text("外网双栈出口 & 本机全部网卡地址")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-
-                Button {
-                    appState.settings.maskPublicIPs.toggle()
-                } label: {
-                    Image(systemName: masked ? "eye.slash" : "eye")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 18)
-                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        showAllIPsOverlay = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 18)
-                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-
-            // 1. 外网双栈出口（绕过 TUN 宽带直连 vs 代理/全局路由）
-            VStack(alignment: .leading, spacing: 4) {
-                Text("公网双栈出口（点击任一行立即复制）")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-
-                detailIPCopyRow(
-                    badgeTitle: "直连宽带 IPv4",
-                    badgeTint: DS.Colors.upload,
-                    geoText: diag.directGeoBadge?.displayText ?? "",
-                    rawIP: diag.directPublicIP,
-                    tag: "ov_direct_v4"
-                )
-
-                if !diag.directPublicIPv6.isEmpty {
-                    detailIPCopyRow(
-                        badgeTitle: "直连宽带 IPv6",
-                        badgeTint: DS.Colors.upload,
-                        geoText: diag.directGeoBadgeV6?.displayText ?? "🇨🇳 IPv6",
-                        rawIP: diag.directPublicIPv6,
-                        tag: "ov_direct_v6"
-                    )
-                }
-
-                detailIPCopyRow(
-                    badgeTitle: diag.detectedProxyModeLabel != nil ? "代理出口 IPv4 (\(diag.detectedProxyModeLabel!))" : "代理出口 IPv4",
-                    badgeTint: DS.Colors.download,
-                    geoText: diag.proxyGeoBadge?.displayText ?? "",
-                    rawIP: diag.proxyPublicIP,
-                    tag: "ov_proxy_v4"
-                )
-
-                if !diag.proxyPublicIPv6.isEmpty {
-                    detailIPCopyRow(
-                        badgeTitle: "代理出口 IPv6",
-                        badgeTint: DS.Colors.download,
-                        geoText: diag.proxyGeoBadgeV6?.displayText ?? "",
-                        rawIP: diag.proxyPublicIPv6,
-                        tag: "ov_proxy_v6"
-                    )
-                }
-            }
-
-            Divider().opacity(0.6)
-
-            // 2. 本机全部物理网卡 IPv4 & IPv6 地址
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: "本机物理网卡地址（共 \(diag.localAddresses.count) 个）")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-
-                if diag.localAddresses.isEmpty {
-                    Text("未检测到活动物理网卡地址")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                } else {
-                    ForEach(diag.localAddresses) { item in
-                        detailIPCopyRow(
-                            badgeTitle: "\(item.interfaceLabel) · \(item.kindBadge)",
-                            badgeTint: item.isPublic ? DS.Colors.statusNormal : (item.isIPv6 ? DS.Colors.lan : .secondary),
-                            geoText: item.flag,
-                            rawIP: item.address,
-                            tag: "ov_loc_\(item.id)"
-                        )
-                    }
-                }
-            }
-        }
-        .padding(DS.Space.sm)
-
-        return ViewThatFits(in: .vertical) {
-            ipOverlayShell {
-                innerContent
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ipOverlayShell {
-                ScrollView(.vertical, showsIndicators: true) {
-                    innerContent
-                }
-                .frame(maxHeight: maxHeight)
-            }
-        }
-        .frame(maxHeight: maxHeight, alignment: .top)
-    }
-
-    private func ipOverlayShell<Body: View>(@ViewBuilder _ content: () -> Body) -> some View {
-        content()
-            .background {
-                ZStack {
-                    RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                        .fill(.ultraThickMaterial)
-                    RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                        .fill(DS.Colors.floatingPopoverSurface(colorScheme))
-                }
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                    .strokeBorder(DS.Colors.download.opacity(colorScheme == .dark ? 0.36 : 0.26), lineWidth: 1)
-            )
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.48 : 0.18),
-                radius: 14,
-                x: 0,
-                y: 8
-            )
-    }
-
-    private func detailIPCopyRow(
-        badgeTitle: String,
-        badgeTint: Color,
-        geoText: String,
-        rawIP: String,
-        tag: String
-    ) -> some View {
-        let isCopied = (copiedFieldTag == tag)
-        let canCopy = !rawIP.isEmpty && rawIP != "—" && !rawIP.contains("中") && !rawIP.contains("未开启") && !rawIP.contains("失败") && !rawIP.contains("超时")
-        let displayIP = isCopied ? "已复制 ✓" : Fmt.maskIP(rawIP, masked: appState.settings.maskPublicIPs)
-
-        return Button {
-            guard canCopy else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(rawIP, forType: .string)
-            copiedFieldTag = tag
-            copyResetTask?.cancel()
-            copyResetTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard !Task.isCancelled else { return }
-                copiedFieldTag = nil
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(verbatim: badgeTitle)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(badgeTint)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(badgeTint.opacity(0.13), in: Capsule())
-                        .lineLimit(1)
-
-                    if !geoText.isEmpty {
-                        Text(verbatim: geoText)
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 2)
-
-                    if canCopy && !isCopied {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                Text(verbatim: displayIP)
-                    .font(.system(size: 10.5, weight: isCopied ? .semibold : .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
-                    .foregroundStyle(isCopied ? DS.Colors.statusNormal : (canCopy ? .primary : .secondary))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4.5)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func cyclePingPreset() {
-        switch appState.settings.pingPreset {
-        case .gateway:
-            appState.settings.pingPreset = .aliDNS
-        case .aliDNS:
-            appState.settings.pingPreset = .custom
-        case .custom:
-            appState.settings.pingPreset = .gateway
-        }
-    }
-
-    private func pingLatencyText(pingMs: Double?, timedOut: Bool) -> String {
-        if let ms = pingMs {
-            return ms < 10 ? String(format: "%.1fms", ms) : String(format: "%.0fms", ms)
-        }
-        return timedOut ? "超时" : "—"
-    }
-
-    private func pingSparkBars(history: [Double?]) -> some View {
-        let validMax = max(60.0, history.compactMap { $0 }.max() ?? 60.0)
-        return HStack(alignment: .bottom, spacing: 1.8) {
-            ForEach(0..<12, id: \.self) { idx in
-                let item = idx < history.count ? history[idx] : nil
-                if let ms = item {
-                    let ratio = min(1.0, max(0.18, ms / validMax))
-                    let barColor: Color = ms < 50 ? DS.Colors.statusNormal : (ms <= 150 ? DS.Colors.statusNotice : DS.Colors.statusAnomaly)
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(barColor)
-                        .frame(width: 2.2, height: max(2.2, CGFloat(ratio) * 12.0))
-                } else {
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(Color.primary.opacity(0.12))
-                        .frame(width: 2.2, height: 2.2)
-                }
-            }
-        }
     }
 
     private func anchorGeometryTracker(_ anchor: PopoverHoverAnchor) -> some View {
@@ -884,50 +484,6 @@ struct PopoverView: View {
                 .onChange(of: midY) { _, newValue in
                     hoverCoordinator.recordAnchorMidY(newValue, for: anchor)
                 }
-        }
-    }
-
-    private func interfaceHoverableRow(
-        kind: HoveredInterfaceKind,
-        symbol: String,
-        title: String,
-        summary: String,
-        isConnected: Bool
-    ) -> some View {
-        let anchor: PopoverHoverAnchor = (kind == .wifi) ? .wifiRow : .ethernetRow
-        let isActive = (hoverCoordinator.activeAnchor == anchor)
-
-        return HStack(spacing: 5) {
-            Image(systemName: symbol)
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(isActive ? DS.Colors.download : (isConnected ? DS.Colors.statusNormal : Color.secondary))
-                .frame(width: 13)
-            Text(verbatim: title)
-                .font(.system(size: 10, weight: isActive ? .semibold : .medium))
-                .foregroundStyle(isActive ? .primary : .secondary)
-            Spacer(minLength: 4)
-            Text(verbatim: summary)
-                .font(.system(size: 10, design: .monospaced))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .foregroundStyle(isConnected ? .primary : .tertiary)
-        }
-        .padding(.horizontal, 5)
-        .frame(height: 19)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isActive ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(isActive ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1)
-        )
-        .padding(.horizontal, -3)
-        .background(anchorGeometryTracker(anchor))
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            hoverCoordinator.setTriggerHover(anchor: anchor, target: .interface(kind), hovering: hovering)
         }
     }
 
@@ -971,6 +527,7 @@ struct PopoverView: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(DS.Colors.download)
+                    .dsPointingHand()
                 }
                 .frame(height: 18)
 
@@ -1004,18 +561,26 @@ struct PopoverView: View {
 
     private var todayHeroAndLanSection: some View {
         let t = appState.todayBucket
+        let dailyUpQuotaHint: String? = {
+            guard let dailyQ = appState.settings.dailyWanUploadQuotaGB, dailyQ.isFinite, dailyQ > 0 else { return nil }
+            let pct = Int(min(999, round(Double(t.wanUp) / (dailyQ * 1_000_000_000.0) * 100.0)))
+            return "配额 \(pct)%"
+        }()
+
         return VStack(spacing: 4) {
             HStack(spacing: DS.Space.xs) {
                 todayBigCard(
                     title: "今日公网 ↑",
                     bytes: t.wanUp,
                     yesterday: appState.yesterdaySamePeriodBucket.wanUp,
+                    quotaBadge: dailyUpQuotaHint,
                     accent: DS.Colors.upload
                 )
                 todayBigCard(
                     title: "今日公网 ↓",
                     bytes: t.wanDown,
                     yesterday: appState.yesterdaySamePeriodBucket.wanDown,
+                    quotaBadge: nil,
                     accent: DS.Colors.download
                 )
             }
@@ -1047,6 +612,7 @@ struct PopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
                 .popover(isPresented: $showUnclassifiedPopover, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("流量统计说明")
@@ -1065,22 +631,25 @@ struct PopoverView: View {
         }
     }
 
-    private func todayBigCard(title: String, bytes: UInt64, yesterday: UInt64, accent: Color) -> some View {
+    private func todayBigCard(title: String, bytes: UInt64, yesterday: UInt64, quotaBadge: String?, accent: Color) -> some View {
         let delta = Fmt.deltaPercentText(today: bytes, yesterday: yesterday)
+        let rightTag = quotaBadge ?? delta.text
         return DSCard(padding: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack {
+                HStack(spacing: 3) {
                     Text(verbatim: title)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Spacer()
-                    Text(verbatim: delta.text)
+                    Spacer(minLength: 2)
+                    Text(verbatim: rightTag)
                         .font(.system(size: 9, weight: .medium, design: .rounded))
                         .monospacedDigit()
                         .lineLimit(1)
                         .foregroundStyle(
-                            delta.isUp == nil ? Color.secondary : (delta.isUp == true ? DS.Colors.upload : DS.Colors.statusNormal)
+                            quotaBadge != nil
+                                ? accent
+                                : (delta.isUp == nil ? Color.secondary : (delta.isUp == true ? DS.Colors.upload : DS.Colors.statusNormal))
                         )
                 }
                 .frame(height: 13)
@@ -1093,26 +662,43 @@ struct PopoverView: View {
     private var billingCycleCompactRow: some View {
         let range = TimeBucket.billingCycleRange(startDay: appState.settings.billingStartDay)
         let cyc = appState.billingCycleBucket
-        let upQuotaBytes = (appState.settings.monthlyWanUploadQuotaGB ?? 0) * 1_000_000_000.0
-        let ratio: Double = upQuotaBytes > 0
-            ? (Double(cyc.wanUp) / upQuotaBytes)
-            : (cyc.totalUp > 0 ? Double(cyc.wanUp) / Double(max(1, cyc.totalUp)) : 0)
-        let tint: Color = upQuotaBytes > 0
-            ? (ratio >= 1.0 ? DS.Colors.statusAnomaly : (ratio >= 0.8 ? DS.Colors.statusNotice : DS.Colors.upload))
-            : DS.Colors.upload.opacity(0.65)
+        let rawUpQ = appState.settings.monthlyWanUploadQuotaGB ?? 0
+        let rawDownQ = appState.settings.monthlyWanDownloadQuotaGB ?? 0
+        let upQuotaBytes = (rawUpQ.isFinite && rawUpQ > 0) ? (rawUpQ * 1_000_000_000.0) : 0
+        let downQuotaBytes = (rawDownQ.isFinite && rawDownQ > 0) ? (rawDownQ * 1_000_000_000.0) : 0
+
+        let ratio: Double = {
+            if upQuotaBytes > 0 { return Double(cyc.wanUp) / upQuotaBytes }
+            if downQuotaBytes > 0 { return Double(cyc.wanDown) / downQuotaBytes }
+            return cyc.totalUp > 0 ? Double(cyc.wanUp) / Double(max(1, cyc.totalUp)) : 0
+        }()
+        let tint: Color = {
+            if upQuotaBytes > 0 {
+                return ratio >= 1.0 ? DS.Colors.statusAnomaly : (ratio >= 0.8 ? DS.Colors.statusNotice : DS.Colors.upload)
+            }
+            if downQuotaBytes > 0 {
+                return ratio >= 1.0 ? DS.Colors.statusAnomaly : (ratio >= 0.8 ? DS.Colors.statusNotice : DS.Colors.download)
+            }
+            return DS.Colors.upload.opacity(0.65)
+        }()
+
+        let upPctSuffix = upQuotaBytes > 0 ? String(format: " (%.0f%%)", min(999, Double(cyc.wanUp) / upQuotaBytes * 100.0)) : ""
+        let downPctSuffix = downQuotaBytes > 0 ? String(format: " (%.0f%%)", min(999, Double(cyc.wanDown) / downQuotaBytes * 100.0)) : ""
 
         return DSCard(padding: 7) {
             VStack(alignment: .leading, spacing: 3.5) {
-                HStack {
+                HStack(spacing: 4) {
                     Text(verbatim: "本周期（\(Fmt.shortDateFormatter.string(from: range.start))起）")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Spacer()
-                    Text(verbatim: "公网 ↑\(Fmt.bytes(cyc.wanUp)) · ↓\(Fmt.bytes(cyc.wanDown))")
+                        .layoutPriority(1)
+                    Spacer(minLength: 2)
+                    Text(verbatim: "↑\(Fmt.bytes(cyc.wanUp))\(upPctSuffix) · ↓\(Fmt.bytes(cyc.wanDown))\(downPctSuffix)")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
+                        .minimumScaleFactor(0.84)
                 }
                 .frame(height: 13)
 
@@ -1137,7 +723,7 @@ struct PopoverView: View {
         let maxVal = max(1, isUpload ? (apps.first?.wanUp ?? 1) : (apps.first?.wanDown ?? 1))
         let totalWan = max(1, isUpload ? appState.todayBucket.wanUp : appState.todayBucket.wanDown)
         let accentColor = isUpload ? DS.Colors.upload : DS.Colors.download
-        let barGradient = isUpload ? DS.Colors.uploadGradient : DS.Colors.downloadGradient
+        let barGradient = isUpload ? DS.Colors.uploadGradient : DS.Colors.downloadChartGradient
 
         let appsRowsView = VStack(spacing: 3.5) {
             ForEach(apps.prefix(topCount)) { app in
@@ -1196,6 +782,7 @@ struct PopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
             }
             Spacer(minLength: 0)
         }
@@ -1226,6 +813,7 @@ struct PopoverView: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(DS.Colors.download)
+                    .dsPointingHand()
                 }
                 .frame(height: 18)
 
@@ -1248,7 +836,7 @@ struct PopoverView: View {
 
     private func topCountCapsuleButton(topCount: Int, tooltipId: String) -> some View {
         Button {
-            withAnimation(.easeOut(duration: 0.12)) {
+            withAnimation(DS.Motion.hoverMicro) {
                 showTopCountPicker.toggle()
             }
         } label: {
@@ -1268,6 +856,7 @@ struct PopoverView: View {
             )
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
         .background(
             GeometryReader { geo in
                 let maxY = geo.frame(in: .named("popoverTooltipSpace")).maxY
@@ -1292,7 +881,7 @@ struct PopoverView: View {
                 let selected = (cur == count)
                 Button {
                     appState.settings.popoverTopCount = count
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(DS.Motion.hoverMicro) {
                         showTopCountPicker = false
                     }
                 } label: {
@@ -1307,6 +896,7 @@ struct PopoverView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
             }
         }
         .padding(.horizontal, 8)
@@ -1396,17 +986,20 @@ struct PopoverView: View {
                         .font(.system(size: 7.5, weight: .bold))
                         .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 6)
                 .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                )
             }
             .menuStyle(.borderlessButton)
-            .padding(.horizontal, 6)
+            .buttonStyle(.plain)
             .frame(maxWidth: .infinity)
             .frame(height: 24)
-            .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-            )
+            .dsPointingHand()
 
             // 2. 系统代理一键开关胶囊
             Button {
@@ -1434,18 +1027,13 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .dsPointingHand()
             .dsTooltip(proxyOn ? "点击一键关闭系统代理" : "点击开启系统代理 (127.0.0.1:\(networkControl.preferredProxyPort))", id: "pop_qc_proxy")
 
             // 3. 一键刷新 DNS 缓存
             Button {
                 networkControl.flushDNSCache(deepSystemFlush: false)
-                copiedFieldTag = "pop_dns_flushed"
-                copyResetTask?.cancel()
-                copyResetTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_400_000_000)
-                    guard !Task.isCancelled else { return }
-                    copiedFieldTag = nil
-                }
+                triggerCopiedFeedback(tag: "pop_dns_flushed", durationNs: 1_400_000_000)
             } label: {
                 HStack(spacing: 2.5) {
                     Image(systemName: dnsFlushed ? "checkmark.circle.fill" : "sparkles")
@@ -1465,6 +1053,7 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .dsPointingHand()
             .dsTooltip("一键刷新本机 DNS 解析缓存", id: "pop_qc_flush")
 
             // 4. IP 分流与泄露体检直达
@@ -1472,15 +1061,15 @@ struct PopoverView: View {
                 onDismissPopover()
                 appState.openDashboard(section: .ipAudit)
             } label: {
-                HStack(spacing: 2.5) {
-                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                HStack(spacing: 3) {
+                    Image(systemName: "checkmark.shield")
                         .font(.system(size: 9.5, weight: .semibold))
                     Text("体检")
                         .font(.system(size: 10.5, weight: .medium))
                         .lineLimit(1)
                 }
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 5.5)
+                .padding(.horizontal, 6)
                 .frame(height: 24)
                 .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .overlay(
@@ -1490,38 +1079,15 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .dsPointingHand()
             .dsTooltip("打开 IP 纯净度、分流测试、DNS 与 WebRTC 泄露体检", id: "pop_qc_ipaudit")
 
-            // 5. 断网智能排障医生 / 工具箱直达（断网或 Ping 超时时自动高亮为红色「排障」急救键）
-            let hasNetTrouble = appState.diagnostics.pingTimedOut
-                || (!appState.diagnostics.hardwareStatus.wifiConnected && !appState.diagnostics.hardwareStatus.ethernetConnected)
-            Button {
-                onDismissPopover()
-                appState.requestedToolboxTab = .doctor
-                appState.openDashboard(section: .toolbox)
-            } label: {
-                HStack(spacing: 2.5) {
-                    Image(systemName: hasNetTrouble ? "stethoscope" : "wrench.and.screwdriver")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text(hasNetTrouble ? "排障" : "工具")
-                        .font(.system(size: 10.5, weight: hasNetTrouble ? .semibold : .medium))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(hasNetTrouble ? DS.Colors.statusAnomaly : .secondary)
-                .padding(.horizontal, 5.5)
-                .frame(height: 24)
-                .background(
-                    (hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.14) : DS.Colors.subtleFill(colorScheme)),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.42) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .dsTooltip("打开 7 层断网智能排障医生与全能网络工具箱", id: "pop_qc_toolbox")
+            // 5. 断网智能排障医生 / 工具箱直达（独立订阅 diagnostics，避免主弹窗随 Ping 重排）
+            PopoverQuickDoctorButton(
+                appState: appState,
+                diagnostics: appState.diagnostics,
+                onDismissPopover: onDismissPopover
+            )
         }
         .frame(height: 24)
     }
@@ -1556,25 +1122,18 @@ struct PopoverView: View {
                 appState.openDashboard(section: .report)
             }
 
-            PopoverIconActionButton(
-                id: "pop_ft_refresh",
-                symbol: "arrow.clockwise",
-                tooltip: "刷新公网出口与硬件状态",
-                baseTint: appState.diagnostics.isRefreshingIPs ? DS.Colors.download : .secondary
-            ) {
-                appState.diagnostics.refreshNetworkAndIPs(force: true)
-            }
+            PopoverFooterAIGuardButton(
+                appState: appState,
+                aiGuard: appState.aiGuard,
+                onDismissPopover: onDismissPopover
+            )
+
+            PopoverFooterRefreshButton(diagnostics: appState.diagnostics)
 
             Menu {
                 Button {
                     _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
-                    copiedFieldTag = "ft_snap"
-                    copyResetTask?.cancel()
-                    copyResetTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_400_000_000)
-                        guard !Task.isCancelled else { return }
-                        copiedFieldTag = nil
-                    }
+                    triggerCopiedFeedback(tag: "ft_snap", durationNs: 1_400_000_000)
                 } label: {
                     Label("复制网络诊断快照", systemImage: "doc.on.clipboard")
                 }
@@ -1611,7 +1170,9 @@ struct PopoverView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .buttonStyle(.plain)
             .fixedSize()
+            .dsPointingHand()
             .accessibilityLabel("更多网络快捷工具")
             .dsTooltip(copiedFieldTag == "ft_snap" ? "已复制网络诊断快照" : "更多快捷工具", id: "pop_ft_more")
 
@@ -1619,13 +1180,42 @@ struct PopoverView: View {
                 .frame(height: 12)
                 .opacity(0.45)
 
-            PopoverIconActionButton(
-                id: "pop_ft_quit",
-                symbol: "power",
-                tooltip: "退出 NetMeter",
-                isDestructive: true
-            ) {
-                NSApp.terminate(nil)
+            if confirmingQuitApp {
+                Button {
+                    quitConfirmResetTask?.cancel()
+                    quitConfirmResetTask = nil
+                    NSApp.terminate(nil)
+                } label: {
+                    Text("退出?")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
+                        .background(DS.Colors.statusAnomaly, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityLabel("再次点击确认退出 NetMeter")
+                .dsTooltip("再次点击退出 NetMeter（按 Esc 取消）", id: "pop_ft_quit_confirm")
+            } else {
+                PopoverIconActionButton(
+                    id: "pop_ft_quit",
+                    symbol: "power",
+                    tooltip: "退出 NetMeter",
+                    isDestructive: true
+                ) {
+                    withAnimation(DS.Motion.hoverMicro) {
+                        confirmingQuitApp = true
+                    }
+                    quitConfirmResetTask?.cancel()
+                    quitConfirmResetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 2_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        withAnimation(DS.Motion.hoverMicro) {
+                            confirmingQuitApp = false
+                        }
+                    }
+                }
             }
         }
         .frame(height: 24)
@@ -1724,7 +1314,19 @@ private struct PopoverHotspotGuardBanner: View {
 private struct PopoverRealtimePanelView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var live: LiveRateState
-    @Binding var hoveredRatePoint: RatePoint?
+    @Environment(\.dsBandwidthUnit) private var envUnit
+    @Environment(\.dsPalette) private var envPalette
+    private let initialHoveredPoint: RatePoint?
+
+    init(
+        appState: AppState,
+        live: LiveRateState,
+        initialHoveredPoint: RatePoint? = nil
+    ) {
+        self.appState = appState
+        self.live = live
+        self.initialHoveredPoint = initialHoveredPoint
+    }
 
     private var chartScope: RateScopeMode {
         appState.settings.rateScope
@@ -1757,6 +1359,7 @@ private struct PopoverRealtimePanelView: View {
     }
 
     var body: some View {
+        let _ = envPalette
         let peaks = peak60sRates
         let isMirrored = appState.settings.chartStyle == .centeredBars
 
@@ -1806,7 +1409,7 @@ private struct PopoverRealtimePanelView: View {
                         label: "下载",
                         arrow: "arrow.down.circle.fill",
                         rate: displayedDownRate,
-                        gradient: DS.Colors.downloadGradient,
+                        gradient: DS.Colors.downloadChartGradient,
                         accent: DS.Colors.download
                     )
                 }
@@ -1819,7 +1422,7 @@ private struct PopoverRealtimePanelView: View {
                         slotCount: 72,
                         axisSide: .none,
                         showBottomTimeAxis: false,
-                        externalHoveredPoint: hoveredRatePoint
+                        externalHoveredPoint: initialHoveredPoint
                     )
                     .frame(height: 62)
                 } else {
@@ -1828,13 +1431,13 @@ private struct PopoverRealtimePanelView: View {
                 }
 
                 HStack {
-                    Text(verbatim: "峰值上传 \(Fmt.menuRate(peaks.up))")
+                    Text(verbatim: "峰值上传 \(Fmt.menuRate(peaks.up, unit: envUnit))")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
                         .foregroundStyle(DS.Colors.upload.opacity(0.9))
                     Spacer(minLength: 4)
-                    Text(verbatim: "峰值下载 \(Fmt.menuRate(peaks.down))")
+                    Text(verbatim: "峰值下载 \(Fmt.menuRate(peaks.down, unit: envUnit))")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
@@ -1872,12 +1475,6 @@ private struct PopoverRealtimePanelView: View {
                     .lineStyle(StrokeStyle(lineWidth: 1.5))
                     .foregroundStyle(DS.Colors.upload)
             }
-
-            if let hp = hoveredRatePoint {
-                RuleMark(x: .value("悬停", hp.date))
-                    .foregroundStyle(Color.secondary.opacity(0.45))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            }
         }
         .chartXScale(domain: startDate...endDate)
         .chartYScale(domain: .automatic(includesZero: true))
@@ -1885,6 +1482,38 @@ private struct PopoverRealtimePanelView: View {
         .chartYAxis(.hidden)
         .chartLegend(.hidden)
         .chartOverlay { proxy in
+            PopoverSmoothHoverOverlay(
+                points: last60sPoints,
+                chartScope: chartScope,
+                unit: envUnit,
+                proxy: proxy,
+                initialHoveredPoint: initialHoveredPoint
+            )
+        }
+    }
+
+    private struct PopoverSmoothHoverOverlay: View {
+        let points: [RatePoint]
+        let chartScope: RateScopeMode
+        let unit: BandwidthUnitFormat
+        let proxy: ChartProxy
+        @State private var hoveredRatePoint: RatePoint?
+
+        init(
+            points: [RatePoint],
+            chartScope: RateScopeMode,
+            unit: BandwidthUnitFormat,
+            proxy: ChartProxy,
+            initialHoveredPoint: RatePoint?
+        ) {
+            self.points = points
+            self.chartScope = chartScope
+            self.unit = unit
+            self.proxy = proxy
+            self._hoveredRatePoint = State(initialValue: initialHoveredPoint)
+        }
+
+        var body: some View {
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
                     Rectangle()
@@ -1893,20 +1522,24 @@ private struct PopoverRealtimePanelView: View {
                         .onContinuousHover { phase in
                             switch phase {
                             case .active(let loc):
+                                var nextPt: RatePoint? = nil
                                 if let plotFrame = proxy.plotFrame {
                                     let plotRect = geo[plotFrame]
                                     let x = loc.x - plotRect.origin.x
                                     if x >= -4 && x <= plotRect.width + 4,
                                        let date: Date = proxy.value(atX: min(max(0, x), plotRect.width)) {
-                                        hoveredRatePoint = last60sPoints.min(by: {
+                                        nextPt = points.min(by: {
                                             abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
                                         })
-                                    } else {
-                                        hoveredRatePoint = nil
                                     }
                                 }
+                                if hoveredRatePoint?.id != nextPt?.id {
+                                    hoveredRatePoint = nextPt
+                                }
                             case .ended:
-                                hoveredRatePoint = nil
+                                if hoveredRatePoint != nil {
+                                    hoveredRatePoint = nil
+                                }
                             }
                         }
 
@@ -1923,8 +1556,8 @@ private struct PopoverRealtimePanelView: View {
                         ) {
                             DSChartTooltipChip(
                                 title: Fmt.timeHMSFormatter.string(from: hp.date),
-                                uploadText: Fmt.menuRate(hUp),
-                                downloadText: Fmt.menuRate(hDown),
+                                uploadText: Fmt.menuRate(hUp, unit: unit),
+                                downloadText: Fmt.menuRate(hDown, unit: unit),
                                 style: .regular
                             )
                         }
@@ -2084,6 +1717,7 @@ private struct PopoverLiveProcessRowsList: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
     }
 
     private func emptyProcessPlaceholderRow(emptyHint: String?) -> some View {
@@ -2155,12 +1789,673 @@ private struct PopoverIconActionButton: View {
                 )
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
         .accessibilityLabel(tooltip)
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.10)) {
+            withAnimation(DS.Motion.hoverMicro) {
                 isHovered = hovering
             }
         }
         .dsTooltip(tooltip, id: id, preferredEdge: preferredEdge)
+    }
+}
+
+// MARK: - 独立订阅 NetworkDiagnosticsService 的局部子视图（彻底隔离 2s Ping 心跳与硬件刷新，避免整棵 PopoverView 重绘）
+
+private struct PopoverNetworkAndIPCardView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var diagnostics: NetworkDiagnosticsService
+    @ObservedObject var hoverCoordinator: InterfaceHoverCoordinator
+    @Binding var showAllIPsOverlay: Bool
+    @Binding var copiedFieldTag: String?
+    var onTriggerCopiedFeedback: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let hw = diagnostics.hardwareStatus
+        let masked = appState.settings.maskPublicIPs
+        let pingMs = diagnostics.latestPingMs
+        let isPingReady = (pingMs != nil || diagnostics.pingTimedOut)
+        let pingLevel: InsightLevel = {
+            guard let ms = pingMs else { return diagnostics.pingTimedOut ? .anomaly : .normal }
+            if ms < 50 { return .normal }
+            if ms <= 150 { return .notice }
+            return .anomaly
+        }()
+        let maskedWiFiSummary: String = {
+            guard masked else { return hw.wifiSummary }
+            var out = hw.wifiSummary
+            let ssid = appState.networkSummary.ssid
+            if !ssid.isEmpty && out.contains(ssid) {
+                out = out.replacingOccurrences(of: ssid, with: Fmt.maskSSID(ssid, masked: true))
+            }
+            return Fmt.maskIP(out, masked: true)
+        }()
+
+        DSCard(padding: 8) {
+            VStack(alignment: .leading, spacing: 3.5) {
+                interfaceHoverableRow(
+                    kind: .wifi,
+                    symbol: "wifi",
+                    title: "Wi‑Fi",
+                    summary: maskedWiFiSummary,
+                    isConnected: hw.wifiConnected
+                )
+
+                interfaceHoverableRow(
+                    kind: .ethernet,
+                    symbol: "cable.connector.horizontal",
+                    title: "以太网",
+                    summary: Fmt.maskIP(hw.ethernetSummary, masked: masked),
+                    isConnected: hw.ethernetConnected
+                )
+
+                Divider().opacity(0.6)
+
+                VStack(spacing: 4) {
+                    HStack(spacing: 4) {
+                        Text("直连公网")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Button {
+                            appState.settings.maskPublicIPs.toggle()
+                        } label: {
+                            Image(systemName: masked ? "eye.slash" : "eye")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .dsPointingHand()
+                        .accessibilityLabel(masked ? "显示完整 IP 地址" : "隐藏部分 IP 地址")
+                        .dsTooltip(masked ? "显示完整 IP 地址" : "隐藏部分 IP 段防截图泄露", id: "pop_ip_mask")
+
+                        if let badge = diagnostics.directGeoBadge, !badge.displayText.isEmpty {
+                            Text(verbatim: badge.displayText)
+                                .font(.system(size: 8.5, weight: .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 0.5)
+                                .background(Color.primary.opacity(0.065), in: Capsule())
+                        }
+
+                        if !diagnostics.directPublicIPv6.isEmpty {
+                            Text("+v6")
+                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(DS.Colors.upload)
+                                .padding(.horizontal, 3.5)
+                                .padding(.vertical, 0.5)
+                                .background(DS.Colors.upload.opacity(0.13), in: Capsule())
+                        }
+
+                        Spacer(minLength: 3)
+                        copyableIPButton(rawIP: diagnostics.directPublicIP, tag: "direct", accent: DS.Colors.upload)
+                    }
+                    .frame(height: 15)
+
+                    HStack(spacing: 4) {
+                        Text("代理出口")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        if let modeTag = diagnostics.detectedProxyModeLabel {
+                            Text(verbatim: modeTag)
+                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(DS.Colors.download)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 0.5)
+                                .background(DS.Colors.download.opacity(0.13), in: Capsule())
+                        }
+                        if let badge = diagnostics.proxyGeoBadge, !badge.displayText.isEmpty {
+                            Text(verbatim: badge.displayText)
+                                .font(.system(size: 8.5, weight: .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 0.5)
+                                .background(Color.primary.opacity(0.065), in: Capsule())
+                        }
+                        Spacer(minLength: 3)
+                        copyableIPButton(rawIP: diagnostics.proxyPublicIP, tag: "proxy", accent: DS.Colors.download)
+                    }
+                    .frame(height: 15)
+
+                    HStack(spacing: 4) {
+                        Text("本机地址")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+
+                        let totalLocalCount = diagnostics.localAddresses.count
+                        let arrowChar = showAllIPsOverlay ? "▾" : "▸"
+                        Button {
+                            withAnimation(DS.Motion.hoverMicro) {
+                                showAllIPsOverlay.toggle()
+                            }
+                        } label: {
+                            Text(verbatim: totalLocalCount > 1 ? "共 \(totalLocalCount) 个 \(arrowChar)" : "双栈明细 \(arrowChar)")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(DS.Colors.download)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(DS.Colors.download.opacity(showAllIPsOverlay ? 0.22 : 0.13), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .dsPointingHand()
+                        .dsTooltip("点击展开外网双栈与本机全部网卡地址", id: "pop_all_ips_btn")
+
+                        Spacer(minLength: 3)
+                        copyableIPButton(rawIP: appState.networkSummary.localIP, tag: "lan", accent: .primary)
+                    }
+                    .frame(height: 15)
+                }
+
+                Divider().opacity(0.6)
+
+                let isPingHovered = (hoverCoordinator.activeAnchor == .pingRow)
+                let pingTargetShown = Fmt.maskIP(diagnostics.activePingDisplayTarget, masked: masked)
+                HStack(spacing: 4) {
+                    if isPingReady {
+                        DSStatusDot(level: pingLevel, size: 6.5)
+                    } else {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.42))
+                            .frame(width: 6.5, height: 6.5)
+                    }
+                    Button {
+                        cyclePingPreset()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(verbatim: pingTargetShown)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 7.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.065), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .dsPointingHand()
+                    .accessibilityLabel("切换延迟探测目标，当前 \(pingTargetShown)")
+
+                    Button {
+                        hoverCoordinator.toggleTrigger(anchor: .pingRow, target: .linkHealth)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Spacer(minLength: 2)
+
+                            if diagnostics.packetLossPercent > 0 {
+                                Text(String(format: "丢%.0f%%", diagnostics.packetLossPercent))
+                                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(DS.Colors.statusAnomaly)
+                                    .fixedSize()
+                            } else if let j = diagnostics.jitterMs {
+                                Text(String(format: "±%.0f", j))
+                                    .font(.system(size: 8.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+
+                            Text(verbatim: pingLatencyText(pingMs: pingMs, timedOut: diagnostics.pingTimedOut))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .foregroundStyle(isPingReady ? pingLevel.color : Color.secondary)
+                                .frame(minWidth: 40, alignment: .trailing)
+
+                            pingSparkBars(history: diagnostics.pingHistoryMs)
+                                .frame(width: 44, height: 12)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .dsPointingHand()
+                    .accessibilityLabel("网络质量与测速详情，当前延迟 \(pingLatencyText(pingMs: pingMs, timedOut: diagnostics.pingTimedOut))")
+                }
+                .padding(.horizontal, 5)
+                .frame(height: 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isPingHovered ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(isPingHovered ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1)
+                )
+                .padding(.horizontal, -3)
+                .background(anchorGeometryTracker(.pingRow))
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    hoverCoordinator.setTriggerHover(anchor: .pingRow, target: .linkHealth, hovering: hovering)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    private func anchorGeometryTracker(_ anchor: PopoverHoverAnchor) -> some View {
+        GeometryReader { geo in
+            let midY = geo.frame(in: .named("popoverTooltipSpace")).midY
+            Color.clear
+                .onAppear {
+                    hoverCoordinator.recordAnchorMidY(midY, for: anchor)
+                }
+                .onChange(of: midY) { _, newValue in
+                    hoverCoordinator.recordAnchorMidY(newValue, for: anchor)
+                }
+        }
+    }
+
+    private func interfaceHoverableRow(
+        kind: HoveredInterfaceKind,
+        symbol: String,
+        title: String,
+        summary: String,
+        isConnected: Bool
+    ) -> some View {
+        let anchor: PopoverHoverAnchor = (kind == .wifi) ? .wifiRow : .ethernetRow
+        let isActive = (hoverCoordinator.activeAnchor == anchor)
+
+        return Button {
+            hoverCoordinator.toggleTrigger(anchor: anchor, target: .interface(kind))
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isActive ? DS.Colors.download : (isConnected ? DS.Colors.statusNormal : Color.secondary))
+                    .frame(width: 13)
+                Text(verbatim: title)
+                    .font(.system(size: 10, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? .primary : .secondary)
+                Spacer(minLength: 4)
+                Text(verbatim: summary)
+                    .font(.system(size: 10, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(isConnected ? .primary : .tertiary)
+            }
+            .padding(.horizontal, 5)
+            .frame(height: 19)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isActive ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isActive ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .dsPointingHand()
+        .accessibilityLabel("\(title) \(summary)，点击展开接口详情")
+        .padding(.horizontal, -3)
+        .background(anchorGeometryTracker(anchor))
+        .onHover { hovering in
+            hoverCoordinator.setTriggerHover(anchor: anchor, target: .interface(kind), hovering: hovering)
+        }
+    }
+
+    private func copyableIPButton(rawIP: String, tag: String, accent: Color) -> some View {
+        let isCopied = (copiedFieldTag == tag)
+        let canCopy = !rawIP.isEmpty && rawIP != "—" && !rawIP.contains("中") && !rawIP.contains("未开启") && !rawIP.contains("失败") && !rawIP.contains("超时")
+        let shown = isCopied ? "已复制 ✓" : Fmt.maskIP(rawIP, masked: appState.settings.maskPublicIPs)
+
+        return Button {
+            guard canCopy else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(rawIP, forType: .string)
+            onTriggerCopiedFeedback(tag)
+        } label: {
+            Text(verbatim: shown)
+                .font(.system(size: 10, weight: isCopied ? .semibold : .medium, design: .monospaced))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(isCopied ? DS.Colors.statusNormal : (canCopy ? accent : Color.secondary))
+        }
+        .buttonStyle(.plain)
+        .dsPointingHand(canCopy)
+        .dsTooltip(canCopy ? "点击复制真实地址" : "", id: "pop_ip_\(tag)")
+    }
+
+    private func cyclePingPreset() {
+        switch appState.settings.pingPreset {
+        case .gateway:
+            appState.settings.pingPreset = .aliDNS
+        case .aliDNS:
+            appState.settings.pingPreset = .custom
+        case .custom:
+            appState.settings.pingPreset = .gateway
+        }
+    }
+
+    private func pingLatencyText(pingMs: Double?, timedOut: Bool) -> String {
+        if let ms = pingMs {
+            return ms < 10 ? String(format: "%.1fms", ms) : String(format: "%.0fms", ms)
+        }
+        return timedOut ? "超时" : "—"
+    }
+
+    private func pingSparkBars(history: [Double?]) -> some View {
+        let validMax = max(60.0, history.compactMap { $0 }.max() ?? 60.0)
+        return HStack(alignment: .bottom, spacing: 1.8) {
+            ForEach(0..<12, id: \.self) { idx in
+                let item = idx < history.count ? history[idx] : nil
+                if let ms = item {
+                    let ratio = min(1.0, max(0.18, ms / validMax))
+                    let barColor: Color = ms < 50 ? DS.Colors.statusNormal : (ms <= 150 ? DS.Colors.statusNotice : DS.Colors.statusAnomaly)
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(barColor)
+                        .frame(width: 2.2, height: max(2.2, CGFloat(ratio) * 12.0))
+                } else {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Color.primary.opacity(0.12))
+                        .frame(width: 2.2, height: 2.2)
+                }
+            }
+        }
+    }
+}
+
+private struct PopoverAllIPsFloatingCardView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var diagnostics: NetworkDiagnosticsService
+    let maxHeight: CGFloat
+    @Binding var showAllIPsOverlay: Bool
+    @Binding var copiedFieldTag: String?
+    var onTriggerCopiedFeedback: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let masked = appState.settings.maskPublicIPs
+
+        let innerContent = VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DS.Colors.download)
+                Text("外网双栈出口 & 本机全部网卡地址")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+
+                Button {
+                    appState.settings.maskPublicIPs.toggle()
+                } label: {
+                    Image(systemName: masked ? "eye.slash" : "eye")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 18)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(masked ? "显示完整 IP 地址" : "隐藏部分 IP 地址")
+
+                Button {
+                    withAnimation(DS.Motion.hoverMicro) {
+                        showAllIPsOverlay = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 18)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭地址明细面板")
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("公网双栈出口（点击任一行立即复制）")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                detailIPCopyRow(
+                    badgeTitle: "直连宽带 IPv4",
+                    badgeTint: DS.Colors.upload,
+                    geoText: diagnostics.directGeoBadge?.displayText ?? "",
+                    rawIP: diagnostics.directPublicIP,
+                    tag: "ov_direct_v4"
+                )
+
+                if !diagnostics.directPublicIPv6.isEmpty {
+                    detailIPCopyRow(
+                        badgeTitle: "直连宽带 IPv6",
+                        badgeTint: DS.Colors.upload,
+                        geoText: diagnostics.directGeoBadgeV6?.displayText ?? "🇨🇳 IPv6",
+                        rawIP: diagnostics.directPublicIPv6,
+                        tag: "ov_direct_v6"
+                    )
+                }
+
+                detailIPCopyRow(
+                    badgeTitle: diagnostics.detectedProxyModeLabel != nil ? "代理出口 IPv4 (\(diagnostics.detectedProxyModeLabel!))" : "代理出口 IPv4",
+                    badgeTint: DS.Colors.download,
+                    geoText: diagnostics.proxyGeoBadge?.displayText ?? "",
+                    rawIP: diagnostics.proxyPublicIP,
+                    tag: "ov_proxy_v4"
+                )
+
+                if !diagnostics.proxyPublicIPv6.isEmpty {
+                    detailIPCopyRow(
+                        badgeTitle: "代理出口 IPv6",
+                        badgeTint: DS.Colors.download,
+                        geoText: diagnostics.proxyGeoBadgeV6?.displayText ?? "",
+                        rawIP: diagnostics.proxyPublicIPv6,
+                        tag: "ov_proxy_v6"
+                    )
+                }
+            }
+
+            Divider().opacity(0.6)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "本机物理网卡地址（共 \(diagnostics.localAddresses.count) 个）")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                if diagnostics.localAddresses.isEmpty {
+                    Text("未检测到活动物理网卡地址")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(diagnostics.localAddresses) { item in
+                        detailIPCopyRow(
+                            badgeTitle: "\(item.interfaceLabel) · \(item.kindBadge)",
+                            badgeTint: item.isPublic ? DS.Colors.statusNormal : (item.isIPv6 ? DS.Colors.lan : .secondary),
+                            geoText: item.flag,
+                            rawIP: item.address,
+                            tag: "ov_loc_\(item.id)"
+                        )
+                    }
+                }
+            }
+        }
+        .padding(DS.Space.sm)
+
+        ViewThatFits(in: .vertical) {
+            ipOverlayShell {
+                innerContent
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ipOverlayShell {
+                ScrollView(.vertical, showsIndicators: true) {
+                    innerContent
+                }
+                .frame(maxHeight: maxHeight)
+            }
+        }
+        .frame(maxHeight: maxHeight, alignment: .top)
+    }
+
+    private func ipOverlayShell<Body: View>(@ViewBuilder _ content: () -> Body) -> some View {
+        content()
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                        .fill(.ultraThickMaterial)
+                    RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                        .fill(DS.Colors.floatingPopoverSurface(colorScheme))
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                    .strokeBorder(DS.Colors.download.opacity(colorScheme == .dark ? 0.36 : 0.26), lineWidth: 1)
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.48 : 0.18),
+                radius: 14,
+                x: 0,
+                y: 8
+            )
+    }
+
+    private func detailIPCopyRow(
+        badgeTitle: String,
+        badgeTint: Color,
+        geoText: String,
+        rawIP: String,
+        tag: String
+    ) -> some View {
+        let isCopied = (copiedFieldTag == tag)
+        let canCopy = !rawIP.isEmpty && rawIP != "—" && !rawIP.contains("中") && !rawIP.contains("未开启") && !rawIP.contains("失败") && !rawIP.contains("超时")
+        let displayIP = isCopied ? "已复制 ✓" : Fmt.maskIP(rawIP, masked: appState.settings.maskPublicIPs)
+
+        return Button {
+            guard canCopy else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(rawIP, forType: .string)
+            onTriggerCopiedFeedback(tag)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(verbatim: badgeTitle)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(badgeTint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(badgeTint.opacity(0.13), in: Capsule())
+                        .lineLimit(1)
+
+                    if !geoText.isEmpty {
+                        Text(verbatim: geoText)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 2)
+
+                    if canCopy && !isCopied {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Text(verbatim: displayIP)
+                    .font(.system(size: 10.5, weight: isCopied ? .semibold : .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .foregroundStyle(isCopied ? DS.Colors.statusNormal : (canCopy ? .primary : .secondary))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4.5)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .dsPointingHand(canCopy)
+    }
+}
+
+private struct PopoverQuickDoctorButton: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var diagnostics: NetworkDiagnosticsService
+    let onDismissPopover: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let hasNetTrouble = diagnostics.pingTimedOut
+            || (!diagnostics.hardwareStatus.wifiConnected && !diagnostics.hardwareStatus.ethernetConnected)
+
+        Button {
+            onDismissPopover()
+            appState.requestedToolboxTab = .doctor
+            appState.openDashboard(section: .toolbox)
+        } label: {
+            HStack(spacing: 2.5) {
+                Image(systemName: hasNetTrouble ? "stethoscope" : "wrench.and.screwdriver")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(hasNetTrouble ? "排障" : "工具")
+                    .font(.system(size: 10.5, weight: hasNetTrouble ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(hasNetTrouble ? DS.Colors.statusAnomaly : .secondary)
+            .padding(.horizontal, 5.5)
+            .frame(height: 24)
+            .background(
+                (hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.14) : DS.Colors.subtleFill(colorScheme)),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.42) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .dsPointingHand()
+        .dsTooltip("打开 7 层断网智能排障医生与全能网络工具箱", id: "pop_qc_toolbox")
+    }
+}
+
+private struct PopoverFooterRefreshButton: View {
+    @ObservedObject var diagnostics: NetworkDiagnosticsService
+
+    var body: some View {
+        PopoverIconActionButton(
+            id: "pop_ft_refresh",
+            symbol: "arrow.clockwise",
+            tooltip: "刷新公网出口与硬件状态",
+            baseTint: diagnostics.isRefreshingIPs ? DS.Colors.download : .secondary
+        ) {
+            diagnostics.refreshNetworkAndIPs(force: true)
+        }
+    }
+}
+
+
+private struct PopoverFooterAIGuardButton: View {
+    let appState: AppState
+    @ObservedObject var aiGuard: AIGuardService
+    let onDismissPopover: () -> Void
+
+    var body: some View {
+        let hasDanger = aiGuard.activeDangerBanner != nil
+        let tint: Color = hasDanger
+            ? DS.Colors.statusAnomaly
+            : (aiGuard.isShieldEnabled ? DS.Colors.statusNormal : .secondary)
+
+        PopoverIconActionButton(
+            id: "pop_ft_aiguard",
+            symbol: "brain.head.profile",
+            tooltip: hasDanger ? "AI 出口保护发现风险，点击查看" : "打开 AI 出口保护",
+            baseTint: tint
+        ) {
+            onDismissPopover()
+            appState.openDashboard(section: .aiGuard)
+        }
     }
 }

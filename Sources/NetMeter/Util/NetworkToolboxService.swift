@@ -3,6 +3,7 @@ import CoreLocation
 import CoreWLAN
 import Darwin
 import Foundation
+import Network
 import Security
 
 // MARK: - 1. Visual MTR / Traceroute Models
@@ -215,6 +216,7 @@ final class NetworkToolboxService: ObservableObject {
     @Published var mtrHops: [MTRHopRow] = []
     @Published var isRunningMTR: Bool = false
     @Published var mtrStatusText: String = ""
+    @Published var mtrBypassProxy: Bool = true
 
     // 2. DNS Diff
     @Published var dnsDiffResults: [DNSResolverComparisonItem] = []
@@ -228,6 +230,8 @@ final class NetworkToolboxService: ObservableObject {
     // 4. Port Probe & Forwarding
     @Published var portProbeResults: [PortProbeItem] = []
     @Published var isProbingPorts: Bool = false
+    @Published var portScanBypassProxy: Bool = true
+    @Published var portScanResolvedSummary: String = ""
     @Published var portForwardRules: [LocalPortForwardRule] = []
 
     // 5. Route Lookup & Routing Table
@@ -253,10 +257,17 @@ final class NetworkToolboxService: ObservableObject {
     @Published var isScanningLAN: Bool = false
 
     @Published var toastBanner: (message: String, isError: Bool)? = nil
+    @Published var activeUserSpacePorts: Set<Int> = []
 
     private let workerQueue = DispatchQueue(label: "com.local.netmeter.toolbox", qos: .userInitiated)
     private var mtrTask: Task<Void, Never>? = nil
+    private var httpProbeTask: Task<Void, Never>? = nil
     private var toastTask: Task<Void, Never>? = nil
+    private var operationGeneration: UInt64 = 0
+    private let userSpaceRelayManager = UserSpaceTCPRelayManager()
+    private var userSpaceForwardingSessionArmed: Bool = false
+    private var didInstallPrivilegedPFRules: Bool = false
+    private var didMutateIPForwardingFromZero: Bool = false
 
     private static var storeURL: URL {
         Database.supportDir.appendingPathComponent("network_toolbox_store.json")
@@ -264,16 +275,43 @@ final class NetworkToolboxService: ObservableObject {
 
     init() {
         loadStore()
+        // 安全与升级兼容（R2-P1-03）：启动时仅读取已保存的转发配置，严禁未经用户当前会话显式点击「应用转发规则」就静默绑定 0.0.0.0 或本机端口
         syncLocationAuthFlags(wifiAuthCoordinator.currentStatus)
         wifiAuthCoordinator.onAuthorizationChanged = { [weak self] newStatus in
             guard let self else { return }
             let wasAuthed = self.wifiLocationAuthorized
             self.syncLocationAuthFlags(newStatus)
             if self.wifiLocationAuthorized && !wasAuthed {
+                LocationDetector.clearRedactedSSIDCache()
                 self.showToast("已获定位授权，正在刷新真实 Wi‑Fi 名称…")
                 self.scanWiFiChannels()
             }
         }
+    }
+
+    /// 应用退出或统一回收时停止全部活跃探测任务与本机用户态端口转发监听器
+    func stopAllActiveOperations() {
+        operationGeneration &+= 1
+        mtrTask?.cancel()
+        mtrTask = nil
+        isRunningMTR = false
+
+        httpProbeTask?.cancel()
+        httpProbeTask = nil
+        isProbingHTTP = false
+
+        toastTask?.cancel()
+        toastTask = nil
+
+        isQueryingDNS = false
+        isProbingPorts = false
+        isLoadingRoutes = false
+        isScanningWiFi = false
+        isScanningLAN = false
+
+        userSpaceForwardingSessionArmed = false
+        activeUserSpacePorts.removeAll()
+        userSpaceRelayManager.stopAll()
     }
 
     private func syncLocationAuthFlags(_ status: CLAuthorizationStatus) {
@@ -336,41 +374,48 @@ final class NetworkToolboxService: ObservableObject {
         mtrTask?.cancel()
         isRunningMTR = true
         mtrHops = []
-        mtrStatusText = "正在探测前往 \(host) 的路由跳点…"
+        let primaryBSD = diagnostics.detail(for: diagnostics.primaryInterfaceKind).bsdName
+        let physBSD = primaryBSD.isEmpty ? (NetworkInfoReader.primaryPhysicalInterface() ?? "en0") : primaryBSD
+        let useBypass = mtrBypassProxy && host != "127.0.0.1" && host.lowercased() != "localhost"
+        mtrStatusText = useBypass
+            ? "正在通过物理网卡 \(physBSD) 解析并探测前往 \(host) 的真实路由跳点…"
+            : "正在探测前往 \(host) 的路由跳点…"
 
         mtrTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let initialHops = await Task.detached(priority: .userInitiated) {
-                Self.discoverTracerouteHopsSync(host: host)
+            let bindBSD = useBypass ? physBSD : ""
+            let (resolvedIP, initialHops) = await Task.detached(priority: .userInitiated) { () -> (String, [MTRHopRow]) in
+                let realTarget = Self.resolveRealTargetIPv4(host: host, physBSD: physBSD, bypassProxy: useBypass) ?? host
+                let hops = Self.discoverTracerouteHopsSync(host: realTarget, bindInterfaceBSD: bindBSD)
+                return (realTarget, hops)
             }.value
 
             guard !Task.isCancelled else { return }
-            if initialHops.isEmpty {
+            let validHopIPs = initialHops.map(\.ipAddress).filter { $0 != "*" }
+            if initialHops.isEmpty || validHopIPs.isEmpty {
+                self.mtrHops = []
                 self.isRunningMTR = false
-                self.mtrStatusText = "未能获取到路由路径，请检查网络连接或目标地址。"
+                self.mtrStatusText = useBypass
+                    ? "未能获取前往 \(host) (\(resolvedIP)) 的逐跳路由响应（上游网关或运营商屏蔽了 ICMP 超时回显）。"
+                    : "当前代理虚拟网卡不返回逐跳路由节点，请开启右上角「绕过代理直连追踪」探测真实物理骨干路径。"
                 return
             }
 
             self.mtrHops = initialHops
-            let hopIPs = initialHops.map(\.ipAddress).filter { $0 != "*" }
-            diagnostics.prefetchGeoBadges(for: hopIPs)
+            diagnostics.prefetchGeoBadges(for: validHopIPs)
 
-            // 连续执行 4 轮并发逐跳 Ping 采样，动态刷新最小/平均/最大延迟、抖动与丢包率
+            // 连续执行 4 轮并发逐跳直接 ICMP Ping 采样（绑定同一物理网卡避免被 TUN 劫持）
             var samplesByHop: [Int: [Double?]] = [:]
             for h in initialHops {
-                if let firstMs = h.avgMs {
-                    samplesByHop[h.hopNumber] = [firstMs]
-                } else {
-                    samplesByHop[h.hopNumber] = []
-                }
+                samplesByHop[h.hopNumber] = []
             }
 
             for round in 1...4 {
                 guard !Task.isCancelled else { break }
-                self.mtrStatusText = "正在持续采样各跳延迟与丢包率（第 \(round)/4 轮）…"
+                self.mtrStatusText = "目标 \(resolvedIP) · 正在采样各跳延迟与丢包率（第 \(round)/4 轮）…"
                 let currentHops = self.mtrHops
                 let roundResults = await Task.detached(priority: .userInitiated) {
-                    Self.pingAllHopsOnceSync(hops: currentHops)
+                    Self.pingAllHopsOnceSync(hops: currentHops, bindInterfaceBSD: bindBSD)
                 }.value
                 guard !Task.isCancelled else { break }
 
@@ -408,7 +453,8 @@ final class NetworkToolboxService: ObservableObject {
 
             if !Task.isCancelled {
                 self.isRunningMTR = false
-                self.mtrStatusText = "已完成 \(self.mtrHops.count) 跳路由质量追踪"
+                let respondedCount = self.mtrHops.filter { $0.ipAddress != "*" }.count
+                self.mtrStatusText = "已完成 \(self.mtrHops.count) 跳路由质量追踪（共识别 \(respondedCount) 个响应节点 · 目标 \(resolvedIP)）"
             }
         }
     }
@@ -420,14 +466,40 @@ final class NetworkToolboxService: ObservableObject {
         mtrStatusText = "已停止追踪"
     }
 
-    private nonisolated static func discoverTracerouteHopsSync(host: String) -> [MTRHopRow] {
+    private nonisolated static func discoverTracerouteHopsSync(host: String, bindInterfaceBSD: String = "") -> [MTRHopRow] {
+        let udpRows = runSingleTracerouteAttempt(host: host, bindInterfaceBSD: bindInterfaceBSD, useICMP: false)
+        let udpValidCount = udpRows.filter { $0.ipAddress != "*" }.count
+        if udpValidCount >= 2 {
+            return udpRows
+        }
+        // 当高端口 UDP 探测被防火墙静默过滤仅剩首跳或全 * 时，自动切换 ICMP Echo 探测重试
+        let icmpRows = runSingleTracerouteAttempt(host: host, bindInterfaceBSD: bindInterfaceBSD, useICMP: true)
+        let icmpValidCount = icmpRows.filter { $0.ipAddress != "*" }.count
+        return icmpValidCount > udpValidCount ? icmpRows : udpRows
+    }
+
+    private nonisolated static func runSingleTracerouteAttempt(
+        host: String,
+        bindInterfaceBSD: String,
+        useICMP: Bool
+    ) -> [MTRHopRow] {
+        var args = ["-n"]
+        if useICMP {
+            args += ["-P", "icmp"]
+        }
+        if !bindInterfaceBSD.isEmpty && bindInterfaceBSD != "—" {
+            args += ["-i", bindInterfaceBSD]
+        }
+        args += ["-q", "1", "-w", "1", "-m", "22", host]
+
         guard let out = SafeProcessRunner.run(
             executable: "/usr/sbin/traceroute",
-            arguments: ["-n", "-q", "1", "-w", "1", "-m", "20", host],
-            timeout: 18.0
-        ), let text = String(data: out.stdout, encoding: .utf8) else {
+            arguments: args,
+            timeout: 20.0
+        ) else {
             return []
         }
+        let text = String(decoding: out.stdout, as: UTF8.self)
 
         var rows: [MTRHopRow] = []
         let lines = text.split(whereSeparator: \.isNewline)
@@ -471,21 +543,25 @@ final class NetworkToolboxService: ObservableObject {
                 ))
             }
         }
-        // 裁剪末尾连续全 * 空跳（保留有效目标后的最多 1 个超时跳）
-        while rows.count > 2, rows.last?.ipAddress == "*", rows[rows.count - 2].ipAddress == "*" {
+        // 若所有跳均为 * 无任何真实路由器响应，返回空数组交由上层给出明确引导，杜绝展示两条无意义的 *
+        guard rows.contains(where: { $0.ipAddress != "*" }) else {
+            return []
+        }
+        while rows.count > 1, rows.last?.ipAddress == "*" {
             rows.removeLast()
         }
         if let lastIdx = rows.indices.last, rows[lastIdx].ipAddress != "*" {
-            rows[lastIdx].stageHint = "目标节点"
+            rows[lastIdx].stageHint = "目标可达最远节点"
         }
         return rows
     }
 
     private nonisolated static func classifyHopStage(hopNo: Int, ip: String) -> String {
-        if hopNo == 1 && (ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.") || ip.hasPrefix("198.18.")) {
-            return ip.hasPrefix("198.18.") ? "本地 TUN 虚拟网关" : "本机路由器网关"
+        let isV6 = ip.contains(":")
+        if hopNo == 1 && (LANClassifier.isPrivateV4(ip) || LANClassifier.isFakeIP(ip, isV6: isV6)) {
+            return LANClassifier.isFakeIP(ip, isV6: isV6) ? "本地 TUN 虚拟网关" : "本机路由器网关"
         }
-        if ip.hasPrefix("100.64.") || ip.hasPrefix("10.") || ip.hasPrefix("192.168.") || ip.hasPrefix("172.16.") || ip.hasPrefix("172.2") {
+        if LANClassifier.isOverlayOrCGNAT(ip, isV6: isV6) || LANClassifier.isPrivateV4(ip) {
             return "运营商内网 / CGNAT"
         }
         if hopNo <= 4 {
@@ -494,7 +570,7 @@ final class NetworkToolboxService: ObservableObject {
         return "骨干传输节点"
     }
 
-    private nonisolated static func pingAllHopsOnceSync(hops: [MTRHopRow]) -> [Int: Double?] {
+    private nonisolated static func pingAllHopsOnceSync(hops: [MTRHopRow], bindInterfaceBSD: String = "") -> [Int: Double?] {
         let group = DispatchGroup()
         let lock = NSLock()
         var out: [Int: Double?] = [:]
@@ -505,13 +581,18 @@ final class NetworkToolboxService: ObservableObject {
             let hopNo = h.hopNumber
             DispatchQueue.global(qos: .userInitiated).async {
                 var rtt: Double? = nil
+                var pingArgs = ["-n"]
+                if !bindInterfaceBSD.isEmpty && bindInterfaceBSD != "—" {
+                    pingArgs += ["-b", bindInterfaceBSD]
+                }
+                pingArgs += ["-c", "1", "-W", "850", ip]
                 if let res = SafeProcessRunner.run(
                     executable: "/sbin/ping",
-                    arguments: ["-n", "-c", "1", "-W", "800", ip],
-                    timeout: 1.4
+                    arguments: pingArgs,
+                    timeout: 1.5
                 ), !res.timedOut, res.status == 0,
-                   let str = String(data: res.stdout, encoding: .utf8),
-                   let timeRange = str.range(of: "time=") {
+                   let timeRange = String(decoding: res.stdout, as: UTF8.self).range(of: "time=") {
+                    let str = String(decoding: res.stdout, as: UTF8.self)
                     let after = str[timeRange.upperBound...]
                     let numStr = after.prefix { $0.isNumber || $0 == "." }
                     rtt = Double(numStr)
@@ -534,6 +615,7 @@ final class NetworkToolboxService: ObservableObject {
             showToast("请输入要查询的域名", isError: true)
             return
         }
+        let gen = operationGeneration
         isQueryingDNS = true
         dnsDiffResults = []
         dnsDiffVerdict = ""
@@ -566,7 +648,7 @@ final class NetworkToolboxService: ObservableObject {
                     var note: String? = nil
                     if ans.latencyMs == nil {
                         note = "请求超时"
-                    } else if ans.records.contains(where: { $0.hasPrefix("198.18.") || $0.hasPrefix("198.19.") }) {
+                    } else if ans.records.contains(where: { LANClassifier.isFakeIP($0, isV6: $0.contains(":")) }) {
                         note = "本地 TUN Fake-IP 接管"
                     } else if ans.records.contains(where: { $0 == "0.0.0.0" || $0 == "127.0.0.1" || $0 == "::" }) {
                         note = "疑似屏蔽或本地回环劫持"
@@ -593,7 +675,7 @@ final class NetworkToolboxService: ObservableObject {
 
             let verdict = Self.evaluateDNSVerdict(items: items, recordType: recordType)
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.operationGeneration == gen else { return }
                 self.dnsDiffResults = items
                 self.dnsDiffVerdict = verdict
                 self.isQueryingDNS = false
@@ -635,18 +717,20 @@ final class NetworkToolboxService: ObservableObject {
             return
         }
 
+        httpProbeTask?.cancel()
+        let gen = operationGeneration
         isProbingHTTP = true
         httpResult = nil
 
-        Task { @MainActor [weak self] in
+        httpProbeTask = Task { @MainActor [weak self] in
             let res = await Task.detached(priority: .userInitiated) { () -> HTTPTimingResult in
                 let collector = HTTPProbeMetricsDelegate()
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 10
-            config.timeoutIntervalForResource = 12
-            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            let session = URLSession(configuration: config, delegate: collector, delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 10
+                config.timeoutIntervalForResource = 12
+                config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                let session = URLSession(configuration: config, delegate: collector, delegateQueue: nil)
+                defer { session.finishTasksAndInvalidate() }
 
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
@@ -724,31 +808,42 @@ final class NetworkToolboxService: ObservableObject {
                 )
             }.value
 
-            self?.httpResult = res
-            self?.isProbingHTTP = false
+            guard let self, !Task.isCancelled, self.operationGeneration == gen else { return }
+            self.httpResult = res
+            self.isProbingHTTP = false
         }
     }
 
     // MARK: - 4. TCP Port Scanner & Local Port Forwarding
 
-    func runPortScan(host: String, portsInput: String) {
+    func runPortScan(host: String, portsInput: String, preferredPhysicalBSD: String = "") {
         let target = Self.sanitizeHostInput(host)
         let ports = Self.parsePortList(portsInput)
         guard !target.isEmpty, !ports.isEmpty else {
             showToast("请输入目标主机与有效端口（如 22, 80, 443, 8080）", isError: true)
             return
         }
+        let gen = operationGeneration
         isProbingPorts = true
         portProbeResults = []
+        portScanResolvedSummary = ""
+
+        let physBSD = preferredPhysicalBSD.isEmpty ? (NetworkInfoReader.primaryPhysicalInterface() ?? "en0") : preferredPhysicalBSD
+        let isLoopback = target == "127.0.0.1" || target.lowercased() == "localhost" || target == "::1"
+        let useBypass = !isLoopback && portScanBypassProxy
 
         workerQueue.async { [weak self] in
-            guard let resolvedIP = Self.resolveIPv4String(host: target) else {
+            guard let resolvedIP = Self.resolveRealTargetIPv4(host: target, physBSD: physBSD, bypassProxy: useBypass) else {
                 DispatchQueue.main.async {
-                    self?.isProbingPorts = false
-                    self?.showToast("无法解析目标主机地址：\(target)", isError: true)
+                    guard let self, self.operationGeneration == gen else { return }
+                    self.isProbingPorts = false
+                    self.showToast("无法解析目标主机地址：\(target)", isError: true)
                 }
                 return
             }
+
+            let bindBSD = useBypass ? physBSD : ""
+            let timeoutMs: Int32 = isLoopback ? 550 : 1800
 
             let group = DispatchGroup()
             let lock = NSLock()
@@ -757,7 +852,12 @@ final class NetworkToolboxService: ObservableObject {
             for p in ports {
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let rtt = Self.measureTCPConnectMs(ipv4: resolvedIP, port: p, timeoutMs: 1100)
+                    let rtt = Self.measureTCPConnectMs(
+                        ipv4: resolvedIP,
+                        port: p,
+                        timeoutMs: timeoutMs,
+                        bindInterfaceBSD: bindBSD
+                    )
                     let item = PortProbeItem(
                         port: p,
                         serviceName: Self.commonPortServiceName(p),
@@ -776,9 +876,17 @@ final class NetworkToolboxService: ObservableObject {
                 return a.port < b.port
             }
 
+            let openCount = items.filter(\.isOpen).count
+            let routeNote = isLoopback
+                ? "本机回环探测"
+                : (useBypass ? "已绑定物理网卡 \(physBSD) 绕过代理直测" : "经系统当前路由探测")
+            let summary = "目标 \(resolvedIP) · \(routeNote) · 开放 \(openCount)/\(items.count) 个端口"
+
             DispatchQueue.main.async {
-                self?.portProbeResults = items
-                self?.isProbingPorts = false
+                guard let self, self.operationGeneration == gen else { return }
+                self.portProbeResults = items
+                self.portScanResolvedSummary = summary
+                self.isProbingPorts = false
             }
         }
     }
@@ -786,6 +894,14 @@ final class NetworkToolboxService: ObservableObject {
     func addPortForwardRule(title: String, listenPort: Int, targetHost: String, targetPort: Int, exposeToLAN: Bool = false) {
         guard listenPort > 0 && listenPort <= 65535 && targetPort > 0 && targetPort <= 65535 else {
             showToast("端口号需在 1 ~ 65535 之间", isError: true)
+            return
+        }
+        if listenPort == targetPort && (targetHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || targetHost.trimmingCharacters(in: .whitespacesAndNewlines) == "127.0.0.1") {
+            showToast("本机监听端口与本机目标端口不能相同（会导致自环连接）", isError: true)
+            return
+        }
+        if portForwardRules.contains(where: { $0.listenPort == listenPort }) {
+            showToast("监听端口 \(listenPort) 已存在规则，请先删除或修改原规则", isError: true)
             return
         }
         let cleanHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "127.0.0.1" : targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -809,64 +925,152 @@ final class NetworkToolboxService: ObservableObject {
         )
         portForwardRules.append(rule)
         saveStore()
+        if userSpaceForwardingSessionArmed {
+            syncUserSpacePortForwarders(notifyErrors: true, announceReady: true)
+        } else if listenPort >= 1024 {
+            showToast("规则已保存，请点击「应用规则生效」启动监听（未点击前不会自动开放端口）")
+        } else {
+            showToast("特权端口 (\(listenPort) < 1024) 规则已保存，请点击「应用规则生效」授权启动")
+        }
     }
 
     func togglePortForwardRule(id: String) {
         guard let idx = portForwardRules.firstIndex(where: { $0.id == id }) else { return }
         portForwardRules[idx].isEnabled.toggle()
+        let rule = portForwardRules[idx]
         saveStore()
+        if userSpaceForwardingSessionArmed {
+            syncUserSpacePortForwarders(notifyErrors: rule.isEnabled, announceReady: rule.isEnabled)
+            if !rule.isEnabled && rule.listenPort >= 1024 {
+                showToast("已停止端口 :\(rule.listenPort) 转发监听")
+            }
+        } else {
+            showToast(rule.isEnabled ? "规则已勾选启用，请点击「应用规则生效」激活监听" : "规则已设为禁用")
+        }
     }
 
     func removePortForwardRule(id: String) {
+        let removed = portForwardRules.first(where: { $0.id == id })
         portForwardRules.removeAll { $0.id == id }
         saveStore()
+        if userSpaceForwardingSessionArmed {
+            syncUserSpacePortForwarders(notifyErrors: false, announceReady: false)
+        }
+        if let r = removed {
+            activeUserSpacePorts.remove(r.listenPort)
+            showToast("已移除端口 :\(r.listenPort) 规则")
+        }
     }
 
-    private var didEnableIPForwarding: Bool = false
+    private func syncUserSpacePortForwarders(notifyErrors: Bool, announceReady: Bool) {
+        let userSpaceEnabled = userSpaceForwardingSessionArmed
+            ? portForwardRules.filter { $0.isEnabled && $0.listenPort >= 1024 && $0.listenPort <= 65535 }
+            : []
+        userSpaceRelayManager.reconcile(
+            rules: userSpaceEnabled,
+            onListenerReady: { [weak self] readyPort, exposeToLAN in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.activeUserSpacePorts.insert(readyPort)
+                    if announceReady {
+                        let scope = exposeToLAN ? "0.0.0.0 (含局域网)" : "127.0.0.1 (仅本机)"
+                        self.showToast("端口转发监听已就绪：\(scope):\(readyPort)")
+                    }
+                }
+            },
+            onListenerTerminated: { [weak self] stoppedPort in
+                Task { @MainActor [weak self] in
+                    self?.activeUserSpacePorts.remove(stoppedPort)
+                }
+            },
+            onListenerError: { [weak self] failedPort, errDesc in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.activeUserSpacePorts.remove(failedPort)
+                    if notifyErrors {
+                        self.showToast("端口 :\(failedPort) 监听启动失败：\(errDesc)", isError: true)
+                    }
+                }
+            }
+        )
+    }
 
     func applyPortForwardRulesToPF() {
         let enabled = portForwardRules.filter(\.isEnabled)
-        let shouldRestoreForwarding = didEnableIPForwarding
-        workerQueue.async { [weak self] in
-            if enabled.isEmpty {
-                var clearCmd = "/sbin/pfctl -a com.apple/netmeter_pf -F all"
-                if shouldRestoreForwarding {
-                    clearCmd += " && /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null"
-                }
-                let res = PrivilegedShellExecutor.runElevatedShellScript(clearCmd)
-                DispatchQueue.main.async {
-                    if res.succeeded {
-                        self?.didEnableIPForwarding = false
-                        self?.showToast("已清空本机端口转发规则")
-                    } else if let e = res.errorMessage {
-                        self?.showToast(e, isError: true)
-                    }
+        for r in enabled {
+            var checkV4 = in_addr()
+            guard r.listenPort > 0 && r.listenPort <= 65535,
+                  r.targetPort > 0 && r.targetPort <= 65535,
+                  inet_pton(AF_INET, r.targetHost, &checkV4) == 1 else {
+                showToast("存在格式非法的端口转发规则（\(r.targetHost)），已拒绝执行", isError: true)
+                return
+            }
+        }
+
+        // 1. 所有 >= 1024 的规则在用户显式点击应用后，通过进程内 NWListener + NWConnection 纯用户态转发（零 root 弹窗、零全局 ip.forwarding 修改）
+        let userSpaceRules = enabled.filter { $0.listenPort >= 1024 }
+        let privilegedRules = enabled.filter { $0.listenPort < 1024 }
+        userSpaceForwardingSessionArmed = !userSpaceRules.isEmpty
+        syncUserSpacePortForwarders(notifyErrors: true, announceReady: true)
+
+        // 2. 若无 < 1024 的特权端口规则，且此前也未安装过 PF 内核锚点，无需触发任何管理员密码弹窗！
+        if privilegedRules.isEmpty {
+            if !didInstallPrivilegedPFRules {
+                if userSpaceRules.isEmpty {
+                    showToast("已停止全部本机端口转发监听")
                 }
                 return
             }
 
+            let restoreZero = didMutateIPForwardingFromZero
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var clearCmd = "/sbin/pfctl -a com.apple/netmeter_pf -F all"
+                if restoreZero {
+                    clearCmd += " && /usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null"
+                }
+                let res = PrivilegedShellExecutor.runElevatedShellScript(clearCmd)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if res.succeeded {
+                        self.didInstallPrivilegedPFRules = false
+                        self.didMutateIPForwardingFromZero = false
+                        if userSpaceRules.isEmpty {
+                            self.showToast("已清空特权 PF 规则并停止全部端口转发")
+                        } else {
+                            self.showToast("已清空特权 PF 规则，并保留 \(userSpaceRules.count) 条用户态转发运行")
+                        }
+                    } else if let e = res.errorMessage {
+                        self.showToast(e, isError: true)
+                    }
+                }
+            }
+            return
+        }
+
+        // 3. 仅当用户显式启用了 < 1024 的特权监听端口时，才在并发后台队列通过 PF 锚点下发，且提前读取原 ip.forwarding 防覆盖 Docker/共享
+        let previousMutatedZero = didMutateIPForwardingFromZero
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var lines: [String] = []
             var needsLANForwarding = false
             let activeLANBSD = NetworkInfoReader.primaryPhysicalInterface() ?? "en0"
             let safeLANBSD = activeLANBSD.filter { $0.isLetter || $0.isNumber || $0 == "_" }
 
-            for r in enabled {
-                var checkV4 = in_addr()
-                guard r.listenPort > 0 && r.listenPort <= 65535,
-                      r.targetPort > 0 && r.targetPort <= 65535,
-                      inet_pton(AF_INET, r.targetHost, &checkV4) == 1 else {
-                    DispatchQueue.main.async {
-                        self?.showToast("存在格式非法的端口转发规则（\(r.targetHost)），已拒绝执行", isError: true)
-                    }
-                    return
-                }
-                // 默认严格限制在 lo0 本地回环，绝不向公共 Wi-Fi 暴露开发端口；仅当用户显式开启局域网暴露时绑定当前物理网卡
+            for r in privilegedRules {
                 lines.append("rdr pass on lo0 inet proto tcp from 127.0.0.0/8 to 127.0.0.0/8 port \(r.listenPort) -> \(r.targetHost) port \(r.targetPort)")
                 if r.exposeToLAN && !safeLANBSD.isEmpty {
                     needsLANForwarding = true
                     lines.append("rdr pass on \(safeLANBSD) inet proto tcp from any to any port \(r.listenPort) -> \(r.targetHost) port \(r.targetPort)")
                 }
             }
+
+            let preForwardingWasZero: Bool = {
+                guard let out = SafeProcessRunner.run(executable: "/usr/sbin/sysctl", arguments: ["-n", "net.inet.ip.forwarding"], timeout: 1.5),
+                      !out.timedOut,
+                      let txt = String(data: out.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                    return false
+                }
+                return txt == "0"
+            }()
 
             let confText = lines.joined(separator: "\n") + "\n"
             let b64 = Data(confText.utf8).base64EncodedString()
@@ -875,20 +1079,23 @@ final class NetworkToolboxService: ObservableObject {
                 "(/sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -q 'Status: Enabled' || /sbin/pfctl -E >/dev/null 2>&1 || true)",
                 "printf '%s' '\(b64)' | /usr/bin/base64 -D | /sbin/pfctl -a com.apple/netmeter_pf -f -"
             ]
-            if needsLANForwarding {
+            let willMutateFromZero = needsLANForwarding && (preForwardingWasZero || previousMutatedZero)
+            if needsLANForwarding && preForwardingWasZero {
                 scriptParts.insert("/usr/sbin/sysctl -w net.inet.ip.forwarding=1 >/dev/null", at: 1)
-            } else if shouldRestoreForwarding {
+            } else if !needsLANForwarding && previousMutatedZero {
                 scriptParts.append("/usr/sbin/sysctl -w net.inet.ip.forwarding=0 >/dev/null")
             }
 
             let res = PrivilegedShellExecutor.runElevatedShellScript(scriptParts.joined(separator: " && "))
             DispatchQueue.main.async {
+                guard let self else { return }
                 if res.succeeded {
-                    self?.didEnableIPForwarding = needsLANForwarding
-                    let scopeNote = needsLANForwarding ? "（含局域网暴露）" : "（仅本机回环安全隔离）"
-                    self?.showToast("已激活 \(enabled.count) 条端口转发规则\(scopeNote)")
+                    self.didInstallPrivilegedPFRules = true
+                    self.didMutateIPForwardingFromZero = willMutateFromZero
+                    let totalCount = userSpaceRules.count + privilegedRules.count
+                    self.showToast("已激活 \(totalCount) 条端口转发规则（含 \(privilegedRules.count) 条特权端口 PF 规则）")
                 } else if let e = res.errorMessage {
-                    self?.showToast(e, isError: true)
+                    self.showToast(e, isError: true)
                 }
             }
         }
@@ -931,7 +1138,7 @@ final class NetworkToolboxService: ObservableObject {
             } else if isTunnel {
                 verdict = "经虚拟隧道网卡 (\(iface)) 路由分流（如 Clash TUN / Tailscale / 企业 VPN）"
             } else if iface.hasPrefix("en") {
-                if resolvedIP.hasPrefix("192.168.") || resolvedIP.hasPrefix("10.") || resolvedIP.hasPrefix("172.") {
+                if LANClassifier.isPrivateV4(resolvedIP) {
                     verdict = "经物理网卡 (\(iface)) 局域网内网直达"
                 } else {
                     verdict = "经物理网卡 (\(iface)) 路由器网关 (\(gateway)) 宽带直连出网"
@@ -1167,10 +1374,10 @@ final class NetworkToolboxService: ObservableObject {
 
     // MARK: - 7. LAN Devices Discovery, Favorites, Port Probe & Wake-on-LAN
 
-    func scanLANDevices(localIP: String) {
+    func scanLANDevices(localIP: String, gatewayIP: String = "") {
         guard !isScanningLAN else { return }
         isScanningLAN = true
-        LANScanner.scanAsync(localIP: localIP) { [weak self] list in
+        LANScanner.scanAsync(localIP: localIP, gatewayIP: gatewayIP) { [weak self] list in
             guard let self else { return }
             self.discoveredLANDevices = list
             // 同步更新已收藏设备的最新 IP
@@ -1244,7 +1451,7 @@ final class NetworkToolboxService: ObservableObject {
         }
     }
 
-    /// 原生零依赖 UDP 广播发送 102 字节 Wake-on-LAN 魔术包（同时向全局广播与子网广播端口 9/7 投递）
+    /// 原生零依赖 UDP 广播发送 102 字节 Wake-on-LAN 魔术包（在后台并发队列执行 sendto，不阻塞主线程）
     func sendWakeOnLAN(macAddress: String, hintIP: String = "") {
         let hexBytes = Self.parseMACBytes(macAddress)
         guard hexBytes.count == 6 else {
@@ -1252,51 +1459,60 @@ final class NetworkToolboxService: ObservableObject {
             return
         }
 
-        var magicPacket = [UInt8](repeating: 0xFF, count: 6)
+        var packet = [UInt8](repeating: 0xFF, count: 6)
         for _ in 0..<16 {
-            magicPacket.append(contentsOf: hexBytes)
+            packet.append(contentsOf: hexBytes)
         }
+        let magicPacket = packet
 
-        var broadcastTargets = ["255.255.255.255"]
+        var targets = ["255.255.255.255"]
         let parts = hintIP.split(separator: ".")
         if parts.count == 4 {
             let subnetBcast = "\(parts[0]).\(parts[1]).\(parts[2]).255"
-            if !broadcastTargets.contains(subnetBcast) {
-                broadcastTargets.append(subnetBcast)
+            if !targets.contains(subnetBcast) {
+                targets.append(subnetBcast)
             }
         }
+        let broadcastTargets = targets
+        let displayMAC = Self.normalizeMAC(macAddress)
 
-        var sentOK = false
-        let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        if sock >= 0 {
-            defer { close(sock) }
-            var yes: Int32 = 1
-            setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var sentOK = false
+            let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            if sock >= 0 {
+                defer { close(sock) }
+                var yes: Int32 = 1
+                setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-            for bcast in broadcastTargets {
-                for port: UInt16 in [9, 7] {
-                    var addr = sockaddr_in()
-                    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                    addr.sin_family = sa_family_t(AF_INET)
-                    addr.sin_port = in_port_t(port.bigEndian)
-                    if inet_pton(AF_INET, bcast, &addr.sin_addr) == 1 {
-                        let n = magicPacket.withUnsafeBytes { rawBuf in
-                            withUnsafePointer(to: &addr) {
-                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                                    sendto(sock, rawBuf.baseAddress, magicPacket.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                for bcast in broadcastTargets {
+                    for port: UInt16 in [9, 7] {
+                        var addr = sockaddr_in()
+                        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                        addr.sin_family = sa_family_t(AF_INET)
+                        addr.sin_port = in_port_t(port.bigEndian)
+                        if inet_pton(AF_INET, bcast, &addr.sin_addr) == 1 {
+                            let n = magicPacket.withUnsafeBytes { rawBuf in
+                                withUnsafePointer(to: &addr) {
+                                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                                        sendto(sock, rawBuf.baseAddress, magicPacket.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                    }
                                 }
                             }
+                            if n == magicPacket.count { sentOK = true }
                         }
-                        if n == magicPacket.count { sentOK = true }
                     }
                 }
             }
-        }
 
-        if sentOK {
-            showToast("已向 \(Self.normalizeMAC(macAddress)) 发送远程唤醒 (WoL) 魔术包")
-        } else {
-            showToast("发送唤醒包失败，请检查局域网连接", isError: true)
+            let ok = sentOK
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.showToast("已向 \(displayMAC) 发送远程唤醒 (WoL) 魔术包")
+                } else {
+                    self.showToast("发送唤醒包失败，请检查局域网连接", isError: true)
+                }
+            }
         }
     }
 
@@ -1391,6 +1607,37 @@ final class NetworkToolboxService: ObservableObject {
         }
     }
 
+    /// 优先通过绑定物理网卡的原生 UDP DNS 解析真实 IPv4，彻底规避 Clash TUN / Surge 返回 198.18.0.0/15 Fake-IP 导致端口探测与 MTR 落入本地虚拟网卡
+    private nonisolated static func resolveRealTargetIPv4(host: String, physBSD: String, bypassProxy: Bool) -> String? {
+        if host.lowercased() == "localhost" { return "127.0.0.1" }
+        var checkAddr = in_addr()
+        if inet_pton(AF_INET, host, &checkAddr) == 1 {
+            return host
+        }
+        if bypassProxy && !physBSD.isEmpty && physBSD != "—" {
+            if let realIP = NetworkDiagnosticsService.resolveHostViaBoundUDPDNS(host, interfaceBSD: physBSD, ipv6: false),
+               !LANClassifier.isFakeIP(realIP, isV6: false) {
+                return realIP
+            }
+        }
+        if let sysIP = resolveIPv4String(host: host) {
+            if !bypassProxy || !LANClassifier.isFakeIP(sysIP, isV6: false) {
+                return sysIP
+            }
+            // 系统 getaddrinfo 被劫持返回了 Fake-IP：向公共权威 DNS (223.5.5.5 / 1.1.1.1) 直查真实 A 记录
+            for server in ["223.5.5.5", "1.1.1.1", "8.8.8.8"] {
+                let res = queryUDPDNSRecords(serverIP: server, domain: host, qtype: 1, timeoutMs: 1200)
+                if let valid = res.records.first(where: { ip in
+                    var a = in_addr()
+                    return inet_pton(AF_INET, ip, &a) == 1 && !LANClassifier.isFakeIP(ip, isV6: false)
+                }) {
+                    return valid
+                }
+            }
+        }
+        return nil
+    }
+
     private nonisolated static func resolveIPv4String(host: String) -> String? {
         var checkAddr = in_addr()
         if inet_pton(AF_INET, host, &checkAddr) == 1 {
@@ -1409,10 +1656,26 @@ final class NetworkToolboxService: ObservableObject {
         return String(cString: buf)
     }
 
-    private nonisolated static func measureTCPConnectMs(ipv4: String, port: Int, timeoutMs: Int32) -> Double? {
+    private nonisolated static func measureTCPConnectMs(
+        ipv4: String,
+        port: Int,
+        timeoutMs: Int32,
+        bindInterfaceBSD: String = ""
+    ) -> Double? {
         let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard sock >= 0 else { return nil }
         defer { close(sock) }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        if !bindInterfaceBSD.isEmpty && bindInterfaceBSD != "—" && !ipv4.hasPrefix("127.") {
+            let ifIdx = if_nametoindex(bindInterfaceBSD)
+            if ifIdx > 0 {
+                var idx = ifIdx
+                _ = setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+            }
+        }
 
         let flags = fcntl(sock, F_GETFL, 0)
         _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
@@ -1429,20 +1692,45 @@ final class NetworkToolboxService: ObservableObject {
                 connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
+
+        var handshakeMs: Double? = nil
         if rc == 0 {
-            return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            handshakeMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+        } else if errno == EINPROGRESS {
+            var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+            let pr = poll(&pfd, 1, timeoutMs)
+            let t1 = DispatchTime.now().uptimeNanoseconds
+            if pr > 0 && (pfd.revents & Int16(POLLOUT)) != 0 {
+                var soErr: Int32 = 0
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                if getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0 {
+                    handshakeMs = Double(t1 - t0) / 1_000_000.0
+                }
+            }
         }
-        guard errno == EINPROGRESS else { return nil }
 
-        var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
-        let pr = poll(&pfd, 1, timeoutMs)
-        let t1 = DispatchTime.now().uptimeNanoseconds
-        guard pr > 0 && (pfd.revents & Int16(POLLOUT)) != 0 else { return nil }
+        guard let ms = handshakeMs else { return nil }
 
-        var soErr: Int32 = 0
-        var len = socklen_t(MemoryLayout<Int32>.size)
-        guard getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0, soErr == 0 else { return nil }
-        return Double(t1 - t0) / 1_000_000.0
+        // 当用户主动关闭「绕过代理直连」且探测外网公网 IP 时，若握手耗时 < 2.2 ms 说明被本地 TUN 虚拟协议栈代答了 SYN-ACK；
+        // 此时观察对端代理拨号是否立即发回 RST / EOF 断开，杜绝将远端未开放端口误判为 0.6ms 假开放！
+        if bindInterfaceBSD.isEmpty && !ipv4.hasPrefix("127.") && !LANClassifier.isPrivateV4(ipv4) && ms < 2.2 {
+            var checkPfd = pollfd(fd: sock, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+            let pr2 = poll(&checkPfd, 1, 450)
+            if pr2 > 0 {
+                if (checkPfd.revents & Int16(POLLERR | POLLHUP)) != 0 {
+                    return nil
+                }
+                if (checkPfd.revents & Int16(POLLIN)) != 0 {
+                    var peekByte: UInt8 = 0
+                    let n = recv(sock, &peekByte, 1, MSG_PEEK)
+                    if n <= 0 {
+                        return nil
+                    }
+                }
+            }
+        }
+
+        return ms
     }
 
     private nonisolated static func currentPrimarySystemDNS() -> String {
@@ -1722,6 +2010,9 @@ final class WiFiLocationAuthCoordinator: NSObject, CLLocationManagerDelegate {
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let st = manager.authorizationStatus
+        if st == .authorizedAlways || st == .authorized {
+            LocationDetector.clearRedactedSSIDCache()
+        }
         Task { @MainActor [weak self] in
             if st == .authorizedAlways || st == .authorized || st == .denied || st == .restricted {
                 self?.manager.stopUpdatingLocation()
@@ -1740,5 +2031,295 @@ final class WiFiLocationAuthCoordinator: NSObject, CLLocationManagerDelegate {
         Task { @MainActor [weak self] in
             self?.manager.stopUpdatingLocation()
         }
+    }
+}
+
+// MARK: - In-Process User-Space TCP Relay Engine (NWListener + NWConnection for Ports >= 1024)
+
+private final class UserSpaceTCPRelayManager: @unchecked Sendable {
+    private let relayQueue = DispatchQueue(label: "com.local.netmeter.tcprelay", qos: .userInitiated)
+    private var activeRelays: [String: UserSpaceSinglePortRelay] = [:]
+
+    private static func specKey(for rule: LocalPortForwardRule) -> String {
+        "\(rule.id)|\(rule.listenPort)|\(rule.targetHost):\(rule.targetPort)|\(rule.exposeToLAN ? 1 : 0)"
+    }
+
+    func reconcile(
+        rules: [LocalPortForwardRule],
+        onListenerReady: (@Sendable (Int, Bool) -> Void)? = nil,
+        onListenerTerminated: (@Sendable (Int) -> Void)? = nil,
+        onListenerError: (@Sendable (Int, String) -> Void)? = nil
+    ) {
+        relayQueue.async { [weak self] in
+            guard let self else { return }
+            let desiredByKey = Dictionary(
+                rules.map { (Self.specKey(for: $0), $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+
+            // 1. 先停掉已删除、禁用或配置变更的旧监听器，立即释放端口并通知主线程移除活跃标记
+            let existingEntries = Array(self.activeRelays)
+            for (existingKey, relay) in existingEntries where desiredByKey[existingKey] == nil {
+                let port = relay.listenPort
+                relay.stop()
+                self.activeRelays.removeValue(forKey: existingKey)
+                onListenerTerminated?(port)
+            }
+
+            // 2. 启动新增规则（若前次实例已异步失败则自动剔除并允许立即同配置重试）
+            for (key, rule) in desiredByKey {
+                if let existing = self.activeRelays[key], existing.hasStopped {
+                    self.activeRelays.removeValue(forKey: key)
+                }
+                guard self.activeRelays[key] == nil else { continue }
+                let relay = UserSpaceSinglePortRelay(
+                    specKey: key,
+                    rule: rule,
+                    queue: self.relayQueue,
+                    onReady: onListenerReady,
+                    onAsyncFailure: { [weak self] failedKey, relayInstance, port, desc in
+                        if let self, self.activeRelays[failedKey] === relayInstance {
+                            self.activeRelays.removeValue(forKey: failedKey)
+                        }
+                        onListenerError?(port, desc)
+                    }
+                )
+                if relay.start() {
+                    self.activeRelays[key] = relay
+                }
+            }
+        }
+    }
+
+    func stopAll() {
+        relayQueue.async { [weak self] in
+            guard let self else { return }
+            for (_, relay) in self.activeRelays {
+                relay.stop()
+            }
+            self.activeRelays.removeAll()
+        }
+    }
+}
+
+private final class UserSpaceSinglePortRelay: @unchecked Sendable {
+    private final class RelaySession {
+        let inbound: NWConnection
+        let outbound: NWConnection
+        var pumpingStarted: Bool = false
+        var inboundEOF: Bool = false
+        var outboundEOF: Bool = false
+
+        init(inbound: NWConnection, outbound: NWConnection) {
+            self.inbound = inbound
+            self.outbound = outbound
+        }
+    }
+
+    private let specKey: String
+    private let rule: LocalPortForwardRule
+    private let queue: DispatchQueue
+    private let onReady: (@Sendable (Int, Bool) -> Void)?
+    private let onAsyncFailure: (@Sendable (String, UserSpaceSinglePortRelay, Int, String) -> Void)?
+    private var listener: NWListener?
+    private var sessions: [UUID: RelaySession] = [:]
+    private var isStopped = false
+    private let maxConcurrentSessions = 128
+
+    var listenPort: Int { rule.listenPort }
+    var hasStopped: Bool { isStopped }
+
+    init(
+        specKey: String,
+        rule: LocalPortForwardRule,
+        queue: DispatchQueue,
+        onReady: (@Sendable (Int, Bool) -> Void)?,
+        onAsyncFailure: (@Sendable (String, UserSpaceSinglePortRelay, Int, String) -> Void)?
+    ) {
+        self.specKey = specKey
+        self.rule = rule
+        self.queue = queue
+        self.onReady = onReady
+        self.onAsyncFailure = onAsyncFailure
+    }
+
+    func start() -> Bool {
+        guard let listenNWPort = NWEndpoint.Port(rawValue: UInt16(rule.listenPort)),
+              let targetNWPort = NWEndpoint.Port(rawValue: UInt16(rule.targetPort)) else {
+            onAsyncFailure?(specKey, self, rule.listenPort, "端口号超出有效范围")
+            return false
+        }
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let bindHost: NWEndpoint.Host = rule.exposeToLAN ? .ipv4(.any) : .ipv4(.loopback)
+        params.requiredLocalEndpoint = .hostPort(host: bindHost, port: listenNWPort)
+
+        do {
+            let nwListener = try NWListener(using: params)
+            let listenPortVal = rule.listenPort
+            let exposeLANVal = rule.exposeToLAN
+            let targetHostStr = rule.targetHost
+            let keyCopy = specKey
+
+            nwListener.stateUpdateHandler = { [weak self] state in
+                guard let self, !self.isStopped else { return }
+                switch state {
+                case .ready:
+                    self.onReady?(listenPortVal, exposeLANVal)
+                case .failed(let err):
+                    let cb = self.onAsyncFailure
+                    self.stop()
+                    cb?(keyCopy, self, listenPortVal, err.localizedDescription)
+                default:
+                    break
+                }
+            }
+
+            nwListener.newConnectionHandler = { [weak self] inbound in
+                guard let self, !self.isStopped else {
+                    inbound.cancel()
+                    return
+                }
+                if self.sessions.count >= self.maxConcurrentSessions {
+                    inbound.cancel()
+                    return
+                }
+                self.bridgeConnection(
+                    inbound: inbound,
+                    targetHost: NWEndpoint.Host(targetHostStr),
+                    targetPort: targetNWPort
+                )
+            }
+
+            self.listener = nwListener
+            nwListener.start(queue: queue)
+            return true
+        } catch {
+            onAsyncFailure?(specKey, self, rule.listenPort, error.localizedDescription)
+            return false
+        }
+    }
+
+    func stop() {
+        guard !isStopped else { return }
+        isStopped = true
+        listener?.newConnectionHandler = nil
+        listener?.stateUpdateHandler = nil
+        listener?.cancel()
+        listener = nil
+        let openSessions = Array(sessions.values)
+        sessions.removeAll()
+        for sess in openSessions {
+            sess.inbound.stateUpdateHandler = nil
+            sess.outbound.stateUpdateHandler = nil
+            sess.inbound.cancel()
+            sess.outbound.cancel()
+        }
+    }
+
+    private func bridgeConnection(
+        inbound: NWConnection,
+        targetHost: NWEndpoint.Host,
+        targetPort: NWEndpoint.Port
+    ) {
+        let sessionID = UUID()
+        let outbound = NWConnection(host: targetHost, port: targetPort, using: .tcp)
+        let session = RelaySession(inbound: inbound, outbound: outbound)
+        sessions[sessionID] = session
+
+        let tryStartPumping: () -> Void = { [weak self] in
+            guard let self, !self.isStopped, let sess = self.sessions[sessionID], !sess.pumpingStarted else { return }
+            if case .ready = sess.inbound.state, case .ready = sess.outbound.state {
+                sess.pumpingStarted = true
+                self.pump(from: sess.inbound, to: sess.outbound, isInboundToOutbound: true, sessionID: sessionID)
+                self.pump(from: sess.outbound, to: sess.inbound, isInboundToOutbound: false, sessionID: sessionID)
+            }
+        }
+
+        inbound.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .ready:
+                tryStartPumping()
+            case .failed, .cancelled:
+                self?.closeSession(sessionID)
+            default:
+                break
+            }
+        }
+
+        outbound.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .ready:
+                tryStartPumping()
+            case .failed, .cancelled:
+                self?.closeSession(sessionID)
+            default:
+                break
+            }
+        }
+
+        inbound.start(queue: queue)
+        outbound.start(queue: queue)
+    }
+
+    private func markHalfClosedAndCleanupIfBothDone(isInboundToOutbound: Bool, sessionID: UUID) {
+        guard let sess = sessions[sessionID] else { return }
+        if isInboundToOutbound {
+            sess.inboundEOF = true
+        } else {
+            sess.outboundEOF = true
+        }
+        // 严格遵循 TCP 半关闭语义：仅当双向均已发送 FIN 完毕时才销毁会话，防止客户端先发 FIN 截断服务端完整响应
+        if sess.inboundEOF && sess.outboundEOF {
+            closeSession(sessionID)
+        }
+    }
+
+    private func pump(
+        from source: NWConnection,
+        to destination: NWConnection,
+        isInboundToOutbound: Bool,
+        sessionID: UUID
+    ) {
+        source.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+            guard let self, !self.isStopped, self.sessions[sessionID] != nil else { return }
+            if error != nil {
+                self.closeSession(sessionID)
+                return
+            }
+            if let data, !data.isEmpty {
+                let ctx: NWConnection.ContentContext = isComplete ? .finalMessage : .defaultMessage
+                destination.send(content: data, contentContext: ctx, isComplete: isComplete, completion: .contentProcessed { [weak self] sendErr in
+                    guard let self, !self.isStopped, self.sessions[sessionID] != nil else { return }
+                    if sendErr != nil {
+                        self.closeSession(sessionID)
+                    } else if isComplete {
+                        self.markHalfClosedAndCleanupIfBothDone(isInboundToOutbound: isInboundToOutbound, sessionID: sessionID)
+                    } else {
+                        self.pump(from: source, to: destination, isInboundToOutbound: isInboundToOutbound, sessionID: sessionID)
+                    }
+                })
+            } else if isComplete {
+                destination.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] sendErr in
+                    guard let self, !self.isStopped, self.sessions[sessionID] != nil else { return }
+                    if sendErr != nil {
+                        self.closeSession(sessionID)
+                    } else {
+                        self.markHalfClosedAndCleanupIfBothDone(isInboundToOutbound: isInboundToOutbound, sessionID: sessionID)
+                    }
+                })
+            } else {
+                self.pump(from: source, to: destination, isInboundToOutbound: isInboundToOutbound, sessionID: sessionID)
+            }
+        }
+    }
+
+    private func closeSession(_ id: UUID) {
+        guard let sess = sessions.removeValue(forKey: id) else { return }
+        sess.inbound.stateUpdateHandler = nil
+        sess.outbound.stateUpdateHandler = nil
+        sess.inbound.cancel()
+        sess.outbound.cancel()
     }
 }

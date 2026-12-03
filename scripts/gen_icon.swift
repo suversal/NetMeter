@@ -20,7 +20,7 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
         samplesPerPixel: 4,
         hasAlpha: true,
         isPlanar: false,
-        colorSpaceName: .deviceRGB,
+        colorSpaceName: .calibratedRGB,
         bytesPerRow: 0,
         bitsPerPixel: 0
     ) else { return nil }
@@ -35,7 +35,10 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
     let s = CGFloat(pixelSize) / 1024.0
     cg.scaleBy(x: s, y: s)
 
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    func srgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGColor {
+        CGColor(srgbRed: r, green: g, blue: b, alpha: a)
+    }
 
     // 1. macOS 标准圆角矩形底座（留出标准四周呼吸边距）
     let iconRect = CGRect(x: 96, y: 96, width: 832, height: 832)
@@ -44,9 +47,9 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
 
     // 柔和投影
     cg.saveGState()
-    cg.setShadow(offset: CGSize(width: 0, height: -18), blur: 36, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.42))
+    cg.setShadow(offset: CGSize(width: 0, height: -18), blur: 36, color: srgb(0, 0, 0, 0.42))
     cg.addPath(bgPath)
-    cg.setFillColor(CGColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 1.0))
+    cg.setFillColor(srgb(0.06, 0.09, 0.16, 1.0))
     cg.fillPath()
     cg.restoreGState()
 
@@ -59,9 +62,9 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
     if let bgGrad = CGGradient(
         colorsSpace: colorSpace,
         colors: [
-            CGColor(red: 0.11, green: 0.16, blue: 0.27, alpha: 1.0),
-            CGColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 1.0),
-            CGColor(red: 0.04, green: 0.06, blue: 0.11, alpha: 1.0),
+            srgb(0.11, 0.16, 0.27, 1.0),
+            srgb(0.06, 0.09, 0.16, 1.0),
+            srgb(0.04, 0.06, 0.11, 1.0),
         ] as CFArray,
         locations: [0.0, 0.55, 1.0]
     ) {
@@ -77,8 +80,8 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
     if let orangeGlow = CGGradient(
         colorsSpace: colorSpace,
         colors: [
-            CGColor(red: 1.0, green: 0.56, blue: 0.05, alpha: 0.24),
-            CGColor(red: 1.0, green: 0.42, blue: 0.0, alpha: 0.0),
+            srgb(1.0, 0.56, 0.05, 0.24),
+            srgb(1.0, 0.42, 0.0, 0.0),
         ] as CFArray,
         locations: [0.0, 1.0]
     ) {
@@ -95,8 +98,8 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
     if let blueGlow = CGGradient(
         colorsSpace: colorSpace,
         colors: [
-            CGColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 0.26),
-            CGColor(red: 0.35, green: 0.78, blue: 0.98, alpha: 0.0),
+            srgb(0.04, 0.52, 1.0, 0.26),
+            srgb(0.35, 0.78, 0.98, 0.0),
         ] as CFArray,
         locations: [0.0, 1.0]
     ) {
@@ -111,7 +114,7 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
     }
 
     // 微妙仪表盘网格横线
-    cg.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.045))
+    cg.setStrokeColor(srgb(1, 1, 1, 0.045))
     cg.setLineWidth(3)
     for y in stride(from: 232, through: 792, by: 112) {
         cg.move(to: CGPoint(x: 150, y: CGFloat(y)))
@@ -192,10 +195,10 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
         bottomY: 280,
         topY: 760,
         colors: [
-            CGColor(red: 1.0, green: 0.69, blue: 0.20, alpha: 1.0),
-            CGColor(red: 1.0, green: 0.42, blue: 0.0, alpha: 1.0),
+            srgb(1.0, 0.69, 0.20, 1.0),
+            srgb(1.0, 0.42, 0.0, 1.0),
         ],
-        shadowColor: CGColor(red: 1.0, green: 0.45, blue: 0.0, alpha: 0.45)
+        shadowColor: srgb(1.0, 0.45, 0.0, 0.45)
     )
 
     // 右侧：下行箭头（蓝青渐变 #5AC8FA -> #0A84FF）
@@ -204,22 +207,23 @@ func renderIconBitmap(pixelSize: Int) -> Data? {
         bottomY: 264,
         topY: 744,
         colors: [
-            CGColor(red: 0.353, green: 0.784, blue: 0.980, alpha: 1.0),
-            CGColor(red: 0.039, green: 0.518, blue: 1.0, alpha: 1.0),
+            srgb(0.353, 0.784, 0.980, 1.0),
+            srgb(0.039, 0.518, 1.0, 1.0),
         ],
-        shadowColor: CGColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 0.45)
+        shadowColor: srgb(0.04, 0.52, 1.0, 0.45)
     )
 
     // 玻璃内高光描边
     cg.addPath(bgPath)
-    cg.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.16))
+    cg.setStrokeColor(srgb(1, 1, 1, 0.16))
     cg.setLineWidth(6)
     cg.strokePath()
 
     cg.restoreGState()
     NSGraphicsContext.restoreGraphicsState()
 
-    return rep.representation(using: .png, properties: [:])
+    let srgbRep = rep.retagging(with: .sRGB) ?? rep
+    return srgbRep.representation(using: .png, properties: [:])
 }
 
 let specs: [(name: String, ostype: String, px: Int)] = [

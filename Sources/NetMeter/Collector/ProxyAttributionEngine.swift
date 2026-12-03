@@ -16,9 +16,25 @@ enum ProxyAttributionEngine {
         var rawByKey: [String: AppUsageRow] = [:]
         rawByKey.reserveCapacity(rawProcs.count)
 
+        // 先统一非空 bundleId 到规范友好名称，确保同 BundleID 多进程与导出明细 100% 聚合一致
+        var bundleToCanonicalName: [String: String] = [:]
+        for r in rawProcs where !r.bundleId.isEmpty && !ProxyDetector.isProxyCore(r.process) {
+            let bKey = r.bundleId.lowercased()
+            if bundleToCanonicalName[bKey] == nil {
+                bundleToCanonicalName[bKey] = r.displayName
+            }
+        }
+        for a in proxyAttrs where !a.bundleId.isEmpty && a.appProcess != "__proxy_direct__" {
+            let bKey = a.bundleId.lowercased()
+            if bundleToCanonicalName[bKey] == nil {
+                bundleToCanonicalName[bKey] = a.displayName
+            }
+        }
+
         for r in rawProcs {
             let isProxy = ProxyDetector.isProxyCore(r.process)
-            let key = isProxy ? "proxy::\(r.process)" : "app::\(r.displayName)"
+            let canonicalName = (!isProxy && !r.bundleId.isEmpty ? bundleToCanonicalName[r.bundleId.lowercased()] : nil) ?? r.displayName
+            let key = isProxy ? "proxy::\(r.process)" : "app::\(canonicalName)"
             if var cur = rawByKey[key] {
                 cur.wanUp &+= r.wanUp
                 cur.wanDown &+= r.wanDown
@@ -43,6 +59,7 @@ enum ProxyAttributionEngine {
                 rawByKey[key] = cur
             } else {
                 var copy = r
+                copy.displayName = canonicalName
                 if copy.memberProcesses.isEmpty {
                     copy.memberProcesses = [r.process]
                 }
@@ -93,22 +110,31 @@ enum ProxyAttributionEngine {
             }
             guard attr.estWanUp > 0 || attr.estWanDown > 0 else { continue }
 
-            let capUp = coreCapUp[attr.proxyProcess]
+            // 若该归因记录对应的父代理进程在当前 rawProcs 中不存在或公网字节为 0（孤儿归因行），严格钳制为 0，绝不突破物理观测总量
+            let capUp = coreCapUp[attr.proxyProcess] ?? 0
             let rawSumUp = rawAttrUpSumByProxy[attr.proxyProcess] ?? 0
+            let alreadyUp = clientAttributedUpByProxy[attr.proxyProcess] ?? 0
+            let remainCapUp = capUp > alreadyUp ? (capUp - alreadyUp) : 0
             let effUp: UInt64
-            if let capUp, rawSumUp > capUp && rawSumUp > 0 {
-                effUp = UInt64((Double(attr.estWanUp) * Double(capUp)) / Double(rawSumUp))
+            if capUp == 0 || remainCapUp == 0 {
+                effUp = 0
+            } else if rawSumUp > capUp && rawSumUp > 0 {
+                effUp = min(remainCapUp, UInt64((Double(attr.estWanUp) * Double(capUp)) / Double(rawSumUp)))
             } else {
-                effUp = attr.estWanUp
+                effUp = min(remainCapUp, attr.estWanUp)
             }
 
-            let capDown = coreCapDown[attr.proxyProcess]
+            let capDown = coreCapDown[attr.proxyProcess] ?? 0
             let rawSumDown = rawAttrDownSumByProxy[attr.proxyProcess] ?? 0
+            let alreadyDown = clientAttributedDownByProxy[attr.proxyProcess] ?? 0
+            let remainCapDown = capDown > alreadyDown ? (capDown - alreadyDown) : 0
             let effDown: UInt64
-            if let capDown, rawSumDown > capDown && rawSumDown > 0 {
-                effDown = UInt64((Double(attr.estWanDown) * Double(capDown)) / Double(rawSumDown))
+            if capDown == 0 || remainCapDown == 0 {
+                effDown = 0
+            } else if rawSumDown > capDown && rawSumDown > 0 {
+                effDown = min(remainCapDown, UInt64((Double(attr.estWanDown) * Double(capDown)) / Double(rawSumDown)))
             } else {
-                effDown = attr.estWanDown
+                effDown = min(remainCapDown, attr.estWanDown)
             }
 
             let effIdleUp = min(effUp, attr.estIdleWanUp)
@@ -117,7 +143,14 @@ enum ProxyAttributionEngine {
             clientAttributedUpByProxy[attr.proxyProcess, default: 0] &+= effUp
             clientAttributedDownByProxy[attr.proxyProcess, default: 0] &+= effDown
 
-            if var existing = sharedAppsMap[attr.displayName] {
+            let canonicalAttrName = (!attr.bundleId.isEmpty ? bundleToCanonicalName[attr.bundleId.lowercased()] : nil) ?? attr.displayName
+            let rawAttrSum = Double(max(1, attr.estWanUp &+ attr.estWanDown))
+            let effScale = min(1.0, Double(effUp &+ effDown) / rawAttrSum)
+            let scaledSpark: [Double] = attr.trendSparkline.isEmpty
+                ? []
+                : attr.trendSparkline.map { $0 * effScale }
+
+            if var existing = sharedAppsMap[canonicalAttrName] {
                 existing.wanUp &+= effUp
                 existing.wanDown &+= effDown
                 existing.idleWanUp &+= effIdleUp
@@ -127,18 +160,27 @@ enum ProxyAttributionEngine {
                 }
                 if existing.bundleId.isEmpty && !attr.bundleId.isEmpty { existing.bundleId = attr.bundleId }
                 if existing.path.isEmpty && !attr.path.isEmpty { existing.path = attr.path }
-                sharedAppsMap[attr.displayName] = existing
+                if !scaledSpark.isEmpty {
+                    if existing.trendSparkline.count == scaledSpark.count {
+                        for i in 0..<scaledSpark.count {
+                            existing.trendSparkline[i] += scaledSpark[i]
+                        }
+                    } else if existing.trendSparkline.isEmpty {
+                        existing.trendSparkline = scaledSpark
+                    }
+                }
+                sharedAppsMap[canonicalAttrName] = existing
             } else {
                 let cat = AppCategoryCatalog.classify(
                     process: attr.appProcess,
-                    displayName: attr.displayName,
+                    displayName: canonicalAttrName,
                     bundleId: attr.bundleId,
                     overrides: overrides
                 )
-                sharedAppsMap[attr.displayName] = AppUsageRow(
+                sharedAppsMap[canonicalAttrName] = AppUsageRow(
                     process: attr.appProcess,
                     memberProcesses: [attr.appProcess],
-                    displayName: attr.displayName,
+                    displayName: canonicalAttrName,
                     bundleId: attr.bundleId,
                     path: attr.path,
                     category: cat,
@@ -147,6 +189,7 @@ enum ProxyAttributionEngine {
                     lanUp: 0,
                     lanDown: 0,
                     idleWanUp: effIdleUp,
+                    trendSparkline: scaledSpark,
                     isProxiedEstimate: true
                 )
             }

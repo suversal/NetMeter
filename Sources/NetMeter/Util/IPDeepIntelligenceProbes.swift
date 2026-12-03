@@ -280,23 +280,46 @@ enum IPDeepIntelligenceEngine {
     private static func lookupReversePTR(ip: String) async -> String {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
-                var sa = sockaddr_in()
-                sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                sa.sin_family = sa_family_t(AF_INET)
-                guard inet_pton(AF_INET, ip, &sa.sin_addr) == 1 else {
-                    cont.resume(returning: "")
-                    return
-                }
+                let cleanIP = String(ip.split(separator: "%", maxSplits: 1).first ?? Substring(ip))
                 var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                let rc = withUnsafePointer(to: &sa) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                        getnameinfo(saPtr, socklen_t(MemoryLayout<sockaddr_in>.size), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NAMEREQD)
+                if cleanIP.contains(":") {
+                    var sa6 = sockaddr_in6()
+                    sa6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                    sa6.sin6_family = sa_family_t(AF_INET6)
+                    guard inet_pton(AF_INET6, cleanIP, &sa6.sin6_addr) == 1 else {
+                        cont.resume(returning: "")
+                        return
                     }
-                }
-                if rc == 0 {
-                    cont.resume(returning: String(cString: hostBuf))
+                    let rc = withUnsafePointer(to: &sa6) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                            getnameinfo(saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NAMEREQD)
+                        }
+                    }
+                    if rc == 0 {
+                        let resolved = String(cString: hostBuf)
+                        cont.resume(returning: resolved == cleanIP ? "" : resolved)
+                    } else {
+                        cont.resume(returning: "")
+                    }
                 } else {
-                    cont.resume(returning: "")
+                    var sa = sockaddr_in()
+                    sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                    sa.sin_family = sa_family_t(AF_INET)
+                    guard inet_pton(AF_INET, cleanIP, &sa.sin_addr) == 1 else {
+                        cont.resume(returning: "")
+                        return
+                    }
+                    let rc = withUnsafePointer(to: &sa) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                            getnameinfo(saPtr, socklen_t(MemoryLayout<sockaddr_in>.size), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NAMEREQD)
+                        }
+                    }
+                    if rc == 0 {
+                        let resolved = String(cString: hostBuf)
+                        cont.resume(returning: resolved == cleanIP ? "" : resolved)
+                    } else {
+                        cont.resume(returning: "")
+                    }
                 }
             }
         }
@@ -549,9 +572,9 @@ enum IPDeepIntelligenceEngine {
             rep.mtuLevel = .notice
             rep.mtuDetail = "当前有效 Path MTU 仅 \(mtuVal) 字节（可能存在多层代理套娃封装），部分不支持 PMTUD 的大包 TLS 握手可能卡死。"
         } else {
-            rep.mtuGradeLabel = "ICMP 禁 Ping (本机接口默认 1500 B)"
-            rep.mtuLevel = .normal
-            rep.mtuDetail = "上游网关过滤了带 DF 标志的 ICMP 探测回包，常规 TCP MSS 协商不受影响。"
+            rep.mtuGradeLabel = "未收到 ICMP 回包 (待确认)"
+            rep.mtuLevel = .notice
+            rep.mtuDetail = "未收到带 DF 不分片标志的 ICMP Echo Reply 回包，无法确认全链路 1500 B 满血通透性。"
         }
 
         rep.portItems = portResults
@@ -674,7 +697,7 @@ enum IPDeepIntelligenceEngine {
                 let remoteIP = parts[3]
                 let isLocalProxy = tcpMs < 4.5 && (ttfbMs - tcpMs) > 28.0
                     || remoteIP == "127.0.0.1"
-                    || remoteIP.hasPrefix("198.18.")
+                    || LANClassifier.isFakeIP(remoteIP)
 
                 let summary: String = {
                     if isLocalProxy {
@@ -691,17 +714,20 @@ enum IPDeepIntelligenceEngine {
     private static func probePathMTU() async -> Int {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
-                // ICMP payload + 28 bytes (20B IPv4 + 8B ICMP) = MTU
+                // 标准以太网 1500 MTU = 1472B ICMP Payload + 20B IPv4 Header + 8B ICMP Header；必须收到真实 Echo Reply 回包才认定通过
                 let candidatePayloads = [1472, 1464, 1452, 1420, 1392, 1360, 1252]
-                let target = "223.5.5.5"
-                for payload in candidatePayloads {
-                    if let out = SafeProcessRunner.run(
-                        executable: "/sbin/ping",
-                        arguments: ["-D", "-c", "1", "-W", "550", "-s", "\(payload)", target],
-                        timeout: 1.0
-                    ), !out.timedOut, out.status == 0 {
-                        cont.resume(returning: payload + 28)
-                        return
+                for target in ["223.5.5.5", "1.1.1.1"] {
+                    for payload in candidatePayloads {
+                        if let out = SafeProcessRunner.run(
+                            executable: "/sbin/ping",
+                            arguments: ["-n", "-D", "-c", "1", "-W", "800", "-s", "\(payload)", target],
+                            timeout: 1.5
+                        ), !out.timedOut, out.status == 0,
+                           let text = String(data: out.stdout, encoding: .utf8),
+                           (text.contains("bytes from") || text.contains("time=")) {
+                            cont.resume(returning: payload + 28)
+                            return
+                        }
                     }
                 }
                 cont.resume(returning: 0)
@@ -721,25 +747,25 @@ enum IPDeepIntelligenceEngine {
                     switch base.id {
                     case "p_ssh22":
                         let r = await runBlockingPortCheck {
-                            tcpApplicationBannerProbe(host: "github.com", port: 22, expectedPrefix: "SSH-", timeoutMs: 3800)
+                            tcpApplicationBannerProbe(host: "github.com", port: 22, expectedPrefix: "SSH-", timeoutMs: 9000)
                         }
                         item.isOpen = r.ok
                         item.latencyMs = r.ms
                         item.statusText = r.ok ? "SSH 通畅" : "22 端口被封禁"
                     case "p_smtps465":
-                        let r = await tlsHandshakeProbe(host: "smtp.gmail.com", port: 465, timeoutSeconds: 5.5)
+                        let r = await tlsHandshakeProbe(host: "smtp.gmail.com", port: 465, timeoutSeconds: 9.5)
                         item.isOpen = r.ok
                         item.latencyMs = r.ms
                         item.statusText = r.ok ? "发信开放" : "465 发信被封"
                     case "p_smtp587":
                         let r = await runBlockingPortCheck {
-                            tcpApplicationBannerProbe(host: "smtp.gmail.com", port: 587, expectedPrefix: "220", timeoutMs: 4200)
+                            tcpApplicationBannerProbe(host: "smtp.gmail.com", port: 587, expectedPrefix: "220", timeoutMs: 9000)
                         }
                         item.isOpen = r.ok
                         item.latencyMs = r.ms
                         item.statusText = r.ok ? "发信开放" : "587 发信被封"
                     case "p_dot853":
-                        let r = await tlsHandshakeProbe(host: "1.1.1.1", port: 853, serverName: "cloudflare-dns.com", timeoutSeconds: 5.5)
+                        let r = await tlsHandshakeProbe(host: "1.1.1.1", port: 853, serverName: "cloudflare-dns.com", timeoutSeconds: 8.5)
                         item.isOpen = r.ok
                         item.latencyMs = r.ms
                         item.statusText = r.ok ? "DoT 通畅" : "853 被拦截"
@@ -750,7 +776,7 @@ enum IPDeepIntelligenceEngine {
                         item.statusText = q.supported ? "QUIC 通畅" : "UDP 443 阻断"
                     case "p_ntp123":
                         let n = await runBlockingPortCheck {
-                            udpNTPProbe(host: "time.apple.com", timeoutMs: 1600)
+                            udpNTPProbe(host: "time.apple.com", timeoutMs: 7500)
                         }
                         item.isOpen = n.ok
                         item.latencyMs = n.ms
@@ -970,11 +996,16 @@ enum IPDeepIntelligenceEngine {
                     var addr = first.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
                     var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                     if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
-                        cont.resume(returning: String(cString: buf))
-                        return
+                        let candidate = String(cString: buf)
+                        if !LANClassifier.isFakeIP(candidate, isV6: false) {
+                            cont.resume(returning: candidate)
+                            return
+                        }
                     }
                 }
-                cont.resume(returning: nil)
+                let physBSD = NetworkInfoReader.primaryPhysicalInterface() ?? "en0"
+                let fallback = NetworkDiagnosticsService.resolveHostViaBoundUDPDNS(cleaned, interfaceBSD: physBSD, ipv6: false)
+                cont.resume(returning: fallback)
             }
         }
     }

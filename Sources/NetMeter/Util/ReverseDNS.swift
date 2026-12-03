@@ -13,12 +13,14 @@ final class ReverseDNSResolver: @unchecked Sendable {
     private let semaphore = DispatchSemaphore(value: 4)
     private let ttl: TimeInterval = 1800
 
+    private let maxInFlight = 256
+
     var onResolved: (@Sendable () -> Void)?
 
     private init() {}
 
     func cachedHostname(for ip: String, enabled: Bool) -> String? {
-        guard enabled, !ip.isEmpty, ip != "*" else { return nil }
+        guard enabled, !ip.isEmpty, ip != "*", !LANClassifier.isFakeIP(ip, isV6: ip.contains(":")) else { return nil }
         let now = Date().timeIntervalSince1970
         lock.lock()
         if let entry = cache[ip], now - entry.ts < ttl {
@@ -27,6 +29,11 @@ final class ReverseDNSResolver: @unchecked Sendable {
         }
         let alreadyRunning = inFlight.contains(ip)
         if !alreadyRunning {
+            // 严格限制并发等待队列上限（256），防止冷启动上千并发连接向 GCD 提交无界阻塞任务
+            if inFlight.count >= maxInFlight {
+                lock.unlock()
+                return nil
+            }
             inFlight.insert(ip)
         }
         lock.unlock()

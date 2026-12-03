@@ -191,26 +191,8 @@ final class NetworkDoctorService: ObservableObject {
         }
         steps = reset
 
-        // 同步检查手机热点状态与当前高耗流应用
         let localIP = appState.networkSummary.localIP
-        let constrained = Self.isPrimaryInterfaceConstrained(bsd: "en0") || localIP.hasPrefix("172.20.10.")
-        isConstrainedHotspot = constrained
-        if constrained {
-            let hogs = appState.allTodayRealApps
-                .filter { $0.wanUp > 5_000_000 || $0.wanDown > 15_000_000 }
-                .prefix(4)
-                .map { row in
-                    HotspotHogAppItem(
-                        name: row.displayName,
-                        totalRateBytesPerSec: 0,
-                        todayWanBytes: row.wanUp &+ row.wanDown
-                    )
-                }
-            hotspotHogApps = Array(hogs)
-        } else {
-            hotspotHogApps = []
-        }
-
+        let todayAppsSnapshot = appState.allTodayRealApps
         let controlProxySnap = appState.networkControl.proxySnapshot
         let activeDNSServers = appState.networkControl.activeService?.configuredDNS ?? []
 
@@ -221,13 +203,17 @@ final class NetworkDoctorService: ObservableObject {
             let hw = appState.diagnostics.hardwareStatus
             let wifiDet = appState.diagnostics.wifiDetail
             let ethDet = appState.diagnostics.ethernetDetail
-            let primaryBSD = hw.ethernetConnected ? ethDet.bsdName : (wifiDet.bsdName.isEmpty ? "en0" : wifiDet.bsdName)
+            let fallbackPhys = NetworkInfoReader.primaryPhysicalInterface() ?? "en0"
+            let primaryBSD = hw.ethernetConnected
+                ? (ethDet.bsdName.isEmpty ? fallbackPhys : ethDet.bsdName)
+                : (wifiDet.bsdName.isEmpty ? fallbackPhys : wifiDet.bsdName)
             let primaryIP = hw.ethernetConnected ? ethDet.ipv4Address : wifiDet.ipv4Address
             let gatewayIP = hw.gatewayIP
-            let hasUTun = !appState.diagnostics.activeTunnels.isEmpty
+            let hasUTun = appState.diagnostics.activeTunnels.contains(where: \.isProxyTunnel)
 
-            let outcome = await Task.detached(priority: .userInitiated) {
-                Self.executeSevenLayerChecksSync(
+            let (outcome, constrained) = await Task.detached(priority: .userInitiated) {
+                let isConstrained = Self.isPrimaryInterfaceConstrained(bsd: primaryBSD) || localIP.hasPrefix("172.20.10.")
+                let res = Self.executeSevenLayerChecksSync(
                     hw: hw,
                     wifiDet: wifiDet,
                     ethDet: ethDet,
@@ -237,9 +223,27 @@ final class NetworkDoctorService: ObservableObject {
                     hasUTun: hasUTun,
                     proxySnap: controlProxySnap,
                     configuredDNS: activeDNSServers,
-                    isConstrained: constrained
+                    isConstrained: isConstrained
                 )
+                return (res, isConstrained)
             }.value
+
+            self.isConstrainedHotspot = constrained
+            if constrained {
+                let hogs = todayAppsSnapshot
+                    .filter { $0.wanUp > 5_000_000 || $0.wanDown > 15_000_000 }
+                    .prefix(4)
+                    .map { row in
+                        HotspotHogAppItem(
+                            name: row.displayName,
+                            totalRateBytesPerSec: 0,
+                            todayWanBytes: row.wanUp &+ row.wanDown
+                        )
+                    }
+                self.hotspotHogApps = Array(hogs)
+            } else {
+                self.hotspotHogApps = []
+            }
 
             self.steps = outcome.steps
             self.overallVerdictTitle = outcome.verdictTitle
@@ -258,7 +262,10 @@ final class NetworkDoctorService: ObservableObject {
         case .renewDHCP(let bsd):
             appState.networkControl.renewDHCPLease(bsdDevice: bsd)
         case .openCaptivePortal(let urlStr):
-            if let u = URL(string: urlStr) {
+            if let u = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+               let scheme = u.scheme?.lowercased(),
+               ["http", "https"].contains(scheme),
+               let host = u.host, !host.isEmpty {
                 NSWorkspace.shared.open(u)
             }
         case .resetCleanDNSAndFlush:
@@ -406,10 +413,14 @@ final class NetworkDoctorService: ObservableObject {
             list[3].detail = "酒店、机场、商场或校园网网关正在拦截所有外网流量并重定向至登录页（\(captive.portalURL)）。若开启了代理或自定义 DNS 导致弹不出登录框，请点击右侧按钮直接打开。"
             list[3].quickFix = .openCaptivePortal(url: captive.portalURL)
             return (list, "定位到断网根因：当前公共 Wi‑Fi 需网页认证后才能上网", list[3].detail, .anomaly, list[3].quickFix)
-        } else {
+        } else if captive.probeSucceeded {
             list[3].state = .healthy
             list[3].headline = "未检测到公共 Wi‑Fi 门户认证劫持"
-            list[3].detail = "Apple Captive 探针校验通过，内网网关正常放行外网报文。"
+            list[3].detail = "Apple Captive 探针 HTTP 200 Success 校验通过，内网网关正常放行外网报文。"
+        } else {
+            list[3].state = .warning
+            list[3].headline = "门户认证探针超时无响应（待确认）"
+            list[3].detail = "物理网卡连接 captive.apple.com 超时或未收到有效响应，暂无法确认无门户拦截，继续向下排查 DNS 与上级链路。"
         }
 
         // ---------- L5: 系统 DNS 解析 vs 物理网卡直连 223.5.5.5 DNS ----------
@@ -504,11 +515,11 @@ final class NetworkDoctorService: ObservableObject {
             return (list, "定位到异常：本机系统时钟严重偏差导致 HTTPS 握手报错", list[6].detail, .anomaly, nil)
         }
 
-        // 检查 DF 不分片大包 (1444 payload + 28 IP/ICMP = 1472B, 对应 1472+28=1500 标准以太网帧；若 PPPoE/VPN 压缩了 MTU 且丢弃 ICMP PTB 会引发网页转圈黑洞)
-        let df1472Pass = testDontFragmentPing(host: "223.5.5.5", payloadSize: 1444, interfaceBSD: primaryBSD)
-        let df1420Pass = df1472Pass ? true : testDontFragmentPing(host: "223.5.5.5", payloadSize: 1412, interfaceBSD: primaryBSD)
+        // 检查 DF 不分片大包 (1472 payload + 28 IP/ICMP = 1500 标准以太网帧；若 PPPoE/VPN 压缩了 MTU 且丢弃 ICMP PTB 会引发网页转圈黑洞)
+        let df1472Pass = testDontFragmentPing(host: "223.5.5.5", payloadSize: 1472, interfaceBSD: primaryBSD)
+        let df1424Pass = df1472Pass ? true : testDontFragmentPing(host: "223.5.5.5", payloadSize: 1424, interfaceBSD: primaryBSD)
 
-        if !df1472Pass && df1420Pass {
+        if !df1472Pass && df1424Pass {
             list[6].state = .warning
             list[6].headline = "检测到 PPPoE / 隧道大包分片受限（MTU 低于 1500）"
             list[6].detail = "若遇到「能 Ping 通、能发消息，但部分大图网页或 SSH 卡死转圈」，点击右侧将网卡 MTU 调优至 1452 即可根治。"
@@ -738,13 +749,15 @@ final class NetworkDoctorService: ObservableObject {
         }
         args.append(host)
         guard let out = SafeProcessRunner.run(executable: "/sbin/ping", arguments: args, timeout: 2.0),
-              !out.timedOut else {
+              !out.timedOut,
+              out.status == 0 else {
             return false
         }
-        return out.status == 0
+        let text = String(decoding: out.stdout, as: UTF8.self)
+        return text.contains("bytes from") || text.contains("time=")
     }
 
-    private nonisolated static func checkCaptivePortalOnPhysicalInterface(interfaceBSD: String) -> (isIntercepted: Bool, portalURL: String) {
+    private nonisolated static func checkCaptivePortalOnPhysicalInterface(interfaceBSD: String) -> (probeSucceeded: Bool, isIntercepted: Bool, portalURL: String) {
         let marker = "\n__NM_CAP__\n"
         var args = ["-s", "--max-time", "3.2", "--noproxy", "*", "-w", "\(marker)%{http_code}\t%{redirect_url}"]
         if !interfaceBSD.isEmpty {
@@ -752,12 +765,18 @@ final class NetworkDoctorService: ObservableObject {
         }
         args.append("http://captive.apple.com/hotspot-detect.html")
 
+        // 先尝试通过物理网卡绑定 UDP DNS 解析 captive.apple.com，防止系统 Fake-IP (198.18.*) 导致绑定物理网卡 SYN 超时
+        if !interfaceBSD.isEmpty,
+           let realIP = NetworkDiagnosticsService.resolveHostViaBoundUDPDNS("captive.apple.com", interfaceBSD: interfaceBSD, ipv6: false) {
+            args.insert(contentsOf: ["--resolve", "captive.apple.com:80:\(realIP)"], at: 0)
+        }
+
         guard let out = SafeProcessRunner.run(executable: "/usr/bin/curl", arguments: args, timeout: 4.2),
               !out.timedOut else {
-            return (false, "")
+            return (false, false, "")
         }
         let full = String(decoding: out.stdout, as: UTF8.self)
-        guard let range = full.range(of: marker, options: .backwards) else { return (false, "") }
+        guard let range = full.range(of: marker, options: .backwards) else { return (false, false, "") }
         let body = String(full[..<range.lowerBound])
         let meta = String(full[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = meta.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
@@ -765,12 +784,15 @@ final class NetworkDoctorService: ObservableObject {
         let redir = parts.count > 1 ? parts[1] : ""
 
         if (300...399).contains(code) && !redir.isEmpty {
-            return (true, redir)
+            return (true, true, redir)
         }
         if code == 200 && !body.contains("Success") && body.count > 15 {
-            return (true, "http://captive.apple.com")
+            return (true, true, "http://captive.apple.com")
         }
-        return (false, "")
+        if code == 200 && body.contains("Success") {
+            return (true, false, "")
+        }
+        return (false, false, "")
     }
 
     private nonisolated static func resolveSystemIPv4(hostname: String) -> String? {
@@ -860,6 +882,11 @@ final class NetworkDoctorService: ObservableObject {
         var args = ["-sI", "-4", "--max-time", "4.0", "--noproxy", "*"]
         if !interfaceBSD.isEmpty {
             args.append(contentsOf: ["--interface", interfaceBSD])
+            if let u = URL(string: url), let host = u.host,
+               let realIP = NetworkDiagnosticsService.resolveHostViaBoundUDPDNS(host, interfaceBSD: interfaceBSD, ipv6: false) {
+                let port = u.port ?? (u.scheme?.lowercased() == "https" ? 443 : 80)
+                args.append(contentsOf: ["--resolve", "\(host):\(port):\(realIP)"])
+            }
         }
         args.append(url)
         guard let out = SafeProcessRunner.run(executable: "/usr/bin/curl", arguments: args, timeout: 5.0),
@@ -1198,6 +1225,8 @@ private final class BonjourBatchCollector: NSObject, NetServiceBrowserDelegate, 
             ("_ssh._tcp.", "SSH 远程主机"),
             ("_http._tcp.", "局域网网页后台"),
             ("_airplay._tcp.", "AirPlay 投屏"),
+            ("_raop._tcp.", "AirPlay 音频接收器"),
+            ("_companion-link._tcp.", "Apple 生态协同设备"),
             ("_ipp._tcp.", "网络打印机"),
             ("_hap._tcp.", "HomeKit 智能配件"),
         ]

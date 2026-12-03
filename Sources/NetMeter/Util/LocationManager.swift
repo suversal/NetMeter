@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import SystemConfiguration
 
-/// A7 网络位置识别器（通过默认网关 MAC + Wi-Fi SSID 区分 家里 / 公司 / 手机热点 等位置，均在后台线程调用）
+/// A7 网络位置识别器（通过默认网关 MAC 稳定锚定物理网络身份，避免定位权限变更前后 SSID 脱敏状态切换导致同一路由器拆分为两个位置）
 struct DetectedNetworkLocation: Equatable, Sendable {
     let locationId: String
     let suggestedName: String
@@ -31,13 +31,14 @@ enum LocationDetector {
 
         let (gwIP, gwIface, fallbackMAC) = physicalGateway(preferredInterface: summary.interfaceName, localIP: summary.localIP)
         let iface = gwIface.isEmpty ? summary.interfaceName : gwIface
-        let gwMAC: String = {
+        let rawMAC: String = {
             if !fallbackMAC.isEmpty { return fallbackMAC }
             return gwIP.isEmpty ? "" : lookupARPMAC(for: gwIP, interfaceName: iface)
         }()
+        let gwMAC = rawMAC.isEmpty ? "" : normalizeMAC(rawMAC.lowercased())
         let ssid: String = {
             if summary.isWiFi {
-                if summary.networkTitle != "Wi-Fi" && !summary.networkTitle.isEmpty {
+                if summary.networkTitle != "Wi-Fi" && summary.networkTitle != "Wi‑Fi" && !summary.networkTitle.isEmpty {
                     return summary.networkTitle
                 }
                 return lookupIPConfigSSID(interfaceName: iface)
@@ -49,11 +50,13 @@ enum LocationDetector {
             || ssid.localizedCaseInsensitiveContains("Android")
             || ssid.localizedCaseInsensitiveContains("Hotspot")
             || gwIP.hasPrefix("172.20.10.")
+            || summary.localIP.hasPrefix("172.20.10.")
             || iface.hasPrefix("pdp_ip")
 
+        // 关键：当已获取网关物理 MAC 时，仅以 gwMAC 生成稳定位置指纹（不拼接 ssid），杜绝定位权限授权前后 SSID 从空变为真实名称时分裂位置 ID
         let fingerprint: String
         if !gwMAC.isEmpty {
-            fingerprint = "\(gwMAC)|\(ssid)"
+            fingerprint = gwMAC
         } else if !gwIP.isEmpty {
             fingerprint = "\(iface)|\(gwIP)|\(ssid)"
         } else {
@@ -63,8 +66,8 @@ enum LocationDetector {
         let locId = "loc_" + stableShortHash(fingerprint)
         let suggested: String
         if isHotspot {
-            suggested = ssid.isEmpty || ssid == "Wi-Fi" ? "手机热点" : "热点 (\(ssid))"
-        } else if summary.isWiFi && !ssid.isEmpty && ssid != "Wi-Fi" {
+            suggested = ssid.isEmpty || ssid == "Wi-Fi" || ssid == "Wi‑Fi" ? "手机热点" : "热点 (\(ssid))"
+        } else if summary.isWiFi && !ssid.isEmpty && ssid != "Wi-Fi" && ssid != "Wi‑Fi" {
             suggested = ssid
         } else if !gwMAC.isEmpty {
             let shortMAC = String(gwMAC.suffix(5))
@@ -90,6 +93,13 @@ enum LocationDetector {
         return hit.ip
     }
 
+    /// 当用户授予 CoreLocation 权限后立即清除 `<redacted>` 负缓存，确保无需等待 5 分钟即可读取真实 SSID
+    static func clearRedactedSSIDCache() {
+        redactedLock.lock()
+        redactedSSIDCache.removeAll()
+        redactedLock.unlock()
+    }
+
     /// 优先通过内核 sysctl(NET_RT_DUMP) 零子进程开销直读物理网卡 (en*) 的真实 default 网关 IP 与 ARP 二层 MAC
     private static func physicalGateway(preferredInterface: String, localIP: String) -> (ip: String, iface: String, mac: String) {
         if let kernelHit = gatewayFromKernelSysctl(preferredInterface: preferredInterface, localIP: localIP),
@@ -109,7 +119,7 @@ enum LocationDetector {
             if let globalDict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any] {
                 let router = (globalDict["Router"] as? String) ?? ""
                 let primaryIface = (globalDict["PrimaryInterface"] as? String) ?? ""
-                if !router.isEmpty, Counters.isCounted(primaryIface), !router.hasPrefix("198.18."), !router.hasPrefix("198.19.") {
+                if !router.isEmpty, Counters.isCounted(primaryIface), !LANClassifier.isFakeIP(router, isV6: false) {
                     let mac = lookupARPMAC(for: router, interfaceName: primaryIface)
                     if !mac.isEmpty {
                         return (router, primaryIface, mac)
@@ -122,7 +132,7 @@ enum LocationDetector {
                     guard let dict = SCDynamicStoreCopyValue(store, k as CFString) as? [String: Any] else { continue }
                     let iface = (dict["InterfaceName"] as? String) ?? ""
                     let router = (dict["Router"] as? String) ?? ""
-                    guard !router.isEmpty, Counters.isCounted(iface), !router.hasPrefix("198.18."), !router.hasPrefix("198.19.") else { continue }
+                    guard !router.isEmpty, Counters.isCounted(iface), !LANClassifier.isFakeIP(router, isV6: false) else { continue }
                     let mac = lookupARPMAC(for: router, interfaceName: iface)
                     if !mac.isEmpty {
                         return (router, iface, mac)
@@ -221,7 +231,7 @@ enum LocationDetector {
                 let ifName = if_indextoname(UInt32(rtm.rtm_index), &nb) != nil ? String(cString: nb) : ""
 
                 if dstIsZero, (netmaskIsZero || (addrs & (1 << 2)) == 0), (rtm.rtm_flags & RTF_GATEWAY) != 0,
-                   let gw = gwIP, Counters.isCounted(ifName), !gw.hasPrefix("198.18."), !gw.hasPrefix("198.19.") {
+                   let gw = gwIP, Counters.isCounted(ifName), !LANClassifier.isFakeIP(gw, isV6: false) {
                     defaultRoutes.append((ifName, gw))
                 }
                 if let d = dstIP, let mac = gwMAC, Counters.isCounted(ifName), d != localIP {
@@ -267,7 +277,7 @@ enum LocationDetector {
             let gw = cols[1]
             let netif = cols[3]
 
-            if dest == "default", Counters.isCounted(netif), gw.contains("."), !gw.hasPrefix("198.18."), !gw.hasPrefix("198.19.") {
+            if dest == "default", Counters.isCounted(netif), gw.contains("."), !LANClassifier.isFakeIP(gw, isV6: false) {
                 defaultRoutes.append((gw, netif))
             } else if dest.contains("."), !dest.contains("/"), Counters.isCounted(netif) {
                 let segs = gw.lowercased().split(separator: ":")
@@ -323,7 +333,7 @@ enum LocationDetector {
     private static let redactedLock = NSLock()
     private static var redactedSSIDCache: [String: TimeInterval] = [:]
 
-    private static func lookupIPConfigSSID(interfaceName: String) -> String {
+    static func lookupIPConfigSSID(interfaceName: String) -> String {
         guard !interfaceName.isEmpty, interfaceName != "—" else { return "" }
         let now = Date().timeIntervalSince1970
         redactedLock.lock()

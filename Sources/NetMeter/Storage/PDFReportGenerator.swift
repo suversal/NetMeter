@@ -16,12 +16,31 @@ struct ReconciliationReportPayload: Sendable {
     let dailyRows: [PeriodTrafficRow]
     let top10UploadApps: [AppUsageRow]
     let events: [UploadEventRecord]
+    var accentPalette: AccentPalette = .classicOrangeBlue
+    var bandwidthUnit: BandwidthUnitFormat = .bytesPerSec
+    var maskPublicIPs: Bool = false
 }
 
 /// A6 A4 矢量多页 PDF 对账报告生成器（595.28 × 841.89 pt 标准 A4、页眉页脚、页码、品牌色、正式公文排版）
 enum PDFReportGenerator {
     static let a4Width: CGFloat = 595.28
     static let a4Height: CGFloat = 841.89
+
+    private static func maskedLocationDisplayName(_ loc: NetworkLocationRecord, masked: Bool) -> String {
+        let base = loc.canonicalDisplayName
+        guard masked else { return base }
+        var out = base
+        if !loc.ssid.isEmpty {
+            out = out.replacingOccurrences(of: loc.ssid, with: Fmt.maskSSID(loc.ssid, masked: true))
+        }
+        if !loc.gatewayMAC.isEmpty {
+            let shortMAC = String(loc.gatewayMAC.suffix(5))
+            if !shortMAC.isEmpty {
+                out = out.replacingOccurrences(of: shortMAC, with: "••:••")
+            }
+        }
+        return Fmt.maskIP(out, masked: true)
+    }
 
     @MainActor
     static func buildPayloadAsync(
@@ -34,23 +53,35 @@ enum PDFReportGenerator {
     ) {
         let locFilter = appState.locationFilter
         let overrides = appState.settings.appCategoryOverrides
-        let deviceName = Host.current().localizedName ?? "Mac"
+        let maskIPs = appState.settings.maskPublicIPs
+        let palette = appState.settings.accentPalette
+        let bwUnit = appState.settings.bandwidthUnit
+        let rawHost = Host.current().localizedName ?? "Mac"
+        let deviceName = maskIPs ? "Mac 终端 (已脱敏)" : rawHost
+
         let locName: String = {
             switch locFilter {
             case .ispCountedOnly:
-                let names = Array(Set(appState.visibleLocations.filter(\.includeInISP).map(\.canonicalDisplayName))).sorted()
+                let names = Array(Set(appState.visibleLocations.filter(\.includeInISP).map { maskedLocationDisplayName($0, masked: maskIPs) })).sorted()
                 return names.isEmpty ? "固定宽带（已排除热点）" : names.joined(separator: "、")
             case .hotspotOnly:
-                let names = Array(Set(appState.visibleLocations.filter { !$0.includeInISP }.map(\.canonicalDisplayName))).sorted()
+                let names = Array(Set(appState.visibleLocations.filter { !$0.includeInISP }.map { maskedLocationDisplayName($0, masked: maskIPs) })).sorted()
                 return names.isEmpty ? "仅手机热点" : names.joined(separator: "、")
             case .allLocations:
                 return "全部网络合计"
             case .single(let id):
-                return appState.knownLocations.first(where: { $0.locationId == id })?.canonicalDisplayName ?? id
+                if let hit = appState.knownLocations.first(where: { $0.locationId == id }) {
+                    return maskedLocationDisplayName(hit, masked: maskIPs)
+                }
+                return Fmt.maskIP(id, masked: maskIPs)
             }
         }()
-        let maskedLocalIP = Fmt.maskIP(appState.networkSummary.localIP, masked: appState.settings.maskPublicIPs)
-        let netInfo = "\(appState.networkSummary.networkTitle) (\(appState.networkSummary.interfaceName) · \(maskedLocalIP))"
+        let netSummary = appState.networkSummary
+        let maskedNetTitle = netSummary.isWiFi
+            ? Fmt.maskSSID(netSummary.networkTitle, masked: maskIPs)
+            : Fmt.maskIP(netSummary.networkTitle, masked: maskIPs)
+        let maskedLocalIP = Fmt.maskIP(netSummary.localIP, masked: maskIPs)
+        let netInfo = "\(maskedNetTitle) (\(netSummary.interfaceName) · \(maskedLocalIP))"
 
         let runQuery: @MainActor @Sendable () -> Void = {
             appState.db.runExportOnBackgroundQueue(work: { db in
@@ -60,17 +91,17 @@ enum PDFReportGenerator {
                 let proxyAttrs = db.queryProxyAttributionRaw(from: startTs, to: endTs, locationFilter: locFilter)
                 let events = db.queryUploadEventsRaw(from: startTs, to: endTs, locationFilter: locFilter)
 
-                // 按天聚合柱状图序列
-                let cal = Calendar.current
+                // 按天聚合柱状图序列（锚定自然日零点，确保非零点 startTs 绝不漏掉末日）
+                let cal = Calendar.autoupdatingCurrent
                 var dayMap: [String: (ts: Int, b: TrafficBucket)] = [:]
                 var orderedKeys: [String] = []
-                var cur = Date(timeIntervalSince1970: TimeInterval(startTs))
-                let endDate = Date(timeIntervalSince1970: TimeInterval(max(startTs, endTs - 1)))
-                while cur <= endDate {
+                var cur = cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(startTs)))
+                let endDayStart = cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(max(startTs, endTs - 1))))
+                while cur <= endDayStart {
                     let k = Fmt.dayKeyFormatter.string(from: cur)
-                    dayMap[k] = (TimeBucket.startOfDay(cur), TrafficBucket())
+                    dayMap[k] = (TimeBucket.startOfDay(cur, calendar: cal), TrafficBucket())
                     orderedKeys.append(k)
-                    cur = cal.date(byAdding: .day, value: 1, to: cur) ?? endDate.addingTimeInterval(86400)
+                    cur = cal.date(byAdding: .day, value: 1, to: cur) ?? endDayStart.addingTimeInterval(86400)
                 }
                 for (hTs, b) in hourlyMap {
                     let k = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
@@ -79,9 +110,11 @@ enum PDFReportGenerator {
                         dayMap[k] = ex
                     }
                 }
+                let spansMultiYear = (orderedKeys.first?.prefix(4) != orderedKeys.last?.prefix(4))
                 let dailyRows = orderedKeys.compactMap { k -> PeriodTrafficRow? in
                     guard let e = dayMap[k] else { return nil }
-                    return PeriodTrafficRow(key: k, label: String(k.dropFirst(5)), startTs: e.ts, bucket: e.b)
+                    let lbl = spansMultiYear ? String(k.dropFirst(2)) : String(k.dropFirst(5))
+                    return PeriodTrafficRow(key: k, label: lbl, startTs: e.ts, bucket: e.b)
                 }
 
                 // 统一调用全局唯一标准代理归因引擎合并 Top 10 真实应用（确保与概览、应用页、导出 100% 字节级守恒一致）
@@ -102,7 +135,10 @@ enum PDFReportGenerator {
                     totals: totals,
                     dailyRows: dailyRows,
                     top10UploadApps: top10,
-                    events: events
+                    events: events,
+                    accentPalette: palette,
+                    bandwidthUnit: bwUnit,
+                    maskPublicIPs: maskIPs
                 )
             }, completion: { payload in
                 completion(payload)
@@ -127,14 +163,22 @@ enum PDFReportGenerator {
             return Data()
         }
 
+        let prevPalette = DS.activePalette
+        DS.activePalette = payload.accentPalette
+        defer { DS.activePalette = prevPalette }
+
         let totalPages = 2
         let page1 = ReportA4PageOneView(payload: payload, pageNumber: 1, totalPages: totalPages)
             .frame(width: a4Width, height: a4Height)
             .environment(\.colorScheme, .light)
+            .environment(\.dsPalette, payload.accentPalette)
+            .environment(\.dsBandwidthUnit, payload.bandwidthUnit)
 
         let page2 = ReportA4PageTwoView(payload: payload, pageNumber: 2, totalPages: totalPages)
             .frame(width: a4Width, height: a4Height)
             .environment(\.colorScheme, .light)
+            .environment(\.dsPalette, payload.accentPalette)
+            .environment(\.dsBandwidthUnit, payload.bandwidthUnit)
 
         for view in [AnyView(page1), AnyView(page2)] {
             let renderer = ImageRenderer(content: view)
@@ -174,71 +218,115 @@ private struct ReportA4PageOneView: View {
             .background(Color.black.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.08), lineWidth: 0.8))
 
-            // 2. 四项核心指标卡片
+            // 2. 四项核心指标卡片（公网上传/下载对称 + 空闲时段双向上下行 + 局域网双向上下行）
             HStack(spacing: 10) {
                 pdfKpiBox(title: "公网上传总计", value: Fmt.bytes(payload.totals.wanUp), sub: "\(Fmt.gbString(payload.totals.wanUp, digits: 3)) GB", tint: DS.Colors.upload)
                 pdfKpiBox(title: "公网下载总计", value: Fmt.bytes(payload.totals.wanDown), sub: "\(Fmt.gbString(payload.totals.wanDown, digits: 3)) GB", tint: DS.Colors.download)
-                pdfKpiBox(title: "空闲时段上传", value: Fmt.bytes(payload.totals.idleWanUp), sub: "锁屏或无操作期间", tint: DS.Colors.statusNotice)
-                pdfKpiBox(title: "局域网传输", value: Fmt.bytes(payload.totals.lanUp &+ payload.totals.lanDown), sub: "仅限内网，不计入宽带", tint: DS.Colors.lan)
+                pdfKpiBox(title: "空闲时段流量", value: "↑ \(Fmt.bytes(payload.totals.idleWanUp))", sub: "↓ \(Fmt.bytes(payload.totals.idleWanDown)) · 锁屏/无操作", tint: DS.Colors.statusNotice)
+                pdfKpiBox(title: "局域网传输", value: "↑ \(Fmt.bytes(payload.totals.lanUp))", sub: "↓ \(Fmt.bytes(payload.totals.lanDown)) · 仅限内网", tint: DS.Colors.lan)
             }
 
             // 3. 每日公网上/下行柱状图
             VStack(alignment: .leading, spacing: 6) {
                 sectionHeading(number: "01", title: "每日公网流量趋势")
 
-                Chart {
-                    ForEach(payload.dailyRows) { r in
-                        BarMark(
-                            x: .value("日期", r.label),
-                            y: .value("字节", Double(r.bucket.wanUp))
-                        )
-                        .foregroundStyle(DS.Colors.upload)
-                        .position(by: .value("方向", "公网上传"))
-                        .cornerRadius(2)
+                let hasDailyWanTraffic = payload.dailyRows.contains { $0.bucket.wanUp > 0 || $0.bucket.wanDown > 0 }
+                let spansMultiYear = (payload.dailyRows.first?.key.prefix(4) != payload.dailyRows.last?.key.prefix(4))
 
-                        BarMark(
-                            x: .value("日期", r.label),
-                            y: .value("字节", Double(r.bucket.wanDown))
-                        )
-                        .foregroundStyle(DS.Colors.download)
-                        .position(by: .value("方向", "公网下载"))
-                        .cornerRadius(2)
-                    }
-                }
-                .chartYAxis {
-                    AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { v in
-                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                            .foregroundStyle(Color.black.opacity(0.12))
-                        AxisValueLabel {
-                            if let d = v.as(Double.self) {
-                                Text(verbatim: Fmt.bytes(d))
-                                    .font(.system(size: 8.5, design: .monospaced))
-                                    .foregroundStyle(.black.opacity(0.65))
-                            }
+                if hasDailyWanTraffic {
+                    Chart {
+                        ForEach(payload.dailyRows) { r in
+                            BarMark(
+                                x: .value("日期", r.key),
+                                y: .value("字节", Double(r.bucket.wanUp))
+                            )
+                            .foregroundStyle(DS.Colors.upload)
+                            .position(by: .value("方向", "公网上传"))
+                            .cornerRadius(2)
+
+                            BarMark(
+                                x: .value("日期", r.key),
+                                y: .value("字节", Double(r.bucket.wanDown))
+                            )
+                            .foregroundStyle(DS.Colors.downloadChartGradient)
+                            .position(by: .value("方向", "公网下载"))
+                            .cornerRadius(2)
                         }
                     }
-                }
-                .chartXAxis {
-                    let visibleLabels = visibleXAxisLabels(for: payload.dailyRows)
-                    AxisMarks(values: visibleLabels) { v in
-                        if let s = v.as(String.self) {
-                            AxisTick(stroke: StrokeStyle(lineWidth: 0.5))
-                                .foregroundStyle(Color.black.opacity(0.22))
+                    .chartYAxis {
+                        AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { v in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                                .foregroundStyle(Color.black.opacity(0.12))
                             AxisValueLabel {
-                                Text(verbatim: s)
-                                    .font(.system(size: 8, design: .monospaced))
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .foregroundStyle(.black.opacity(0.65))
+                                if let d = v.as(Double.self) {
+                                    Text(verbatim: Fmt.bytes(d))
+                                        .font(.system(size: 8.5, design: .monospaced))
+                                        .foregroundStyle(.black.opacity(0.65))
+                                        .frame(width: 48, alignment: .trailing)
+                                }
                             }
                         }
                     }
+                    .chartXAxis {
+                        let visibleKeys = visibleXAxisKeys(for: payload.dailyRows)
+                        AxisMarks(values: visibleKeys) { v in
+                            if let keyStr = v.as(String.self) {
+                                let formatted = formatXAxisDateKey(keyStr, spansMultiYear: spansMultiYear)
+                                AxisTick(stroke: StrokeStyle(lineWidth: 0.5))
+                                    .foregroundStyle(Color.black.opacity(0.22))
+                                AxisValueLabel {
+                                    Text(verbatim: formatted)
+                                        .font(.system(size: 8, design: .monospaced))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .foregroundStyle(.black.opacity(0.65))
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 155)
+                    .padding(10)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.8))
+                } else {
+                    ZStack {
+                        VStack(spacing: 0) {
+                            ForEach(0..<4, id: \.self) { idx in
+                                HStack(spacing: 6) {
+                                    Text(verbatim: idx == 3 ? "0 B" : "")
+                                        .font(.system(size: 8, design: .monospaced))
+                                        .foregroundStyle(.black.opacity(0.40))
+                                        .frame(width: 24, alignment: .trailing)
+                                    Path { path in
+                                        path.move(to: CGPoint(x: 0, y: 0.5))
+                                        path.addLine(to: CGPoint(x: 470, y: 0.5))
+                                    }
+                                    .stroke(Color.black.opacity(idx == 3 ? 0.16 : 0.08), style: StrokeStyle(lineWidth: 0.5, dash: idx == 3 ? [] : [3, 3]))
+                                    .frame(height: 1)
+                                }
+                                if idx < 3 {
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 14)
+                        .padding(.horizontal, 8)
+
+                        VStack(spacing: 4) {
+                            Image(systemName: "chart.bar.xaxis")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.black.opacity(0.32))
+                            Text("所选统计区间内暂无公网流量记录")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.black.opacity(0.50))
+                        }
+                    }
+                    .frame(height: 155)
+                    .padding(10)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.8))
                 }
-                .padding(.horizontal, 6)
-                .frame(height: 155)
-                .padding(10)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.8))
             }
 
             // 4. Top 10 公网上传应用排行表
@@ -323,17 +411,30 @@ private struct ReportA4PageOneView: View {
         .foregroundStyle(Color.black)
     }
 
-    private func visibleXAxisLabels(for rows: [PeriodTrafficRow]) -> [String] {
+    private func formatXAxisDateKey(_ key: String, spansMultiYear: Bool) -> String {
+        guard key.count >= 10 else { return key }
+        return spansMultiYear ? String(key.dropFirst(2)) : String(key.dropFirst(5))
+    }
+
+    private func visibleXAxisKeys(for rows: [PeriodTrafficRow]) -> [String] {
         let count = rows.count
         guard count > 0 else { return [] }
         if count <= 8 {
-            return rows.map(\.label)
+            return rows.map(\.key)
         }
-        let step = max(2, Int(ceil(Double(count) / 6.0)))
-        let startIdx = min(1, count - 1)
-        let upper = max(startIdx + 1, count - 1)
-        let indices = Array(stride(from: startIdx, to: upper, by: step))
-        return indices.map { rows[$0].label }
+        let targetTicks = 6
+        var indices: [Int] = [0]
+        let intervals = targetTicks - 1
+        for i in 1..<intervals {
+            let idx = Int(round(Double(i) * Double(count - 1) / Double(intervals)))
+            if idx > (indices.last ?? 0) && idx < count - 1 {
+                indices.append(idx)
+            }
+        }
+        if indices.last != count - 1 {
+            indices.append(count - 1)
+        }
+        return indices.map { rows[$0].key }
     }
 
     private func metaField(label: String, value: String) -> some View {
@@ -441,16 +542,17 @@ private struct ReportA4PageTwoView: View {
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.8))
             }
 
-            // Section 04: 空闲时段上传记录
+            // Section 04: 空闲时段公网流量记录
             VStack(alignment: .leading, spacing: 6) {
-                sectionHeading(number: "04", title: "空闲时段公网上传记录")
+                sectionHeading(number: "04", title: "空闲时段公网流量记录")
 
-                let idlePct = t.wanUp > 0 ? (Double(t.idleWanUp) / Double(t.wanUp) * 100.0) : 0
+                let idleUpPct = t.wanUp > 0 ? (Double(t.idleWanUp) / Double(t.wanUp) * 100.0) : 0
+                let idleDownPct = t.wanDown > 0 ? (Double(t.idleWanDown) / Double(t.wanDown) * 100.0) : 0
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: "区间内空闲时段公网上传合计：\(Fmt.bytes(t.idleWanUp))（占公网总上传 \(String(format: "%.1f%%", idlePct))）")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("判定标准：键鼠无操作超过设定时长（默认 5 分钟）或锁屏期间产生的公网上传流量。")
+                        Text(verbatim: "空闲时段公网上传：\(Fmt.bytes(t.idleWanUp))（占上传 \(String(format: "%.1f%%", idleUpPct))） · 空闲时段公网下载：\(Fmt.bytes(t.idleWanDown))（占下载 \(String(format: "%.1f%%", idleDownPct))）")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("判定标准：键鼠无操作超过设定时长（默认 5 分钟）或锁屏期间产生的公网收发流量。")
                             .font(.system(size: 8.5))
                             .foregroundStyle(.black.opacity(0.65))
                     }
@@ -494,7 +596,8 @@ private struct ReportA4PageTwoView: View {
                     } else {
                         ForEach(Array(payload.events.prefix(10).enumerated()), id: \.offset) { idx, ev in
                             let appStr = ev.topApps.first.map { $0.displayName + ($0.isProxied ? "(代理)" : "") } ?? "未知进程"
-                            let destStr = ev.topDestinations.first?.destKey ?? ""
+                            let rawDest = ev.topDestinations.first?.destKey ?? ""
+                            let destStr = Fmt.maskIP(rawDest, masked: payload.maskPublicIPs)
                             HStack(spacing: 6) {
                                 Text(verbatim: Fmt.monthDayHMFormatter.string(from: ev.startDate))
                                     .font(.system(size: 8.5, design: .monospaced))
@@ -512,7 +615,7 @@ private struct ReportA4PageTwoView: View {
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.80)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                Text(verbatim: Fmt.mbps(ev.peakRateBps))
+                                Text(verbatim: Fmt.menuRate(ev.peakRateBps, unit: payload.bandwidthUnit))
                                     .font(.system(size: 8.5, design: .monospaced))
                                     .frame(width: 58, alignment: .trailing)
                                 Text(verbatim: Fmt.bytes(ev.totalWanUp))

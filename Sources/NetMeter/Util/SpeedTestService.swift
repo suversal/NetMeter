@@ -1,9 +1,11 @@
+import Darwin
 import Foundation
 
 struct SpeedTestResult: Equatable, Sendable {
     let timestamp: Date
     let interfaceName: String
     let bypassProxyDirect: Bool
+    let testEndpoint: String
     let downloadMbps: Double
     let uploadMbps: Double
     let baseRTTMs: Double?
@@ -26,12 +28,16 @@ final class SpeedTestService: ObservableObject {
     @Published var bindPhysicalInterface: Bool = true
 
     private var runningProcess: Process? = nil
+    private var runningPID: Int32 = 0
     private var progressTimer: Timer? = nil
     private var startedAt: Date = Date()
+    private var runGeneration: UInt64 = 0
     private let maxDurationSec: Double = 12.0
 
     func startTest(preferredPhysicalBSD: String) {
         guard !isRunning else { return }
+        runGeneration &+= 1
+        let gen = runGeneration
         isRunning = true
         errorMessage = nil
         progressFraction = 0.06
@@ -43,7 +49,7 @@ final class SpeedTestService: ObservableObject {
         progressTimer?.invalidate()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning else { return }
+                guard let self, self.isRunning, self.runGeneration == gen else { return }
                 let elapsed = Date().timeIntervalSince(self.startedAt)
                 self.progressFraction = min(0.94, 0.06 + (elapsed / (self.maxDurationSec + 1.5)) * 0.88)
             }
@@ -62,6 +68,7 @@ final class SpeedTestService: ObservableObject {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         self.runningProcess = proc
+        self.runningPID = 0
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outRead = outPipe.fileHandleForReading
@@ -74,13 +81,20 @@ final class SpeedTestService: ObservableObject {
                 try? outPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
                 DispatchQueue.main.async {
-                    self?.finishWithError("无法启动系统测速服务")
+                    guard let self, self.runGeneration == gen else { return }
+                    self.finishWithError("无法启动系统测速服务")
                 }
                 return
             }
 
             let pid = proc.processIdentifier
-            if pid > 0 { _ = setpgid(pid, pid) }
+            if pid > 0 {
+                _ = setpgid(pid, pid)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.runGeneration == gen else { return }
+                    self.runningPID = pid
+                }
+            }
 
             final class PipeBuffer: @unchecked Sendable {
                 var stdout = Data()
@@ -90,7 +104,7 @@ final class SpeedTestService: ObservableObject {
             }
             let buf = PipeBuffer()
 
-            // 25s 硬超时看门狗，防止门户网络或死代理导致 networkQuality 永久挂起
+            // 25s 硬超时看门狗：仅发送进程组信号令子进程退出并自然触发管道 EOF，绝不在并发 readToEnd() 期间提前 close 文件描述符（防 POSIX FD 复用误关竞态）
             let watchdog = DispatchWorkItem {
                 buf.lock.lock()
                 buf.timedOut = true
@@ -102,8 +116,6 @@ final class SpeedTestService: ObservableObject {
                     _ = kill(-pid, SIGKILL)
                     _ = kill(pid, SIGKILL)
                 }
-                try? outRead.close()
-                try? errRead.close()
             }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25.0, execute: watchdog)
 
@@ -142,12 +154,11 @@ final class SpeedTestService: ObservableObject {
             let reason = proc.terminationReason
 
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.runGeneration == gen else { return }
                 if didTimeout {
                     self.finishWithError("测速连接超时（>25 秒），请检查当前网络连通性或代理状态")
                     return
                 }
-                // 若用户主动取消，静默复位
                 if reason == .uncaughtSignal || !self.isRunning {
                     self.cleanupState()
                     return
@@ -169,6 +180,11 @@ final class SpeedTestService: ObservableObject {
 
     func cancelTest() {
         guard isRunning else { return }
+        runGeneration &+= 1
+        let pid = runningPID > 0 ? runningPID : (runningProcess?.processIdentifier ?? 0)
+        if pid > 0 {
+            _ = kill(-pid, SIGTERM)
+        }
         if let proc = runningProcess, proc.isRunning {
             proc.terminate()
         }
@@ -184,6 +200,7 @@ final class SpeedTestService: ObservableObject {
         progressTimer?.invalidate()
         progressTimer = nil
         runningProcess = nil
+        runningPID = 0
         isRunning = false
     }
 
@@ -212,6 +229,7 @@ final class SpeedTestService: ObservableObject {
         let baseRTT = num("base_rtt")
         let rpmVal = Int(round(num("responsiveness") ?? num("ul_responsiveness") ?? num("dl_responsiveness") ?? 0))
         let iface = (dict["interface_name"] as? String) ?? (fallbackBSD.isEmpty ? "默认路由" : fallbackBSD)
+        let endpoint = ((dict["test_endpoint"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         let (grade, level, advice): (String, InsightLevel, String) = {
             if rpmVal >= 800 {
@@ -231,6 +249,7 @@ final class SpeedTestService: ObservableObject {
             timestamp: Date(),
             interfaceName: iface,
             bypassProxyDirect: bypassDirect,
+            testEndpoint: endpoint.isEmpty ? "mensura.cdn-apple.com" : endpoint,
             downloadMbps: dlMbps,
             uploadMbps: ulMbps,
             baseRTTMs: baseRTT,

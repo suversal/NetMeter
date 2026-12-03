@@ -11,9 +11,10 @@ struct ResolvedProcessInfo: Sendable {
 
 enum ProxyDetector {
     static let proxyCoreNames: Set<String> = [
-        "verge-mihomo", "mihomo", "clash", "clash-meta", "ClashX", "ClashX Pro",
-        "sing-box", "xray", "v2ray", "surge", "SurgeMac", "ss-local",
-        "shadowsocks", "trojan", "hysteria", "tuic", "naive", "privoxy"
+        "verge-mihomo", "mihomo", "clash", "clash-meta", "ClashX", "ClashX Pro", "ClashX Meta",
+        "sing-box", "xray", "v2ray", "surge", "Surge", "Surge-Mac", "SurgeMac", "com.nssurge.surge-mac.ne",
+        "Stash", "stash", "Karing", "karing", "Loon", "loon", "Shadowrocket", "shadowrocket",
+        "ss-local", "shadowsocks", "trojan", "hysteria", "tuic", "naive", "privoxy"
     ]
 
     static let proxyGUIControllerNames: Set<String> = [
@@ -27,13 +28,31 @@ enum ProxyDetector {
 
     static func isProxyCore(_ rawName: String) -> Bool {
         if proxyCoreNames.contains(rawName) { return true }
+        if isProxyControllerGUI(rawName) { return false }
         let lower = rawName.lowercased()
-        return lower.contains("mihomo") || lower == "clash" || lower.hasPrefix("clash-") && !proxyGUIControllerNames.contains(rawName)
-            || lower == "sing-box" || lower == "xray" || lower == "v2ray"
+        return lower.contains("mihomo")
+            || lower == "clash"
+            || lower.hasPrefix("clash-")
+            || lower.hasPrefix("clashx")
+            || lower == "sing-box"
+            || lower == "xray"
+            || lower == "v2ray"
+            || lower == "surge"
+            || lower.hasPrefix("surge-")
+            || lower.contains("surge-mac")
+            || lower == "stash"
+            || lower == "karing"
+            || lower == "loon"
+            || lower == "shadowrocket"
+            || lower == "hysteria"
+            || lower == "tuic"
+            || lower == "trojan"
     }
 
     static func isProxyControllerGUI(_ rawName: String) -> Bool {
-        proxyGUIControllerNames.contains(rawName)
+        if proxyGUIControllerNames.contains(rawName) { return true }
+        let lower = rawName.lowercased()
+        return lower == "clash-verge" || lower == "clash verge" || lower == "clash nyanpasu" || lower == "flclash"
     }
 }
 
@@ -200,18 +219,35 @@ final class AppResolver: @unchecked Sendable {
             return result
         }
 
-        if !path.isEmpty, let appURL = Self.outermostAppBundleURL(fromPath: path),
-           let bundle = Bundle(url: appURL) {
-            let bName = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
-                ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String)
-                ?? (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
-                ?? (bundle.infoDictionary?["CFBundleName"] as? String)
-                ?? appURL.deletingPathExtension().lastPathComponent
-            let name = Self.friendlyDisplayName(rawName: rawName, bundleName: bName)
-            return storeAndReturn(name, cacheInNameMap: true)
+        if !path.isEmpty, let appURL = Self.outermostAppBundleURL(fromPath: path) {
+            if Thread.isMainThread {
+                // 主线程快速提取 .app 文件名避免同步磁盘读取 Info.plist 阻塞 UI，后台异步预热本地化显示名
+                let quickName = Self.friendlyDisplayName(rawName: rawName, bundleName: appURL.deletingPathExtension().lastPathComponent)
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self, let bundle = Bundle(url: appURL) else { return }
+                    let bName = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                        ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String)
+                        ?? (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+                        ?? (bundle.infoDictionary?["CFBundleName"] as? String)
+                        ?? appURL.deletingPathExtension().lastPathComponent
+                    let full = Self.friendlyDisplayName(rawName: rawName, bundleName: bName)
+                    self.lock.lock()
+                    self.displayCache[dKey] = full
+                    self.lock.unlock()
+                }
+                return storeAndReturn(quickName, cacheInNameMap: true)
+            } else if let bundle = Bundle(url: appURL) {
+                let bName = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                    ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String)
+                    ?? (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+                    ?? (bundle.infoDictionary?["CFBundleName"] as? String)
+                    ?? appURL.deletingPathExtension().lastPathComponent
+                let name = Self.friendlyDisplayName(rawName: rawName, bundleName: bName)
+                return storeAndReturn(name, cacheInNameMap: true)
+            }
         }
 
-        if !bundleId.isEmpty,
+        if !bundleId.isEmpty, !Thread.isMainThread,
            let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
             let name = Self.friendlyDisplayName(rawName: rawName, bundleName: appURL.deletingPathExtension().lastPathComponent)
             return storeAndReturn(name, cacheInNameMap: true)
@@ -220,13 +256,15 @@ final class AppResolver: @unchecked Sendable {
         return storeAndReturn(Self.friendlyDisplayName(rawName: rawName, bundleName: nil))
     }
 
+    @MainActor private var fallbackGlyphIconCache: [String: NSImage] = [:]
+
     @MainActor
     func icon(rawName: String, bundleId: String = "", path: String = "") -> NSImage {
         let cacheKey = "\(rawName)|\(bundleId)|\(path)" as NSString
         if let cached = iconCache.object(forKey: cacheKey) {
             return cached
         }
-        if bundleId.isEmpty && path.isEmpty, let byName = rawNameIconCache[rawName] {
+        if let byName = rawNameIconCache[rawName] {
             iconCache.setObject(byName, forKey: cacheKey)
             return byName
         }
@@ -237,61 +275,68 @@ final class AppResolver: @unchecked Sendable {
         let effectivePath = !path.isEmpty ? path : (knownInfo?.path ?? "")
         let effectiveBundle = !bundleId.isEmpty ? bundleId : (knownInfo?.bundleId ?? "")
 
+        // 纯命令行/系统守护进程（位于 /usr、/bin、/sbin 且不含 .app 包）直接走首字母徽标缓存，避免切页时对数十行逐一扫描 /Applications 造成 120Hz 掉帧
+        let isPlainUnixBinary = !effectivePath.isEmpty
+            && !effectivePath.contains(".app")
+            && (effectivePath.hasPrefix("/usr/") || effectivePath.hasPrefix("/bin/") || effectivePath.hasPrefix("/sbin/") || effectivePath.hasPrefix("/opt/homebrew/"))
+
         var img: NSImage?
-        if !effectivePath.isEmpty,
-           let appURL = Self.outermostAppBundleURL(fromPath: effectivePath),
-           FileManager.default.isReadableFile(atPath: appURL.appendingPathComponent("Contents/Info.plist").path) {
-            img = NSWorkspace.shared.icon(forFile: appURL.path)
-        }
+        if !isPlainUnixBinary {
+            if !effectivePath.isEmpty,
+               let appURL = Self.outermostAppBundleURL(fromPath: effectivePath),
+               FileManager.default.isReadableFile(atPath: appURL.appendingPathComponent("Contents/Info.plist").path) {
+                img = NSWorkspace.shared.icon(forFile: appURL.path)
+            }
 
-        if img == nil, !effectiveBundle.isEmpty,
-           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: effectiveBundle),
-           FileManager.default.isReadableFile(atPath: appURL.appendingPathComponent("Contents/Info.plist").path) {
-            img = NSWorkspace.shared.icon(forFile: appURL.path)
-        }
+            if img == nil, !effectiveBundle.isEmpty,
+               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: effectiveBundle),
+               FileManager.default.isReadableFile(atPath: appURL.appendingPathComponent("Contents/Info.plist").path) {
+                img = NSWorkspace.shared.icon(forFile: appURL.path)
+            }
 
-        if img == nil {
-            let now = Date().timeIntervalSince1970
-            if now - cachedRunningBundlesAt > 30 || cachedRunningBundles.isEmpty {
-                cachedRunningBundlesAt = now
-                cachedRunningBundles = NSWorkspace.shared.runningApplications.compactMap { app in
-                    guard let rawBundleURL = app.bundleURL,
-                          let outerURL = Self.outermostAppBundleURL(fromPath: rawBundleURL.path) ?? (rawBundleURL.pathExtension == "app" ? rawBundleURL : nil) else {
-                        return nil
+            if img == nil {
+                let now = Date().timeIntervalSince1970
+                if now - cachedRunningBundlesAt > 30 || cachedRunningBundles.isEmpty {
+                    cachedRunningBundlesAt = now
+                    cachedRunningBundles = NSWorkspace.shared.runningApplications.compactMap { app in
+                        guard let rawBundleURL = app.bundleURL,
+                              let outerURL = Self.outermostAppBundleURL(fromPath: rawBundleURL.path) ?? (rawBundleURL.pathExtension == "app" ? rawBundleURL : nil) else {
+                            return nil
+                        }
+                        let exeLower = app.executableURL?.lastPathComponent.lowercased() ?? ""
+                        let locLower = app.localizedName?.lowercased() ?? ""
+                        return (exeLower, locLower, outerURL.path)
                     }
-                    let exeLower = app.executableURL?.lastPathComponent.lowercased() ?? ""
-                    let locLower = app.localizedName?.lowercased() ?? ""
-                    return (exeLower, locLower, outerURL.path)
+                }
+                let rawLower = rawName.lowercased()
+                let dispLower = Self.friendlyDisplayName(rawName: rawName, bundleName: nil).lowercased()
+                for entry in cachedRunningBundles {
+                    let matched = (!entry.exeLower.isEmpty && (entry.exeLower == rawLower || entry.exeLower.hasPrefix(rawLower) || rawLower.hasPrefix(entry.exeLower)))
+                        || (!entry.locLower.isEmpty && entry.locLower == dispLower)
+                    if matched, FileManager.default.isReadableFile(atPath: entry.bundlePath + "/Contents/Info.plist") {
+                        img = NSWorkspace.shared.icon(forFile: entry.bundlePath)
+                        break
+                    }
                 }
             }
-            let rawLower = rawName.lowercased()
-            let dispLower = Self.friendlyDisplayName(rawName: rawName, bundleName: nil).lowercased()
-            for entry in cachedRunningBundles {
-                let matched = (!entry.exeLower.isEmpty && (entry.exeLower == rawLower || entry.exeLower.hasPrefix(rawLower) || rawLower.hasPrefix(entry.exeLower)))
-                    || (!entry.locLower.isEmpty && entry.locLower == dispLower)
-                if matched, FileManager.default.isReadableFile(atPath: entry.bundlePath + "/Contents/Info.plist") {
-                    img = NSWorkspace.shared.icon(forFile: entry.bundlePath)
-                    break
-                }
-            }
-        }
 
-        if img == nil {
-            let disp = Self.friendlyDisplayName(rawName: rawName, bundleName: nil)
-            let candidatePaths = [
-                "/Applications/\(rawName).app",
-                "/Applications/\(disp).app",
-                "/Applications/Codex.app",
-                "/Applications/ChatGPT.app",
-                "/Library/Input Methods/\(rawName).app",
-                NSHomeDirectory() + "/Library/Input Methods/\(rawName).app",
-            ]
-            for cand in candidatePaths {
-                let candName = (cand as NSString).deletingPathExtension.components(separatedBy: "/").last?.lowercased() ?? ""
-                if candName == rawName.lowercased() || candName == disp.lowercased() || (rawName.lowercased().hasPrefix("codex") && (candName == "codex" || candName == "chatgpt")),
-                   FileManager.default.isReadableFile(atPath: cand + "/Contents/Info.plist") {
-                    img = NSWorkspace.shared.icon(forFile: cand)
-                    break
+            if img == nil, effectiveBundle.isEmpty {
+                let disp = Self.friendlyDisplayName(rawName: rawName, bundleName: nil)
+                let candidatePaths = [
+                    "/Applications/\(rawName).app",
+                    "/Applications/\(disp).app",
+                    "/Applications/Codex.app",
+                    "/Applications/ChatGPT.app",
+                    "/Library/Input Methods/\(rawName).app",
+                    NSHomeDirectory() + "/Library/Input Methods/\(rawName).app",
+                ]
+                for cand in candidatePaths {
+                    let candName = (cand as NSString).deletingPathExtension.components(separatedBy: "/").last?.lowercased() ?? ""
+                    if candName == rawName.lowercased() || candName == disp.lowercased() || (rawName.lowercased().hasPrefix("codex") && (candName == "codex" || candName == "chatgpt")),
+                       FileManager.default.isReadableFile(atPath: cand + "/Contents/Info.plist") {
+                        img = NSWorkspace.shared.icon(forFile: cand)
+                        break
+                    }
                 }
             }
         }
@@ -300,7 +345,15 @@ final class AppResolver: @unchecked Sendable {
         if let found = img, let verified = Self.rasterizeIfVisible(found) {
             resolvedIcon = verified
         } else {
-            resolvedIcon = Self.renderFallbackBadgeIcon(rawName: rawName)
+            let glyphKey = String(rawName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
+            if let cachedGlyph = fallbackGlyphIconCache[glyphKey] {
+                resolvedIcon = cachedGlyph
+            } else {
+                let rendered = Self.renderFallbackBadgeIcon(rawName: rawName)
+                rendered.size = NSSize(width: 32, height: 32)
+                fallbackGlyphIconCache[glyphKey] = rendered
+                resolvedIcon = rendered
+            }
         }
         resolvedIcon.size = NSSize(width: 32, height: 32)
 

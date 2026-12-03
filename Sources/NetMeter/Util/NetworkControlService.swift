@@ -223,13 +223,15 @@ enum PrivilegedShellExecutor {
         return runElevatedShellScript(cmd)
     }
 
-    static func runElevatedShellScript(_ shellCommand: String) -> Result {
+    static func runElevatedShellScript(_ shellCommand: String, timeout: TimeInterval = 90.0) -> Result {
         let escapedForAppleScript = shellCommand
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
         let source = "do shell script \"\(escapedForAppleScript)\" with administrator privileges"
 
-        // 在后台工作队列通过 /usr/bin/osascript 执行管理员提权弹窗，彻底杜绝 DispatchQueue.main.sync 阻塞主线程 UI
+        // 在独立并发提权队列通过 /usr/bin/osascript 执行管理员提权弹窗，配 90 秒超时看门狗，绝不阻塞主线程或串行 workerQueue
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-e", source]
@@ -243,17 +245,39 @@ enum PrivilegedShellExecutor {
             try proc.run()
         } catch {
             try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
             try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
             return Result(succeeded: false, output: "", errorMessage: "无法唤起系统管理员授权组件")
         }
 
-        let group = DispatchGroup()
         final class ScriptBuffers: @unchecked Sendable {
             var out = Data()
             var err = Data()
+            var timedOut = false
             let lock = NSLock()
         }
         let bufs = ScriptBuffers()
+        let pid = proc.processIdentifier
+
+        let watchdog = DispatchWorkItem {
+            bufs.lock.lock()
+            bufs.timedOut = true
+            bufs.lock.unlock()
+            if proc.isRunning {
+                proc.terminate()
+                if pid > 1 {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                        if proc.isRunning {
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(5.0, timeout), execute: watchdog)
+
+        let group = DispatchGroup()
         group.enter()
         DispatchQueue.global(qos: .utility).async {
             let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
@@ -268,14 +292,19 @@ enum PrivilegedShellExecutor {
         }
         group.wait()
         proc.waitUntilExit()
+        watchdog.cancel()
         try? outPipe.fileHandleForReading.close()
         try? errPipe.fileHandleForReading.close()
 
         bufs.lock.lock()
+        let didTimeout = bufs.timedOut
         let outStr = String(data: bufs.out, encoding: .utf8) ?? ""
         let errStr = (String(data: bufs.err, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         bufs.lock.unlock()
 
+        if didTimeout {
+            return Result(succeeded: false, output: "", errorMessage: "管理员授权等待超时（\(Int(timeout)) 秒），已自动取消")
+        }
         if proc.terminationStatus == 0 {
             return Result(succeeded: true, output: outStr, errorMessage: nil)
         }
@@ -321,6 +350,7 @@ final class NetworkControlService: ObservableObject {
     @Published var statusBanner: (message: String, isError: Bool)? = nil
 
     private let workerQueue = DispatchQueue(label: "com.local.netmeter.netcontrol", qos: .userInitiated)
+    private let privilegedQueue = DispatchQueue(label: "com.local.netmeter.netcontrol.privileged", qos: .userInitiated, attributes: .concurrent)
     private var lastAutoAppliedSSIDKey: String = ""
     private var statusClearTask: Task<Void, Never>? = nil
 
@@ -400,6 +430,7 @@ final class NetworkControlService: ObservableObject {
     func refreshAllAsync(preferredBSD: String = "") {
         let currentSelection = selectedServiceName
         let hintPorts = [preferredProxyPort, 7897, 7890, 6152, 10808, 1080]
+        refreshSystemSharingAuditAsync()
         workerQueue.async { [weak self] in
             let snap = Self.readFullSnapshotSync(preferredBSD: preferredBSD, currentSelectedService: currentSelection, hintPorts: hintPorts)
             DispatchQueue.main.async {
@@ -432,11 +463,30 @@ final class NetworkControlService: ObservableObject {
 
     // MARK: - 1. DNS Switching, Benchmark & Cache Flush
 
+    nonisolated static func isValidIPAddress(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("-"),
+              !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+            return false
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &addr4) == 1 { return true }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &addr6) == 1 { return true }
+        return false
+    }
+
     func applyDNSPreset(_ preset: DNSPreset, serviceName: String? = nil) {
         let targetService = serviceName ?? activeService?.serviceName ?? "Wi-Fi"
+        let cleanServers = preset.servers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard cleanServers.allSatisfy(Self.isValidIPAddress) else {
+            showFeedback("DNS 地址格式无效（仅支持合法 IPv4 或 IPv6 地址）", isError: true)
+            return
+        }
         isBusy = true
-        let args = ["-setdnsservers", targetService] + (preset.servers.isEmpty ? ["Empty"] : preset.servers)
-        workerQueue.async { [weak self] in
+        let args = ["-setdnsservers", targetService] + (cleanServers.isEmpty ? ["Empty"] : cleanServers)
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/networksetup",
                 arguments: args
@@ -458,11 +508,15 @@ final class NetworkControlService: ObservableObject {
 
     func addCustomDNSPreset(name: String, serversText: String) {
         let parsed = serversText
-            .components(separatedBy: CharacterSet(charactersIn: ",; \n\t"))
+            .components(separatedBy: CharacterSet(charactersIn: ",; \n\r\t"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty, !parsed.isEmpty else {
             showFeedback("请输入预设名称与至少一个有效 DNS 地址", isError: true)
+            return
+        }
+        if let invalid = parsed.first(where: { !Self.isValidIPAddress($0) }) {
+            showFeedback("DNS 地址「\(invalid)」无效，请输入标准 IPv4 或 IPv6 地址", isError: true)
             return
         }
         let item = DNSPreset(
@@ -484,7 +538,7 @@ final class NetworkControlService: ObservableObject {
 
     func flushDNSCache(deepSystemFlush: Bool = false) {
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             _ = SafeProcessRunner.run(executable: "/usr/bin/dscacheutil", arguments: ["-flushcache"], timeout: 3.0)
             var ok = true
             var errMsg: String? = nil
@@ -513,8 +567,8 @@ final class NetworkControlService: ObservableObject {
         guard !isBenchmarkingDNS else { return }
         isBenchmarkingDNS = true
         let candidates = allDNSPresets.filter { !$0.primaryIPv4.isEmpty }
-        let routerDNS = Self.readDefaultRouterDNS()
         workerQueue.async { [weak self] in
+            let routerDNS = Self.readDefaultRouterDNS()
             var results: [DNSBenchmarkResult] = []
             let domains = ["www.apple.com", "www.qq.com", "www.cloudflare.com"]
 
@@ -577,10 +631,14 @@ final class NetworkControlService: ObservableObject {
 
     func setUnifiedSystemProxy(enabled: Bool, host: String? = nil, port: Int? = nil, serviceName: String? = nil) {
         let svc = serviceName ?? activeService?.serviceName ?? "Wi-Fi"
-        let prevProxy = proxySnapshot
-        let h = (host ?? preferredProxyHost).trimmingCharacters(in: .whitespacesAndNewlines)
+        let h = (host ?? preferredProxyHost)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         let p = port ?? preferredProxyPort
-        guard !h.isEmpty, !h.hasPrefix("-"), p > 0 && p <= 65535 else {
+        guard !h.isEmpty,
+              !h.hasPrefix("-"),
+              !h.contains(where: { $0.isWhitespace || $0.isNewline || ($0.asciiValue.map { $0 < 32 } ?? false) }),
+              p > 0 && p <= 65535 else {
             showFeedback("代理地址或端口无效（端口范围 1 ~ 65535）", isError: true)
             return
         }
@@ -589,7 +647,10 @@ final class NetworkControlService: ObservableObject {
         savePersistedConfig()
 
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
+            // 针对目标网络服务 svc 独立采集变更前精确快照，杜绝跨服务（如当前选中 Ethernet 而对 Wi-Fi 操作）误回滚！
+            let prevTargetProxy = Self.readSystemConfigurationSnapshotNative().proxiesByService[svc]
+                ?? Self.readSystemProxySync(serviceName: svc)
             let qSvc = PrivilegedShellExecutor.shellSingleQuote(svc)
             let res: PrivilegedShellExecutor.Result
             if enabled {
@@ -604,9 +665,9 @@ final class NetworkControlService: ObservableObject {
                     "/usr/sbin/networksetup -setsocksfirewallproxystate \(qSvc) on",
                 ].joined(separator: " && ")
                 res = Self.runNetworkSetupBatchOrElevate(cmds)
-                // 半途失败时自动按变更前快照回滚，杜绝遗留半开代理导致断网
-                if !res.succeeded {
-                    Self.rollbackProxySnapshotSync(prevProxy, serviceName: svc)
+                // 半途失败（非用户主动取消授权框）时自动按目标服务原快照回滚，杜绝遗留半开代理导致断网
+                if !res.succeeded && res.errorMessage != "已取消管理员授权" {
+                    Self.rollbackProxySnapshotSync(prevTargetProxy, serviceName: svc)
                 }
             } else {
                 res = Self.disableAllProxiesSync(serviceName: svc, preservePAC: false)
@@ -616,7 +677,8 @@ final class NetworkControlService: ObservableObject {
                 guard let self else { return }
                 self.isBusy = false
                 if res.succeeded {
-                    self.showFeedback(enabled ? "已开启系统代理 (\(h):\(p))" : "已关闭「\(svc)」系统代理")
+                    let fmtH = h.contains(":") ? "[\(h)]" : h
+                    self.showFeedback(enabled ? "已开启系统代理 (\(fmtH):\(p))" : "已关闭「\(svc)」系统代理")
                     self.refreshAllAsync()
                 } else if let err = res.errorMessage {
                     self.showFeedback(err, isError: true)
@@ -629,7 +691,7 @@ final class NetworkControlService: ObservableObject {
     func disableDeadProxyImmediately() {
         let svc = deadProxyAlert?.serviceName ?? activeService?.serviceName ?? "Wi-Fi"
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             // 故障紧急救援仅关闭死掉的 HTTP/HTTPS/SOCKS 端口代理，保留用户可能独立配置的正常企业 PAC
             let res = Self.disableAllProxiesSync(serviceName: svc, preservePAC: true)
             DispatchQueue.main.async {
@@ -648,8 +710,20 @@ final class NetworkControlService: ObservableObject {
     func setPACAutoProxy(enabled: Bool, url: String, serviceName: String? = nil) {
         let svc = serviceName ?? activeService?.serviceName ?? "Wi-Fi"
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enabled {
+            guard !cleanURL.isEmpty,
+                  !cleanURL.hasPrefix("-"),
+                  !cleanURL.contains(where: { $0.isWhitespace || $0.isNewline }),
+                  let parsed = URL(string: cleanURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  ["http", "https"].contains(scheme),
+                  let host = parsed.host, !host.isEmpty else {
+                showFeedback("PAC 地址无效（仅允许 http:// 或 https:// 合法 URL）", isError: true)
+                return
+            }
+        }
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let qSvc = PrivilegedShellExecutor.shellSingleQuote(svc)
             let cmd: String
             if enabled && !cleanURL.isEmpty {
@@ -675,11 +749,17 @@ final class NetworkControlService: ObservableObject {
     func updateBypassDomains(_ domainsText: String, serviceName: String? = nil) {
         let svc = serviceName ?? activeService?.serviceName ?? "Wi-Fi"
         let items = domainsText
-            .components(separatedBy: CharacterSet(charactersIn: ",;\n"))
+            .components(separatedBy: CharacterSet(charactersIn: ",;\n\r"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        if let invalid = items.first(where: {
+            $0.hasPrefix("-") || $0.contains(where: { c in c.isWhitespace || c.isNewline || (c.asciiValue.map { $0 < 32 } ?? false) })
+        }) {
+            showFeedback("忽略列表条目「\(invalid)」无效（不能以 - 开头或包含空白/控制字符）", isError: true)
+            return
+        }
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let args = ["-setproxybypassdomains", svc] + (items.isEmpty ? ["Empty"] : items)
             let res = PrivilegedShellExecutor.runCommandOrElevate(executable: "/usr/sbin/networksetup", arguments: args)
             DispatchQueue.main.async {
@@ -696,9 +776,15 @@ final class NetworkControlService: ObservableObject {
     }
 
     func copyTerminalProxyCommand() -> String {
-        let host = proxySnapshot.httpEnabled ? proxySnapshot.httpHost : preferredProxyHost
-        let port = proxySnapshot.httpEnabled ? proxySnapshot.httpPort : preferredProxyPort
-        let cmd = "export https_proxy=http://\(host):\(port) http_proxy=http://\(host):\(port) all_proxy=socks5://\(host):\(port)"
+        let rawHost = (proxySnapshot.httpEnabled ? proxySnapshot.httpHost : preferredProxyHost)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let safeHost = rawHost.isEmpty ? "127.0.0.1" : rawHost
+        let fmtHost = safeHost.contains(":") ? "[\(safeHost)]" : safeHost
+        let port = max(1, min(65535, proxySnapshot.httpEnabled ? proxySnapshot.httpPort : preferredProxyPort))
+        let qHTTP = PrivilegedShellExecutor.shellSingleQuote("http://\(fmtHost):\(port)")
+        let qSOCKS = PrivilegedShellExecutor.shellSingleQuote("socks5://\(fmtHost):\(port)")
+        let cmd = "export https_proxy=\(qHTTP) http_proxy=\(qHTTP) all_proxy=\(qSOCKS)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
         showFeedback("已复制终端代理环境变量命令")
@@ -717,7 +803,7 @@ final class NetworkControlService: ObservableObject {
             }
         }()
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/networksetup",
                 arguments: [flag, svc]
@@ -738,7 +824,7 @@ final class NetworkControlService: ObservableObject {
     func setWiFiPower(_ on: Bool) {
         let bsd = wifiBSDName.isEmpty ? "en0" : wifiBSDName
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/networksetup",
                 arguments: ["-setairportpower", bsd, on ? "on" : "off"]
@@ -759,9 +845,9 @@ final class NetworkControlService: ObservableObject {
 
     func renewDHCPLease(bsdDevice: String? = nil) {
         let dev = bsdDevice ?? activeService?.bsdDevice ?? "en0"
-        guard !dev.isEmpty else { return }
+        guard !dev.isEmpty, !dev.hasPrefix("-") else { return }
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/ipconfig",
                 arguments: ["set", dev, "DHCP"],
@@ -784,7 +870,7 @@ final class NetworkControlService: ObservableObject {
         let svc = serviceName ?? activeService?.serviceName ?? "Wi-Fi"
         let clamped = min(9000, max(1280, mtu))
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/networksetup",
                 arguments: ["-setMTU", svc, String(clamped)]
@@ -809,7 +895,7 @@ final class NetworkControlService: ObservableObject {
         ordered.insert(serviceName, at: 0)
 
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/networksetup",
                 arguments: ["-ordernetworkservices"] + ordered
@@ -828,19 +914,20 @@ final class NetworkControlService: ObservableObject {
     }
 
     func switchSystemNetworkLocation(_ locationName: String) {
-        guard !locationName.isEmpty else { return }
+        let clean = locationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !clean.hasPrefix("-") else { return }
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/networksetup",
-                arguments: ["-switchtolocation", locationName]
+                arguments: ["-switchtolocation", clean]
             )
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isBusy = false
                 if res.succeeded {
-                    self.currentSystemLocation = locationName
-                    self.showFeedback("已切换系统网络位置至「\(locationName)」")
+                    self.currentSystemLocation = clean
+                    self.showFeedback("已切换系统网络位置至「\(clean)」")
                     self.refreshAllAsync()
                 } else if let err = res.errorMessage {
                     self.showFeedback(err, isError: true)
@@ -851,9 +938,9 @@ final class NetworkControlService: ObservableObject {
 
     func createSystemNetworkLocation(_ name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty, !clean.hasPrefix("-") else { return }
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let res = PrivilegedShellExecutor.runCommandOrElevate(
                 executable: "/usr/sbin/networksetup",
                 arguments: ["-createlocation", clean, "populate"]
@@ -968,8 +1055,16 @@ final class NetworkControlService: ObservableObject {
     func applyHostsProfilesToSystem() {
         let activeProfiles = hostsProfiles.filter(\.isEnabled)
         isBusy = true
-        workerQueue.async { [weak self] in
-            // 严禁在读取 /etc/hosts 失败时用默认模板覆盖用户原有的系统 Hosts 内容
+        privilegedQueue.async { [weak self] in
+            // 先在普通权限下拦截符号链接与不可读场景，严禁在读取失败时覆盖用户原有的系统 Hosts 内容
+            var st = stat()
+            if lstat("/etc/hosts", &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                DispatchQueue.main.async {
+                    self?.isBusy = false
+                    self?.showFeedback("检测到 /etc/hosts 为符号链接，出于安全保护已拒绝修改", isError: true)
+                }
+                return
+            }
             guard let original = try? String(contentsOfFile: "/etc/hosts", encoding: .utf8), !original.isEmpty else {
                 DispatchQueue.main.async {
                     self?.isBusy = false
@@ -986,7 +1081,12 @@ final class NetworkControlService: ObservableObject {
                     let safeName = p.name
                         .replacingOccurrences(of: "\n", with: " ")
                         .replacingOccurrences(of: "\r", with: " ")
-                    let body = p.content.trimmingCharacters(in: .newlines)
+                        .replacingOccurrences(of: "NetMeter Hosts Managed", with: "NetMeter-Profile", options: .caseInsensitive)
+                    // 过滤任何包含受管块边界标记的行，杜绝恶意方案伪造 End 标记逃逸出托管区
+                    let sanitizedLines = p.content
+                        .components(separatedBy: .newlines)
+                        .filter { !$0.localizedCaseInsensitiveContains("NetMeter Hosts Managed") }
+                    let body = sanitizedLines.joined(separator: "\n").trimmingCharacters(in: .newlines)
                     if !body.isEmpty {
                         merged += "# [方案: \(safeName)]\n\(body)\n"
                     }
@@ -994,24 +1094,31 @@ final class NetworkControlService: ObservableObject {
                 merged += "# === NetMeter Hosts Managed End ===\n"
             }
 
-            // 通过 Base64 直传并在 /etc 目录内由 root 原子创建、赋权、替换，彻底消除 /tmp 可预测文件 TOCTOU 提权竞态
+            // 通过 Base64 直传并在 /etc 目录内由 root 先校验 [ ! -L /etc/hosts ] 再原子替换，且将写入状态与 DNS 刷新状态解耦汇报
             let b64 = Data(merged.utf8).base64EncodedString()
             let script = [
+                "if [ -L /etc/hosts ] || [ -L /etc/hosts.netmeter.tmp ]; then echo 'ERR_SYMLINK' >&2; exit 42; fi",
                 "printf '%s' '\(b64)' | /usr/bin/base64 -D > /etc/hosts.netmeter.tmp",
                 "/usr/sbin/chown root:wheel /etc/hosts.netmeter.tmp",
                 "/bin/chmod 0644 /etc/hosts.netmeter.tmp",
                 "/bin/mv -f /etc/hosts.netmeter.tmp /etc/hosts",
-                "/usr/bin/dscacheutil -flushcache",
-                "(/usr/bin/killall -HUP mDNSResponder || true)"
+                "echo 'HOSTS_WRITE_OK'",
+                "if /usr/bin/dscacheutil -flushcache && /usr/bin/killall -HUP mDNSResponder 2>/dev/null; then echo 'DNS_FLUSH_OK'; else echo 'DNS_FLUSH_WARN'; fi"
             ].joined(separator: " && ")
             let res = PrivilegedShellExecutor.runElevatedShellScript(script)
 
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isBusy = false
-                if res.succeeded {
-                    self.showFeedback("已将 \(activeProfiles.count) 个启用方案原子写入 /etc/hosts 并刷新 DNS 缓存")
+                if res.succeeded && res.output.contains("HOSTS_WRITE_OK") {
+                    if res.output.contains("DNS_FLUSH_OK") {
+                        self.showFeedback("已将 \(activeProfiles.count) 个启用方案原子写入 /etc/hosts 并刷新 DNS 缓存")
+                    } else {
+                        self.showFeedback("已将 \(activeProfiles.count) 个启用方案写入 /etc/hosts（mDNSResponder 缓存刷新未响应，已执行用户态刷新）")
+                    }
                     self.refreshAllAsync()
+                } else if res.errorMessage?.contains("ERR_SYMLINK") == true {
+                    self.showFeedback("检测到 /etc/hosts 为符号链接，出于安全保护已拒绝写入", isError: true)
                 } else if let err = res.errorMessage {
                     self.showFeedback(err, isError: true)
                 }
@@ -1593,7 +1700,7 @@ final class NetworkControlService: ObservableObject {
     func runVPNCrashFullEmergencyRescue() {
         let svc = activeService?.serviceName ?? "Wi-Fi"
         isBusy = true
-        workerQueue.async { [weak self] in
+        privilegedQueue.async { [weak self] in
             let qSvc = PrivilegedShellExecutor.shellSingleQuote(svc)
             let batch = [
                 "/usr/sbin/networksetup -setwebproxystate \(qSvc) off",
@@ -1619,7 +1726,7 @@ final class NetworkControlService: ObservableObject {
         }
     }
 
-    /// 扫描 macOS 常见系统共享服务（AirPlay :5000 端口占用、SSH :22、SMB :445、屏幕共享 :5900）与应用防火墙状态
+    /// 扫描 macOS 常见系统共享服务（AirPlay :5000 端口占用、SSH :22、SMB :445/:139、屏幕共享 :5900、CUPS 打印共享 :631）与应用防火墙状态
     func refreshSystemSharingAuditAsync() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let ports = ListeningPortsScanner.scanSync()
@@ -1638,21 +1745,30 @@ final class NetworkControlService: ObservableObject {
             }()
 
             func findPort(_ targetPorts: [Int]) -> ListeningPortItem? {
-                ports.first(where: { targetPorts.contains($0.port) })
+                ports.first(where: { targetPorts.contains($0.port) && $0.isExposedToLAN })
+                    ?? ports.first(where: { targetPorts.contains($0.port) })
             }
 
             let airplayHit = findPort([5000, 7000])
             let sshHit = findPort([22])
-            let smbHit = findPort([445])
-            let vncHit = findPort([5900])
+            let smbHit = findPort([445, 139])
+            let vncHit = findPort([5900, 3283])
+            let cupsHit = findPort([631])
 
-            let items: [SystemSharingPortStatus] = [
+            let sshListening = (sshHit != nil) || Self.isLocalTCPPortReachable(host: "127.0.0.1", port: 22, timeoutMs: 120)
+            let vncListening = (vncHit != nil)
+                || Self.isLocalTCPPortReachable(host: "127.0.0.1", port: 5900, timeoutMs: 120)
+                || Self.isLocalTCPPortReachable(host: "127.0.0.1", port: 3283, timeoutMs: 120)
+            let smbListening = (smbHit != nil) || Self.isLocalTCPPortReachable(host: "127.0.0.1", port: 445, timeoutMs: 120)
+            let airplayListening = (airplayHit != nil) || Self.isLocalTCPPortReachable(host: "127.0.0.1", port: 5000, timeoutMs: 120)
+
+            var items: [SystemSharingPortStatus] = [
                 SystemSharingPortStatus(
                     id: "airplay",
                     title: "隔空播放接收器 (AirPlay)",
                     portLabel: ":5000 / :7000",
-                    isListening: airplayHit != nil,
-                    isExposedToLAN: airplayHit?.isExposedToLAN ?? false,
+                    isListening: airplayListening,
+                    isExposedToLAN: airplayHit?.isExposedToLAN ?? airplayListening,
                     processHint: airplayHit?.displayName ?? "ControlCenter",
                     impactNote: "开启后会占用本地 5000 端口，常导致 Python Flask / .NET 本地开发启动报错",
                     settingsURLString: "x-apple.systempreferences:com.apple.AirDrop-Handoff-Settings.extension"
@@ -1661,8 +1777,8 @@ final class NetworkControlService: ObservableObject {
                     id: "ssh",
                     title: "远程登录 (SSH 服务)",
                     portLabel: ":22",
-                    isListening: sshHit != nil,
-                    isExposedToLAN: sshHit?.isExposedToLAN ?? false,
+                    isListening: sshListening,
+                    isExposedToLAN: sshHit?.isExposedToLAN ?? sshListening,
                     processHint: sshHit?.displayName ?? "sshd",
                     impactNote: "允许局域网或公网通过终端登录本机；公共 Wi‑Fi 下若无需远程访问建议关闭",
                     settingsURLString: "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
@@ -1671,23 +1787,35 @@ final class NetworkControlService: ObservableObject {
                     id: "smb",
                     title: "文件共享 (SMB)",
                     portLabel: ":445",
-                    isListening: smbHit != nil,
-                    isExposedToLAN: smbHit?.isExposedToLAN ?? false,
+                    isListening: smbListening,
+                    isExposedToLAN: smbHit?.isExposedToLAN ?? smbListening,
                     processHint: smbHit?.displayName ?? "smbd",
                     impactNote: "向局域网广播共享文件夹；在酒店/咖啡厅公共网络下建议关闭防嗅探",
                     settingsURLString: "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
                 ),
                 SystemSharingPortStatus(
                     id: "vnc",
-                    title: "屏幕共享 / 远程管理 (VNC)",
-                    portLabel: ":5900",
-                    isListening: vncHit != nil,
-                    isExposedToLAN: vncHit?.isExposedToLAN ?? false,
-                    processHint: vncHit?.displayName ?? "screensharingd",
-                    impactNote: "开放桌面远程控制端口；闲置时关闭可收敛本机局域网暴露面",
+                    title: "远程管理 / 屏幕共享 (ARD/VNC)",
+                    portLabel: ":5900 / :3283",
+                    isListening: vncListening,
+                    isExposedToLAN: vncHit?.isExposedToLAN ?? vncListening,
+                    processHint: vncHit?.displayName ?? "ARDAgent / screensharingd",
+                    impactNote: "开放桌面屏幕共享与 Apple 远程管理端口；闲置时关闭可收敛本机局域网暴露面",
                     settingsURLString: "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
                 ),
             ]
+            if let cupsHit, cupsHit.isExposedToLAN {
+                items.append(SystemSharingPortStatus(
+                    id: "cups",
+                    title: "打印机共享 (CUPS)",
+                    portLabel: ":631",
+                    isListening: true,
+                    isExposedToLAN: true,
+                    processHint: cupsHit.displayName,
+                    impactNote: "CUPS 打印服务已对局域网开放；若无需共享打印机建议在共享设置中关闭",
+                    settingsURLString: "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+                ))
+            }
 
             DispatchQueue.main.async {
                 guard let self else { return }

@@ -15,8 +15,6 @@ struct AppsPageView: View {
 
     @State private var listMode: AppListMode = .mergedRealApps
     @State private var selectedCategoryFilter: AppCategory? = nil
-    @State private var customStart: Date = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
-    @State private var customEnd: Date = Date()
 
     @State private var allRows: [AppUsageRow]
     @State private var proxyAttrRows: [ProxyAttributionRow] = []
@@ -26,6 +24,8 @@ struct AppsPageView: View {
     @State private var expandedProxyProcesses: Set<String> = ["verge-mihomo", "mihomo", "clash", "clash-meta", "sing-box", "xray", "v2ray"]
     @State private var selectedRowID: AppUsageRow.ID? = nil
     @State private var showInspector: Bool
+    @State private var userToggledInspector: Bool = false
+    @State private var isLoading: Bool
     @State private var showTerminateConfirm: Bool = false
     @State private var actionFeedbackMessage: String? = nil
 
@@ -33,7 +33,7 @@ struct AppsPageView: View {
         .init(\.wanUp, order: .reverse)
     ]
     @State private var detailSeries: [(label: String, wanUp: UInt64, wanDown: UInt64, lanUp: UInt64)]
-    @State private var hoveredDetailIndex: Int?
+    private let initialHoveredDetailIndex: Int?
 
     init(
         appState: AppState,
@@ -42,12 +42,13 @@ struct AppsPageView: View {
         initialHoveredDetailIndex: Int? = nil
     ) {
         self.appState = appState
+        self.initialHoveredDetailIndex = initialHoveredDetailIndex
         _showInspector = State(initialValue: appState.dashboardWindowWidth >= 1100 || initialHoveredDetailIndex != nil)
+        _isLoading = State(initialValue: initialRows.isEmpty)
         _allRows = State(initialValue: initialRows)
         _topLevelSortedRows = State(initialValue: initialRows)
         _displayedRows = State(initialValue: initialRows)
         _detailSeries = State(initialValue: initialDetailSeries)
-        _hoveredDetailIndex = State(initialValue: initialHoveredDetailIndex)
     }
 
     private var activeRangeTimestamps: (start: Int, end: Int, isHourly: Bool) {
@@ -69,8 +70,8 @@ struct AppsPageView: View {
             let cyc = TimeBucket.billingCycleRange(now: now, startDay: appState.settings.billingStartDay)
             return (Int(cyc.start.timeIntervalSince1970), Int(cyc.end.timeIntervalSince1970), false)
         case .custom:
-            let s = min(customStart, customEnd)
-            let e = max(customStart, customEnd)
+            let s = min(appState.sharedCustomStart, appState.sharedCustomEnd)
+            let e = max(appState.sharedCustomStart, appState.sharedCustomEnd)
             let sameDay = cal.isDate(s, inSameDayAs: e)
             return (TimeBucket.startOfDay(s), TimeBucket.endOfDay(e), sameDay)
         }
@@ -102,7 +103,7 @@ struct AppsPageView: View {
                 lanUp: 0,
                 lanDown: 0,
                 idleWanUp: attr.estIdleWanUp,
-                trendSparkline: [],
+                trendSparkline: attr.trendSparkline,
                 isProxiedEstimate: !isDirectSelf,
                 parentProxyProcess: proxyProc
             )
@@ -234,7 +235,15 @@ struct AppsPageView: View {
                 }
                 Divider()
 
-                if displayedRows.isEmpty {
+                if isLoading && allRows.isEmpty {
+                    VStack(spacing: DS.Space.sm) {
+                        ForEach(0..<6, id: \.self) { _ in
+                            DSSkeletonBar(height: 38)
+                        }
+                    }
+                    .padding(DS.Space.lg)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                } else if displayedRows.isEmpty {
                     DSEmptyStateView(
                         symbol: "square.stack.3d.up",
                         title: "暂无应用流量记录",
@@ -268,10 +277,13 @@ struct AppsPageView: View {
             Text("将请求该应用正常保存数据并退出。")
         }
         .onAppear {
-            showInspector = appState.dashboardWindowWidth >= 1100
+            if !userToggledInspector && initialHoveredDetailIndex == nil {
+                showInspector = appState.dashboardWindowWidth >= 1100
+            }
             if allRows.isEmpty {
                 reloadAppRows(flushFirst: false)
             } else {
+                isLoading = false
                 recomputeDisplayedRows()
             }
             if let focus = appState.focusedAppProcess {
@@ -280,7 +292,9 @@ struct AppsPageView: View {
             }
         }
         .onChange(of: appState.dashboardWindowWidth) { _, newW in
-            showInspector = newW >= 1100
+            if !userToggledInspector && initialHoveredDetailIndex == nil {
+                showInspector = newW >= 1100
+            }
         }
         .onChange(of: listMode) { _, _ in
             recomputeDisplayedRows()
@@ -303,8 +317,8 @@ struct AppsPageView: View {
         .onChange(of: appState.sharedTimeRange) { _, _ in reloadAppRows(flushFirst: true) }
         .onChange(of: appState.settings.selectedLocationFilterKey) { _, _ in reloadAppRows(flushFirst: false) }
         .onChange(of: appState.settings.appCategoryOverrides) { _, _ in reloadAppRows(flushFirst: false) }
-        .onChange(of: customStart) { _, _ in if appState.sharedTimeRange == .custom { reloadAppRows(flushFirst: false) } }
-        .onChange(of: customEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadAppRows(flushFirst: false) } }
+        .onChange(of: appState.sharedCustomStart) { _, _ in if appState.sharedTimeRange == .custom { reloadAppRows(flushFirst: false) } }
+        .onChange(of: appState.sharedCustomEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadAppRows(flushFirst: false) } }
         .onChange(of: selectedRowID) { _, _ in
             actionFeedbackMessage = nil
             reloadDetailSeries()
@@ -383,6 +397,7 @@ struct AppsPageView: View {
                 .fixedSize()
 
             Button {
+                userToggledInspector = true
                 showInspector.toggle()
             } label: {
                 Image(systemName: "sidebar.trailing")
@@ -399,7 +414,9 @@ struct AppsPageView: View {
                     )
             }
             .buttonStyle(.plain)
+            .dsPointingHand()
             .fixedSize()
+            .accessibilityLabel(showInspector ? "收起应用详情栏" : "展开应用详情栏")
             .dsTooltip(showInspector ? "收起详情栏" : "展开详情栏", id: "apps_inspector_toggle", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
@@ -407,18 +424,20 @@ struct AppsPageView: View {
     }
 
     private var customDateSubbar: some View {
-        HStack(spacing: DS.Space.sm) {
+        let now = Date()
+        let lowerEnd = min(appState.sharedCustomStart, now)
+        return HStack(spacing: DS.Space.sm) {
             Image(systemName: "calendar.badge.clock")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Text("自定义时段")
                 .font(DS.Typography.secondaryMedium)
                 .foregroundStyle(.secondary)
-            DatePicker("从", selection: $customStart, displayedComponents: .date)
+            DatePicker("从", selection: $appState.sharedCustomStart, in: ...appState.sharedCustomEnd, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
-            DatePicker("至", selection: $customEnd, displayedComponents: .date)
+            DatePicker("至", selection: $appState.sharedCustomEnd, in: lowerEnd...now, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
@@ -450,6 +469,8 @@ struct AppsPageView: View {
             )
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
+        .focusEffectDisabled()
     }
 
     // MARK: - B4 标准 7 列表格（行高 44，主行图标 24，子行缩进 24 + 图标 18，数值列分层排版）
@@ -584,6 +605,7 @@ struct AppsPageView: View {
                             .frame(width: 11, height: 16)
                     }
                     .buttonStyle(.plain)
+                    .dsPointingHand()
                 }
 
                 Image(nsImage: AppResolver.shared.icon(rawName: row.process, bundleId: row.bundleId, path: row.path))
@@ -635,20 +657,20 @@ struct AppsPageView: View {
     @ViewBuilder
     private func rowSparklineCell(_ row: AppUsageRow) -> some View {
         let vals = row.trendSparkline
-        if row.isProxyBreakdownChild || vals.isEmpty || vals.allSatisfy({ $0 == 0 }) {
+        if vals.isEmpty || vals.allSatisfy({ $0 == 0 }) {
             Capsule()
                 .fill(Color.primary.opacity(0.06))
                 .frame(height: 2)
                 .frame(height: 20)
                 .allowsHitTesting(false)
         } else {
-            let strokeColor = DS.Colors.upload
+            let strokeColor = row.wanUp > 0 ? DS.Colors.upload : (row.wanDown > 0 ? DS.Colors.download : DS.Colors.lan)
             Canvas { ctx, size in
                 let maxVal = max(1.0, vals.max() ?? 1.0)
                 let n = vals.count
                 let w = size.width
-                let h = max(4.0, size.height - 3.0)
-                let topPad: CGFloat = 1.5
+                let h = max(4.0, size.height - 3.5)
+                let topPad: CGFloat = 2.0
                 var pts: [CGPoint] = []
                 pts.reserveCapacity(n)
                 for (i, v) in vals.enumerated() {
@@ -660,8 +682,15 @@ struct AppsPageView: View {
                 guard let first = pts.first, let last = pts.last else { return }
                 var linePath = Path()
                 linePath.move(to: first)
-                for pt in pts.dropFirst() {
-                    linePath.addLine(to: pt)
+                for i in 1..<pts.count {
+                    let prev = pts[i - 1]
+                    let cur = pts[i]
+                    let midX = (prev.x + cur.x) * 0.5
+                    linePath.addCurve(
+                        to: cur,
+                        control1: CGPoint(x: midX, y: prev.y),
+                        control2: CGPoint(x: midX, y: cur.y)
+                    )
                 }
                 var areaPath = linePath
                 areaPath.addLine(to: CGPoint(x: last.x, y: size.height))
@@ -743,6 +772,8 @@ struct AppsPageView: View {
                                 }
                             }
                             .menuStyle(.borderlessButton)
+                            .buttonStyle(.plain)
+                            .dsPointingHand()
                             .fixedSize()
                         }
                     }
@@ -764,6 +795,7 @@ struct AppsPageView: View {
                                     .overlay(RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 1))
                             }
                             .buttonStyle(.plain)
+                            .dsPointingHand()
 
                             Button {
                                 showTerminateConfirm = true
@@ -781,6 +813,7 @@ struct AppsPageView: View {
                                     .overlay(RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous).strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 1))
                             }
                             .buttonStyle(.plain)
+                            .dsPointingHand(runningTarget != nil)
                             .disabled(runningTarget == nil)
                             .dsTooltip(runningTarget == nil ? "当前未检测到可退出的用户态应用实例" : "请求 \(app.displayName) 正常退出", id: "apps_quit_btn")
                         }
@@ -858,126 +891,11 @@ struct AppsPageView: View {
                     if !app.isUnattributedHistory && app.process != "__proxy_direct__" {
                         Divider()
 
-                        VStack(alignment: .leading, spacing: DS.Space.xs) {
-                            Text(activeRangeTimestamps.isHourly ? "分时流量趋势（按小时）" : "分日流量趋势（按天）")
-                                .font(.system(size: 12, weight: .semibold))
-                                .lineLimit(1)
-                                .frame(height: 18)
-
-                            let tickIndices: [Int] = {
-                                let n = detailSeries.count
-                                guard n > 0 else { return [] }
-                                if n <= 5 { return Array(0..<n) }
-                                if n == 24 { return [0, 6, 12, 18] }
-                                let step = max(1, n / 4)
-                                return Array(stride(from: 0, to: n - 1, by: step))
-                            }()
-
-                            Chart {
-                                ForEach(Array(detailSeries.enumerated()), id: \.offset) { idx, item in
-                                    BarMark(
-                                        x: .value("序号", idx),
-                                        y: .value("字节", Double(item.wanUp)),
-                                        width: .fixed(3.5)
-                                    )
-                                    .foregroundStyle(DS.Colors.uploadGradient)
-                                    .position(by: .value("类目", "公网↑"))
-                                    .cornerRadius(2)
-
-                                    BarMark(
-                                        x: .value("序号", idx),
-                                        y: .value("字节", Double(item.wanDown)),
-                                        width: .fixed(3.5)
-                                    )
-                                    .foregroundStyle(DS.Colors.downloadGradient)
-                                    .position(by: .value("类目", "公网↓"))
-                                    .cornerRadius(2)
-                                }
-
-                                if let hi = hoveredDetailIndex, hi >= 0 && hi < detailSeries.count {
-                                    RuleMark(x: .value("悬停", hi))
-                                        .foregroundStyle(Color.secondary.opacity(0.4))
-                                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                                }
-                            }
-                            .chartYAxis {
-                                AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
-                                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                                        .foregroundStyle(DS.Colors.chartGrid)
-                                    AxisValueLabel {
-                                        if let v = value.as(Double.self) {
-                                            Text(verbatim: Fmt.bytes(v))
-                                                .font(DS.Typography.monoCaption)
-                                                .monospacedDigit()
-                                                .frame(width: 48, alignment: .trailing)
-                                        }
-                                    }
-                                }
-                            }
-                            .chartXAxis {
-                                AxisMarks(values: tickIndices) { value in
-                                    AxisValueLabel {
-                                        if let idx = value.as(Int.self), idx >= 0 && idx < detailSeries.count {
-                                            Text(verbatim: detailSeries[idx].label).font(.system(size: 9)).monospacedDigit()
-                                        }
-                                    }
-                                }
-                            }
-                            .chartLegend(.hidden)
-                            .chartOverlay { proxy in
-                                GeometryReader { geo in
-                                    ZStack(alignment: .topLeading) {
-                                        Rectangle()
-                                            .fill(Color.clear)
-                                            .contentShape(Rectangle())
-                                            .onContinuousHover { phase in
-                                                if DSScrollActivityMonitor.shared.isLiveScrolling {
-                                                    if hoveredDetailIndex != nil {
-                                                        hoveredDetailIndex = nil
-                                                    }
-                                                    return
-                                                }
-                                                switch phase {
-                                                case .active(let loc):
-                                                    if let plotFrame = proxy.plotFrame, !detailSeries.isEmpty {
-                                                        let plotRect = geo[plotFrame]
-                                                        let x = loc.x - plotRect.origin.x
-                                                        if x >= -2 && x <= plotRect.width + 2,
-                                                           let rawIdx: Double = proxy.value(atX: min(max(0, x), plotRect.width)) {
-                                                            hoveredDetailIndex = min(detailSeries.count - 1, max(0, Int(round(rawIdx))))
-                                                        } else {
-                                                            hoveredDetailIndex = nil
-                                                        }
-                                                    }
-                                                case .ended:
-                                                    hoveredDetailIndex = nil
-                                                }
-                                            }
-
-                                        if let hi = hoveredDetailIndex, hi >= 0 && hi < detailSeries.count,
-                                           let plotFrame = proxy.plotFrame {
-                                            let plotRect = geo[plotFrame]
-                                            let pt = detailSeries[hi]
-                                            let anchorX = proxy.position(forX: hi) ?? (plotRect.width / 2)
-                                            DSPlotFloatingTooltip(
-                                                plotRect: plotRect,
-                                                anchorX: anchorX,
-                                                chipWidth: DSChartTooltipChip.Style.compact.totalWidth,
-                                                chipHeight: DSChartTooltipChip.Style.compact.height
-                                            ) {
-                                                DSChartTooltipChip(
-                                                    title: pt.label,
-                                                    uploadText: Fmt.bytes(pt.wanUp),
-                                                    downloadText: Fmt.bytes(pt.wanDown),
-                                                    style: .compact
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(height: 124)
-                        }
+                        AppDetailTrendChartView(
+                            detailSeries: detailSeries,
+                            isHourly: activeRangeTimestamps.isHourly,
+                            initialHoveredIndex: initialHoveredDetailIndex
+                        )
 
                         Divider()
 
@@ -994,6 +912,7 @@ struct AppsPageView: View {
                                     .padding(.vertical, 4)
                             } else {
                                 ForEach(liveConns.prefix(12)) { conn in
+                                    let maskedRemote = Fmt.maskIP(conn.remoteAddress, masked: appState.settings.maskPublicIPs)
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack(spacing: 4) {
                                             Text(verbatim: conn.proto)
@@ -1010,10 +929,11 @@ struct AppsPageView: View {
                                             Spacer(minLength: 2)
                                             Text(verbatim: "↑\(Fmt.menuRate(conn.upRate))")
                                                 .font(DS.Typography.monoCaption)
+                                                .monospacedDigit()
                                                 .foregroundStyle(DS.Colors.upload)
                                         }
                                         HStack(spacing: 4) {
-                                            Text(verbatim: conn.remoteAddress == "*" ? "*:* (监听/组播)" : "\(conn.remoteAddress):\(conn.remotePort)")
+                                            Text(verbatim: conn.remoteAddress == "*" ? "*:* (监听/组播)" : "\(maskedRemote):\(conn.remotePort)")
                                                 .font(DS.Typography.monoCaption)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
@@ -1021,6 +941,7 @@ struct AppsPageView: View {
                                             Spacer(minLength: 2)
                                             Text(verbatim: "↓\(Fmt.menuRate(conn.downRate))")
                                                 .font(DS.Typography.monoCaption)
+                                                .monospacedDigit()
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
@@ -1109,6 +1030,7 @@ struct AppsPageView: View {
             ) { rows, attrs in
                 allRows = rows
                 proxyAttrRows = attrs
+                isLoading = false
                 recomputeDisplayedRows()
                 if selectedRowID == nil || !displayedRows.contains(where: { $0.id == selectedRowID }) {
                     selectedRowID = topLevelSortedRows.first?.id
@@ -1131,11 +1053,14 @@ struct AppsPageView: View {
         let procs = app.memberProcesses.isEmpty ? [app.process] : app.memberProcesses
         let range = activeRangeTimestamps
         let loc = appState.locationFilter
+        let includeProxy = !ProxyDetector.isProxyCore(app.process)
         appState.db.querySingleAppHourlyAsync(
             processes: procs,
             from: range.start,
             to: range.end,
-            locationFilter: loc
+            locationFilter: loc,
+            includeProxyAttribution: includeProxy,
+            parentProxy: app.parentProxyProcess
         ) { hourlyMap in
             if range.isHourly {
                 var items: [(String, UInt64, UInt64, UInt64)] = []
@@ -1166,6 +1091,144 @@ struct AppsPageView: View {
                     return (String(k.dropFirst(5)), b.wanUp, b.wanDown, b.lanUp)
                 }
             }
+        }
+    }
+}
+
+/// 独立应用分时趋势图（将 120Hz 指针悬停状态局部化，避免重排左侧大表格）
+private struct AppDetailTrendChartView: View {
+    let detailSeries: [(label: String, wanUp: UInt64, wanDown: UInt64, lanUp: UInt64)]
+    let isHourly: Bool
+    @State private var hoveredDetailIndex: Int?
+
+    init(
+        detailSeries: [(label: String, wanUp: UInt64, wanDown: UInt64, lanUp: UInt64)],
+        isHourly: Bool,
+        initialHoveredIndex: Int? = nil
+    ) {
+        self.detailSeries = detailSeries
+        self.isHourly = isHourly
+        _hoveredDetailIndex = State(initialValue: initialHoveredIndex)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            Text(isHourly ? "分时流量趋势（按小时）" : "分日流量趋势（按天）")
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+                .frame(height: 18)
+
+            let tickIndices: [Int] = {
+                let n = detailSeries.count
+                guard n > 0 else { return [] }
+                if n <= 5 { return Array(0..<n) }
+                if n == 24 { return [0, 6, 12, 18] }
+                let step = max(1, n / 4)
+                return Array(stride(from: 0, to: n - 1, by: step))
+            }()
+
+            Chart {
+                ForEach(Array(detailSeries.enumerated()), id: \.offset) { idx, item in
+                    BarMark(
+                        x: .value("序号", idx),
+                        y: .value("字节", Double(item.wanUp)),
+                        width: .fixed(3.5)
+                    )
+                    .foregroundStyle(DS.Colors.uploadGradient)
+                    .position(by: .value("类目", "公网↑"))
+                    .cornerRadius(2)
+
+                    BarMark(
+                        x: .value("序号", idx),
+                        y: .value("字节", Double(item.wanDown)),
+                        width: .fixed(3.5)
+                    )
+                    .foregroundStyle(DS.Colors.downloadChartGradient)
+                    .position(by: .value("类目", "公网↓"))
+                    .cornerRadius(2)
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                        .foregroundStyle(DS.Colors.chartGrid)
+                    AxisValueLabel {
+                        if let v = value.as(Double.self) {
+                            Text(verbatim: Fmt.bytes(v))
+                                .font(DS.Typography.monoCaption)
+                                .monospacedDigit()
+                                .frame(width: 48, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: tickIndices) { value in
+                    AxisValueLabel {
+                        if let idx = value.as(Int.self), idx >= 0 && idx < detailSeries.count {
+                            Text(verbatim: detailSeries[idx].label).font(.system(size: 9)).monospacedDigit()
+                        }
+                    }
+                }
+            }
+            .chartLegend(.hidden)
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    ZStack(alignment: .topLeading) {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                if DSScrollActivityMonitor.shared.isLiveScrolling {
+                                    if hoveredDetailIndex != nil {
+                                        hoveredDetailIndex = nil
+                                    }
+                                    return
+                                }
+                                switch phase {
+                                case .active(let loc):
+                                    var nextIdx: Int? = nil
+                                    if let plotFrame = proxy.plotFrame, !detailSeries.isEmpty {
+                                        let plotRect = geo[plotFrame]
+                                        let x = loc.x - plotRect.origin.x
+                                        if x >= -2 && x <= plotRect.width + 2,
+                                           let rawIdx: Double = proxy.value(atX: min(max(0, x), plotRect.width)) {
+                                            nextIdx = min(detailSeries.count - 1, max(0, Int(round(rawIdx))))
+                                        }
+                                    }
+                                    if hoveredDetailIndex != nextIdx {
+                                        hoveredDetailIndex = nextIdx
+                                    }
+                                case .ended:
+                                    if hoveredDetailIndex != nil {
+                                        hoveredDetailIndex = nil
+                                    }
+                                }
+                            }
+
+                        if let hi = hoveredDetailIndex, hi >= 0 && hi < detailSeries.count,
+                           let plotFrame = proxy.plotFrame {
+                            let plotRect = geo[plotFrame]
+                            let pt = detailSeries[hi]
+                            let anchorX = proxy.position(forX: hi) ?? (plotRect.width / 2)
+                            DSPlotFloatingTooltip(
+                                plotRect: plotRect,
+                                anchorX: anchorX,
+                                chipWidth: DSChartTooltipChip.Style.compact.totalWidth,
+                                chipHeight: DSChartTooltipChip.Style.compact.height
+                            ) {
+                                DSChartTooltipChip(
+                                    title: pt.label,
+                                    uploadText: Fmt.bytes(pt.wanUp),
+                                    downloadText: Fmt.bytes(pt.wanDown),
+                                    style: .compact
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(height: 124)
         }
     }
 }

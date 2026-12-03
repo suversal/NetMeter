@@ -58,7 +58,7 @@ enum ScreenCaptureHelper {
                 SectionSpec(key: "settings", section: .settings, settleMs: 400),
             ]
 
-            // 1. 渲染 8 个主面板页面 × 2 外观 × 2 尺寸 = 32 张 PNG（复用同一窗口直接从 1180×760 缩放到 1020×650，真实检验 V4 动态响应式收起）
+            // 1. 渲染 12 个主面板页面 × 2 外观 × 2 尺寸 = 48 张 PNG（复用同一窗口直接从 1180×760 缩放到 1020×650，真实检验 V4 动态响应式收起）
             for isDark in [true, false] {
                 let themeTag = isDark ? "dark" : "light"
                 let scheme: ColorScheme = isDark ? .dark : .light
@@ -140,7 +140,7 @@ enum ScreenCaptureHelper {
                     .environment(\.colorScheme, scheme)
                 let hv = NSHostingView(rootView: cmdView)
                 hv.appearance = appearance
-                let targetSize = NSSize(width: 520, height: 420)
+                let targetSize = NSSize(width: 540, height: 450)
                 hv.frame = NSRect(origin: .zero, size: targetSize)
                 hv.layoutSubtreeIfNeeded()
                 try? await Task.sleep(nanoseconds: 350_000_000)
@@ -285,7 +285,18 @@ enum ScreenCaptureHelper {
                 try? FileManager.default.removeItem(atPath: tmpDBURL.path + "-shm")
             }
 
+            let preFD = open(tmpDBURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
+            if preFD >= 0 {
+                _ = fchmod(preFD, mode_t(0o600))
+                close(preFD)
+            }
             let tempDB = Database(customURL: tmpDBURL)
+            for suffix in ["", "-wal", "-shm"] {
+                let path = tmpDBURL.path + suffix
+                if FileManager.default.fileExists(atPath: path) {
+                    _ = chmod(path, mode_t(0o600))
+                }
+            }
             let state = AppState(db: tempDB)
             let now = Date()
 
@@ -423,7 +434,7 @@ enum ScreenCaptureHelper {
                     key: String(format: "2026-11-%02d", i + 16),
                     label: String(format: "11-%02d", i + 16),
                     startTs: todayStart - (13 - i) * 86400,
-                    bucket: TrafficBucket(wanUp: wu, wanDown: 450_000_000)
+                    bucket: TrafficBucket(wanUp: wu, wanDown: 450_000_000, totalUp: wu, totalDown: 450_000_000)
                 ))
             }
             var heat: [HeatmapCell] = []

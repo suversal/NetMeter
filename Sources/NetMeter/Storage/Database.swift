@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -16,15 +17,46 @@ final class Database: @unchecked Sendable {
     private var readDB: OpaquePointer?
     private let queue = DispatchQueue(label: "com.local.netmeter.sqlite.write", qos: .utility)
     private let readQueue = DispatchQueue(label: "com.local.netmeter.sqlite.read", qos: .userInitiated)
+    private static let onWriteQueueKey = DispatchSpecificKey<Bool>()
     private static let onReadQueueKey = DispatchSpecificKey<Bool>()
     private let baselineCacheLock = NSLock()
 
-    /// 自动根据当前所在队列返回对应连接：查询队列使用独立 WAL 只读连接（零写锁竞争），写队列使用主写连接
-    private var activeReadHandle: OpaquePointer? {
-        if DispatchQueue.getSpecific(key: Self.onReadQueueKey) == true {
-            return readDB ?? db
+    /// 严格队列隔离读取执行器：写队列内直接使用主连接，读队列内使用独立只读连接（若未就绪则串行派发至写队列），外部线程统一经读队列串行路由，杜绝跨线程并发共享 sqlite3* 句柄
+    private func withReadConnection<T>(_ fallback: @autoclosure () -> T, _ body: (OpaquePointer) -> T) -> T {
+        if DispatchQueue.getSpecific(key: Self.onWriteQueueKey) == true {
+            guard let wdb = db else { return fallback() }
+            return body(wdb)
         }
-        return db
+        if DispatchQueue.getSpecific(key: Self.onReadQueueKey) == true {
+            if let rdb = readDB {
+                return body(rdb)
+            }
+            return queue.sync {
+                guard let wdb = self.db else { return fallback() }
+                return body(wdb)
+            }
+        }
+        return readQueue.sync {
+            if let rdb = self.readDB {
+                return body(rdb)
+            }
+            return self.queue.sync {
+                guard let wdb = self.db else { return fallback() }
+                return body(wdb)
+            }
+        }
+    }
+
+    private static func enforceSecurePermissions(targetURL: URL, isCustomDB: Bool) {
+        if !isCustomDB || targetURL.path.hasPrefix(supportDir.path) {
+            _ = Darwin.chmod(supportDir.path, mode_t(0o700))
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let filePath = targetURL.path + suffix
+            if FileManager.default.fileExists(atPath: filePath) {
+                _ = Darwin.chmod(filePath, mode_t(0o600))
+            }
+        }
     }
 
     // 预编译高频批量写入语句缓存（仅在 self.queue 串行队列内访问）
@@ -48,6 +80,8 @@ final class Database: @unchecked Sendable {
         let yesterdaySamePeriod: TrafficBucket
         let preTodayMonthBase: TrafficBucket
         let preTodayCycleBase: TrafficBucket
+        let preToday7DaysBase: TrafficBucket
+        let preToday30DaysBase: TrafficBucket
         let preTodayMonthHourlyMap: [Int: TrafficBucket]
         let prior7DaysAvgWanUp: UInt64
         let prior7DaysAvgWanDown: UInt64
@@ -58,12 +92,15 @@ final class Database: @unchecked Sendable {
     private var baselineCache: HistoricalBaselineCacheValue? = nil
 
     init(customURL: URL? = nil) {
+        queue.setSpecific(key: Self.onWriteQueueKey, value: true)
         readQueue.setSpecific(key: Self.onReadQueueKey, value: true)
+        let isCustom = (customURL != nil)
         let targetURL = customURL ?? Self.dbURL
         try? FileManager.default.createDirectory(
             at: targetURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        Self.enforceSecurePermissions(targetURL: targetURL, isCustomDB: isCustom)
         queue.sync {
             let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
             var openedOK = sqlite3_open_v2(targetURL.path, &db, flags, nil) == SQLITE_OK
@@ -76,6 +113,7 @@ final class Database: @unchecked Sendable {
                 let ts = Int(Date().timeIntervalSince1970)
                 let corruptURL = targetURL.deletingPathExtension().appendingPathExtension("corrupt.\(ts).sqlite")
                 try? FileManager.default.moveItem(at: targetURL, to: corruptURL)
+                _ = Darwin.chmod(corruptURL.path, mode_t(0o600))
                 try? FileManager.default.removeItem(atPath: targetURL.path + "-wal")
                 try? FileManager.default.removeItem(atPath: targetURL.path + "-shm")
                 openedOK = sqlite3_open_v2(targetURL.path, &db, flags, nil) == SQLITE_OK
@@ -84,11 +122,13 @@ final class Database: @unchecked Sendable {
                 execRaw("PRAGMA journal_mode=WAL;")
                 execRaw("PRAGMA synchronous=NORMAL;")
                 execRaw("PRAGMA busy_timeout=5000;")
-                createOrMigrateV3Schema(isCustomDB: customURL != nil)
-                if customURL == nil {
+                Self.enforceSecurePermissions(targetURL: targetURL, isCustomDB: isCustom)
+                createOrMigrateV3Schema(isCustomDB: isCustom)
+                if !isCustom {
                     migrateLegacyStatsJSONIfNeeded()
                 }
                 applyV4PerformanceOptimizationIfNeeded()
+                Self.enforceSecurePermissions(targetURL: targetURL, isCustomDB: isCustom)
             }
         }
         readQueue.sync {
@@ -98,7 +138,7 @@ final class Database: @unchecked Sendable {
                 sqlite3_exec(rdb, "PRAGMA query_only=ON;", nil, nil, nil)
             }
         }
-        if customURL == nil {
+        if !isCustom {
             queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self else { return }
                 self.pruneExpiredData(now: Date())
@@ -125,12 +165,37 @@ final class Database: @unchecked Sendable {
     }
 
     deinit {
-        finalizeCachedStatementsRaw()
-        if let readDB {
-            sqlite3_close_v2(readDB)
-        }
-        if let db {
-            sqlite3_close_v2(db)
+        if DispatchQueue.getSpecific(key: Self.onWriteQueueKey) == true {
+            finalizeCachedStatementsRaw()
+            if let wdb = db {
+                sqlite3_close_v2(wdb)
+                db = nil
+            }
+            if let rdb = readDB {
+                readDB = nil
+                readQueue.async { sqlite3_close_v2(rdb) }
+            }
+        } else {
+            if DispatchQueue.getSpecific(key: Self.onReadQueueKey) == true {
+                if let rdb = readDB {
+                    sqlite3_close_v2(rdb)
+                    readDB = nil
+                }
+            } else {
+                readQueue.sync {
+                    if let rdb = readDB {
+                        sqlite3_close_v2(rdb)
+                        readDB = nil
+                    }
+                }
+            }
+            queue.sync {
+                finalizeCachedStatementsRaw()
+                if let wdb = db {
+                    sqlite3_close_v2(wdb)
+                    db = nil
+                }
+            }
         }
     }
 
@@ -143,6 +208,18 @@ final class Database: @unchecked Sendable {
     }
 
     private func applyV4PerformanceOptimizationIfNeeded() {
+        var alteredIdleDown = false
+        if tableExistsRaw("samples_minute") && !hasColumnRaw(table: "samples_minute", column: "idle_wan_down") {
+            execRaw("ALTER TABLE samples_minute ADD COLUMN idle_wan_down INTEGER NOT NULL DEFAULT 0;")
+            alteredIdleDown = true
+        }
+        if tableExistsRaw("totals_hour") && !hasColumnRaw(table: "totals_hour", column: "idle_wan_down") {
+            execRaw("ALTER TABLE totals_hour ADD COLUMN idle_wan_down INTEGER NOT NULL DEFAULT 0;")
+            alteredIdleDown = true
+        }
+        if alteredIdleDown {
+            finalizeCachedStatementsRaw()
+        }
         execRaw("""
         DROP INDEX IF EXISTS idx_dest_hour_ts;
         DROP INDEX IF EXISTS idx_totals_hour_ts;
@@ -206,33 +283,67 @@ final class Database: @unchecked Sendable {
         """)
 
         let hasExistingTotals = tableExistsRaw("totals_hour")
-        let alreadyV3 = hasColumnRaw(table: "totals_hour", column: "location_id")
+        let hasExistingSamples = tableExistsRaw("samples_minute")
+        let hasExistingUsage = tableExistsRaw("usage_hour")
+        let hasExistingProxy = tableExistsRaw("proxy_attribution_hour")
 
-        if !hasExistingTotals {
+        if !hasExistingTotals && !hasExistingSamples && !hasExistingUsage && !hasExistingProxy {
             createCoreV3TablesRaw()
             setMetaRaw("schema_v3_migrated", "1")
             return
         }
 
-        if !alreadyV3 {
-            // 无损升级现有 v2 数据库：将既有流量归属到当前检测到的默认网络位置，保留全部数据与 since_ts
-            let det = isCustomDB
-                ? DetectedNetworkLocation(locationId: "default", suggestedName: "默认网络", ssid: "", gatewayIP: "", gatewayMAC: "", interfaceName: "en0", isHotspotLikely: false)
-                : LocationDetector.detectCurrent()
-            let seedLocId = det.locationId == "loc_offline" ? "loc_home_default" : det.locationId
-            let nowTs = Int(Date().timeIntervalSince1970)
-            ensureLocationExistsRaw(
-                locationId: seedLocId,
-                suggestedName: det.suggestedName == "未连接网络" ? "家庭网络" : det.suggestedName,
-                ssid: det.ssid,
-                gatewayMAC: det.gatewayMAC,
-                interfaceName: det.interfaceName,
-                includeInISP: !det.isHotspotLikely,
-                nowTs: nowTs
-            )
+        let totalsHasLoc = !hasExistingTotals || hasColumnRaw(table: "totals_hour", column: "location_id")
+        let samplesHasLoc = !hasExistingSamples || hasColumnRaw(table: "samples_minute", column: "location_id")
+        let usageHasLoc = !hasExistingUsage || hasColumnRaw(table: "usage_hour", column: "location_id")
+        let proxyHasLoc = !hasExistingProxy || hasColumnRaw(table: "proxy_attribution_hour", column: "location_id")
+        let alreadyV3 = totalsHasLoc && samplesHasLoc && usageHasLoc && proxyHasLoc
 
-            execRaw("BEGIN IMMEDIATE TRANSACTION;")
-            execRaw("""
+        if alreadyV3 {
+            // 补齐任何缺失的 v3 核心表并标记完成
+            createCoreV3TablesRaw()
+            setMetaRaw("schema_v3_migrated", "1")
+            return
+        }
+
+        // 原子无损升级现有 v2 数据库：检查每一条 DDL/DML 返回值，任何一步失败立即全量 ROLLBACK，绝不提交半迁移残表
+        let det = isCustomDB
+            ? DetectedNetworkLocation(locationId: "default", suggestedName: "默认网络", ssid: "", gatewayIP: "", gatewayMAC: "", interfaceName: "en0", isHotspotLikely: false)
+            : LocationDetector.detectCurrent()
+        let seedLocId = det.locationId == "loc_offline" ? "loc_home_default" : det.locationId
+        let nowTs = Int(Date().timeIntervalSince1970)
+        ensureLocationExistsRaw(
+            locationId: seedLocId,
+            suggestedName: det.suggestedName == "未连接网络" ? "家庭网络" : det.suggestedName,
+            ssid: det.ssid,
+            gatewayMAC: det.gatewayMAC,
+            interfaceName: det.interfaceName,
+            includeInISP: !det.isHotspotLikely,
+            nowTs: nowTs
+        )
+
+        guard execCheckedRaw("BEGIN IMMEDIATE TRANSACTION;") else { return }
+        var ok = true
+
+        // 1. samples_minute
+        if !hasExistingSamples {
+            ok = ok && execCheckedRaw("""
+            CREATE TABLE samples_minute (
+                ts INTEGER NOT NULL,
+                location_id TEXT NOT NULL DEFAULT 'default',
+                wan_up INTEGER NOT NULL DEFAULT 0,
+                wan_down INTEGER NOT NULL DEFAULT 0,
+                lan_up INTEGER NOT NULL DEFAULT 0,
+                lan_down INTEGER NOT NULL DEFAULT 0,
+                total_up INTEGER NOT NULL DEFAULT 0,
+                total_down INTEGER NOT NULL DEFAULT 0,
+                idle_wan_up INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (ts, location_id)
+            );
+            """)
+        } else if !samplesHasLoc {
+            ok = ok && execCheckedRaw("DROP TABLE IF EXISTS samples_minute_v3;")
+            ok = ok && execCheckedRaw("""
             CREATE TABLE samples_minute_v3 (
                 ts INTEGER NOT NULL,
                 location_id TEXT NOT NULL DEFAULT 'default',
@@ -246,17 +357,33 @@ final class Database: @unchecked Sendable {
                 PRIMARY KEY (ts, location_id)
             );
             """)
-            if tableExistsRaw("samples_minute") {
-                let escapedLoc = seedLocId.replacingOccurrences(of: "'", with: "''")
-                execRaw("""
-                INSERT INTO samples_minute_v3 (ts, location_id, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up)
-                SELECT ts, '\(escapedLoc)', wan_up, wan_down, lan_up, lan_down, total_up, total_down, 0 FROM samples_minute;
-                DROP TABLE samples_minute;
-                """)
-            }
-            execRaw("ALTER TABLE samples_minute_v3 RENAME TO samples_minute;")
+            ok = ok && execParameterizedRaw("""
+            INSERT INTO samples_minute_v3 (ts, location_id, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up)
+            SELECT ts, ?1, wan_up, wan_down, lan_up, lan_down, total_up, total_down, 0 FROM samples_minute;
+            """, params: [seedLocId])
+            ok = ok && execCheckedRaw("DROP TABLE samples_minute;")
+            ok = ok && execCheckedRaw("ALTER TABLE samples_minute_v3 RENAME TO samples_minute;")
+        }
 
-            execRaw("""
+        // 2. totals_hour
+        if !hasExistingTotals {
+            ok = ok && execCheckedRaw("""
+            CREATE TABLE totals_hour (
+                hour_ts INTEGER NOT NULL,
+                location_id TEXT NOT NULL DEFAULT 'default',
+                total_up INTEGER NOT NULL DEFAULT 0,
+                total_down INTEGER NOT NULL DEFAULT 0,
+                lan_up INTEGER NOT NULL DEFAULT 0,
+                lan_down INTEGER NOT NULL DEFAULT 0,
+                wan_up INTEGER NOT NULL DEFAULT 0,
+                wan_down INTEGER NOT NULL DEFAULT 0,
+                idle_wan_up INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (hour_ts, location_id)
+            );
+            """)
+        } else if !totalsHasLoc {
+            ok = ok && execCheckedRaw("DROP TABLE IF EXISTS totals_hour_v3;")
+            ok = ok && execCheckedRaw("""
             CREATE TABLE totals_hour_v3 (
                 hour_ts INTEGER NOT NULL,
                 location_id TEXT NOT NULL DEFAULT 'default',
@@ -270,15 +397,35 @@ final class Database: @unchecked Sendable {
                 PRIMARY KEY (hour_ts, location_id)
             );
             """)
-            let escapedLoc = seedLocId.replacingOccurrences(of: "'", with: "''")
-            execRaw("""
+            ok = ok && execParameterizedRaw("""
             INSERT INTO totals_hour_v3 (hour_ts, location_id, total_up, total_down, lan_up, lan_down, wan_up, wan_down, idle_wan_up)
-            SELECT hour_ts, '\(escapedLoc)', total_up, total_down, lan_up, lan_down, wan_up, wan_down, 0 FROM totals_hour;
-            DROP TABLE totals_hour;
-            ALTER TABLE totals_hour_v3 RENAME TO totals_hour;
-            """)
+            SELECT hour_ts, ?1, total_up, total_down, lan_up, lan_down, wan_up, wan_down, 0 FROM totals_hour;
+            """, params: [seedLocId])
+            ok = ok && execCheckedRaw("DROP TABLE totals_hour;")
+            ok = ok && execCheckedRaw("ALTER TABLE totals_hour_v3 RENAME TO totals_hour;")
+        }
 
-            execRaw("""
+        // 3. usage_hour
+        if !hasExistingUsage {
+            ok = ok && execCheckedRaw("""
+            CREATE TABLE usage_hour (
+                hour_ts INTEGER NOT NULL,
+                location_id TEXT NOT NULL DEFAULT 'default',
+                process TEXT NOT NULL,
+                bundle_id TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                wan_up INTEGER NOT NULL DEFAULT 0,
+                wan_down INTEGER NOT NULL DEFAULT 0,
+                lan_up INTEGER NOT NULL DEFAULT 0,
+                lan_down INTEGER NOT NULL DEFAULT 0,
+                idle_wan_up INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (hour_ts, location_id, process)
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_hour_proc_ts ON usage_hour(process, hour_ts);
+            """)
+        } else if !usageHasLoc {
+            ok = ok && execCheckedRaw("DROP TABLE IF EXISTS usage_hour_v3;")
+            ok = ok && execCheckedRaw("""
             CREATE TABLE usage_hour_v3 (
                 hour_ts INTEGER NOT NULL,
                 location_id TEXT NOT NULL DEFAULT 'default',
@@ -293,19 +440,34 @@ final class Database: @unchecked Sendable {
                 PRIMARY KEY (hour_ts, location_id, process)
             );
             """)
-            if tableExistsRaw("usage_hour") {
-                execRaw("""
-                INSERT INTO usage_hour_v3 (hour_ts, location_id, process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, idle_wan_up)
-                SELECT hour_ts, '\(escapedLoc)', process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, 0 FROM usage_hour;
-                DROP TABLE usage_hour;
-                """)
-            }
-            execRaw("""
-            ALTER TABLE usage_hour_v3 RENAME TO usage_hour;
-            CREATE INDEX IF NOT EXISTS idx_usage_hour_proc_ts ON usage_hour(process, hour_ts);
-            """)
+            ok = ok && execParameterizedRaw("""
+            INSERT INTO usage_hour_v3 (hour_ts, location_id, process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, idle_wan_up)
+            SELECT hour_ts, ?1, process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, 0 FROM usage_hour;
+            """, params: [seedLocId])
+            ok = ok && execCheckedRaw("DROP TABLE usage_hour;")
+            ok = ok && execCheckedRaw("ALTER TABLE usage_hour_v3 RENAME TO usage_hour;")
+            ok = ok && execCheckedRaw("CREATE INDEX IF NOT EXISTS idx_usage_hour_proc_ts ON usage_hour(process, hour_ts);")
+        }
 
-            execRaw("""
+        // 4. proxy_attribution_hour
+        if !hasExistingProxy {
+            ok = ok && execCheckedRaw("""
+            CREATE TABLE proxy_attribution_hour (
+                hour_ts INTEGER NOT NULL,
+                location_id TEXT NOT NULL DEFAULT 'default',
+                proxy_process TEXT NOT NULL,
+                app_process TEXT NOT NULL,
+                bundle_id TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                est_wan_up INTEGER NOT NULL DEFAULT 0,
+                est_wan_down INTEGER NOT NULL DEFAULT 0,
+                est_idle_wan_up INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (hour_ts, location_id, proxy_process, app_process)
+            );
+            """)
+        } else if !proxyHasLoc {
+            ok = ok && execCheckedRaw("DROP TABLE IF EXISTS proxy_attribution_hour_v3;")
+            ok = ok && execCheckedRaw("""
             CREATE TABLE proxy_attribution_hour_v3 (
                 hour_ts INTEGER NOT NULL,
                 location_id TEXT NOT NULL DEFAULT 'default',
@@ -319,19 +481,19 @@ final class Database: @unchecked Sendable {
                 PRIMARY KEY (hour_ts, location_id, proxy_process, app_process)
             );
             """)
-            if tableExistsRaw("proxy_attribution_hour") {
-                execRaw("""
-                INSERT INTO proxy_attribution_hour_v3 (hour_ts, location_id, proxy_process, app_process, bundle_id, path, est_wan_up, est_wan_down, est_idle_wan_up)
-                SELECT hour_ts, '\(escapedLoc)', proxy_process, app_process, bundle_id, path, est_wan_up, est_wan_down, 0 FROM proxy_attribution_hour;
-                DROP TABLE proxy_attribution_hour;
-                """)
-            }
-            execRaw("""
-            ALTER TABLE proxy_attribution_hour_v3 RENAME TO proxy_attribution_hour;
-            """)
+            ok = ok && execParameterizedRaw("""
+            INSERT INTO proxy_attribution_hour_v3 (hour_ts, location_id, proxy_process, app_process, bundle_id, path, est_wan_up, est_wan_down, est_idle_wan_up)
+            SELECT hour_ts, ?1, proxy_process, app_process, bundle_id, path, est_wan_up, est_wan_down, 0 FROM proxy_attribution_hour;
+            """, params: [seedLocId])
+            ok = ok && execCheckedRaw("DROP TABLE proxy_attribution_hour;")
+            ok = ok && execCheckedRaw("ALTER TABLE proxy_attribution_hour_v3 RENAME TO proxy_attribution_hour;")
+        }
 
-            setMetaRaw("schema_v3_migrated", "1")
-            execRaw("COMMIT;")
+        ok = ok && setMetaCheckedRaw("schema_v3_migrated", "1")
+        if ok && execCheckedRaw("COMMIT;") {
+            return
+        } else {
+            execRaw("ROLLBACK;")
         }
     }
 
@@ -347,6 +509,7 @@ final class Database: @unchecked Sendable {
             total_up INTEGER NOT NULL DEFAULT 0,
             total_down INTEGER NOT NULL DEFAULT 0,
             idle_wan_up INTEGER NOT NULL DEFAULT 0,
+            idle_wan_down INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (ts, location_id)
         );
         CREATE TABLE IF NOT EXISTS totals_hour (
@@ -359,6 +522,7 @@ final class Database: @unchecked Sendable {
             wan_up INTEGER NOT NULL DEFAULT 0,
             wan_down INTEGER NOT NULL DEFAULT 0,
             idle_wan_up INTEGER NOT NULL DEFAULT 0,
+            idle_wan_down INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (hour_ts, location_id)
         );
         CREATE TABLE IF NOT EXISTS usage_hour (
@@ -561,8 +725,13 @@ final class Database: @unchecked Sendable {
             let realExisting = existing.filter { !$0.isInternalGapBucket }
             var resolvedLocId = det.locationId == "loc_offline" ? "loc_home_default" : det.locationId
             if !det.gatewayMAC.isEmpty {
-                if let sameMAC = realExisting.first(where: { $0.gatewayMAC == det.gatewayMAC && $0.ssid == det.ssid }) {
-                    resolvedLocId = sameMAC.locationId
+                if let exactSameMACAndSSID = realExisting.first(where: { $0.gatewayMAC == det.gatewayMAC && $0.ssid == det.ssid }) {
+                    resolvedLocId = exactSameMACAndSSID.locationId
+                } else if let upgradedSSIDRow = realExisting.first(where: {
+                    $0.gatewayMAC == det.gatewayMAC && ($0.ssid.isEmpty || det.ssid.isEmpty)
+                }) {
+                    // 兼容旧版空白 SSID 记录：授予定位权限拿到真实 SSID（或暂时脱敏）时复用同一网关 MAC 的原 location_id，绝不拆分账单
+                    resolvedLocId = upgradedSSIDRow.locationId
                 } else if let blankMACRow = realExisting.first(where: {
                     $0.gatewayMAC.isEmpty
                         && $0.interfaceName == det.interfaceName
@@ -637,6 +806,18 @@ final class Database: @unchecked Sendable {
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
         ON CONFLICT(location_id) DO UPDATE SET
             last_seen_ts = excluded.last_seen_ts,
+            name = CASE
+                WHEN locations.ssid = '' AND excluded.ssid != ''
+                     AND (locations.name LIKE 'Wi-Fi (%' OR locations.name LIKE 'Wi‑Fi (%' OR locations.name = '无线网络')
+                THEN excluded.name
+                ELSE locations.name
+            END,
+            include_in_isp = CASE
+                WHEN locations.ssid = '' AND excluded.ssid != ''
+                     AND (locations.name LIKE 'Wi-Fi (%' OR locations.name LIKE 'Wi‑Fi (%' OR locations.name = '无线网络')
+                THEN excluded.include_in_isp
+                ELSE locations.include_in_isp
+            END,
             ssid = CASE WHEN excluded.ssid != '' THEN excluded.ssid ELSE locations.ssid END,
             interface_name = CASE WHEN excluded.interface_name != '' AND excluded.interface_name != '—' THEN excluded.interface_name ELSE locations.interface_name END,
             gateway_mac = CASE WHEN excluded.gateway_mac != '' THEN excluded.gateway_mac ELSE locations.gateway_mac END;
@@ -655,41 +836,50 @@ final class Database: @unchecked Sendable {
         sqlite3_step(stmt)
     }
 
-    private func queryAllLocationsRaw() -> [NetworkLocationRecord] {
-        guard let db = activeReadHandle else { return [] }
-        let sql = "SELECT location_id, name, ssid, gateway_mac, interface_name, include_in_isp, created_ts, last_seen_ts FROM locations ORDER BY last_seen_ts DESC;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        var out: [NetworkLocationRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            out.append(NetworkLocationRecord(
-                locationId: colText(stmt, 0),
-                name: colText(stmt, 1),
-                ssid: colText(stmt, 2),
-                gatewayMAC: colText(stmt, 3),
-                interfaceName: colText(stmt, 4),
-                includeInISP: sqlite3_column_int(stmt, 5) != 0,
-                createdTs: Int(sqlite3_column_int64(stmt, 6)),
-                lastSeenTs: Int(sqlite3_column_int64(stmt, 7))
-            ))
-        }
-        return out
+    func fetchAllLocationsForExport() -> [NetworkLocationRecord] {
+        queryAllLocationsRaw()
     }
 
-    private func locationSQLClause(for filter: LocationFilterSelection, paramIndex: Int32 = 3) -> (clause: String, bindLoc: String?) {
+    private func queryAllLocationsRaw() -> [NetworkLocationRecord] {
+        withReadConnection([]) { db in
+            let sql = "SELECT location_id, name, ssid, gateway_mac, interface_name, include_in_isp, created_ts, last_seen_ts FROM locations ORDER BY last_seen_ts DESC;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var out: [NetworkLocationRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(NetworkLocationRecord(
+                    locationId: colText(stmt, 0),
+                    name: colText(stmt, 1),
+                    ssid: colText(stmt, 2),
+                    gatewayMAC: colText(stmt, 3),
+                    interfaceName: colText(stmt, 4),
+                    includeInISP: sqlite3_column_int(stmt, 5) != 0,
+                    createdTs: Int(sqlite3_column_int64(stmt, 6)),
+                    lastSeenTs: Int(sqlite3_column_int64(stmt, 7))
+                ))
+            }
+            return out
+        }
+    }
+
+    private func locationSQLClause(
+        for filter: LocationFilterSelection,
+        paramIndex: Int32 = 3,
+        columnName: String = "location_id"
+    ) -> (clause: String, bindLoc: String?) {
         switch filter {
         case .allLocations:
             return ("1=1", nil)
         case .ispCountedOnly:
-            return ("location_id IN (SELECT location_id FROM locations WHERE include_in_isp = 1 AND location_id != 'loc_unattributed_gap')", nil)
+            return ("\(columnName) IN (SELECT location_id FROM locations WHERE include_in_isp = 1 AND location_id != 'loc_unattributed_gap')", nil)
         case .hotspotOnly:
-            return ("location_id IN (SELECT location_id FROM locations WHERE include_in_isp = 0 AND location_id != 'loc_unattributed_gap')", nil)
+            return ("\(columnName) IN (SELECT location_id FROM locations WHERE include_in_isp = 0 AND location_id != 'loc_unattributed_gap')", nil)
         case .single(let locId):
             // 自动聚合同名网络环境的所有历史拆分 location_id，既消除重复菜单项又不丢失任何一字节历史流量
             let normExpr = "TRIM(REPLACE(REPLACE(REPLACE(REPLACE(name, '（', '('), '）', ')'), ' (', '('), '(', ' ('))"
             return (
-                "location_id IN (SELECT location_id FROM locations WHERE location_id = ?\(paramIndex) OR \(normExpr) = (SELECT \(normExpr) FROM locations WHERE location_id = ?\(paramIndex)))",
+                "\(columnName) IN (SELECT location_id FROM locations WHERE location_id = ?\(paramIndex) OR \(normExpr) = (SELECT \(normExpr) FROM locations WHERE location_id = ?\(paramIndex)))",
                 locId
             )
         }
@@ -727,6 +917,7 @@ final class Database: @unchecked Sendable {
         var wanUp: UInt64 = 0
         var wanDown: UInt64 = 0
         var seenTs: Int
+        var sampleRemoteIP: String = ""
     }
 
     struct MinuteLocKey: Hashable, Sendable {
@@ -823,7 +1014,7 @@ final class Database: @unchecked Sendable {
 
     func upsertUploadEvent(_ event: UploadEventRecord) -> Int64 {
         queue.sync {
-            guard let db else { return 0 }
+            guard let db else { return -1 }
             let enc = JSONEncoder()
             let appsJSON = (try? String(data: enc.encode(event.topApps), encoding: .utf8)) ?? "[]"
             let destsJSON = (try? String(data: enc.encode(event.topDestinations), encoding: .utf8)) ?? "[]"
@@ -837,18 +1028,17 @@ final class Database: @unchecked Sendable {
                 WHERE id = ?8;
                 """
                 var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                    sqlite3_bind_int64(stmt, 1, Int64(event.endTs))
-                    bindU64(stmt, 2, event.totalWanUp)
-                    sqlite3_bind_double(stmt, 3, event.peakRateBps)
-                    sqlite3_bind_int(stmt, 4, event.wasIdle ? 1 : 0)
-                    bindText(stmt, 5, appsJSON)
-                    bindText(stmt, 6, destsJSON)
-                    bindText(stmt, 7, seriesJSON)
-                    sqlite3_bind_int64(stmt, 8, event.id)
-                    sqlite3_step(stmt)
-                    sqlite3_finalize(stmt)
-                }
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return -1 }
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_int64(stmt, 1, Int64(event.endTs))
+                bindU64(stmt, 2, event.totalWanUp)
+                sqlite3_bind_double(stmt, 3, event.peakRateBps)
+                sqlite3_bind_int(stmt, 4, event.wasIdle ? 1 : 0)
+                bindText(stmt, 5, appsJSON)
+                bindText(stmt, 6, destsJSON)
+                bindText(stmt, 7, seriesJSON)
+                sqlite3_bind_int64(stmt, 8, event.id)
+                guard sqlite3_step(stmt) == SQLITE_DONE else { return -1 }
                 return event.id
             } else {
                 let sql = """
@@ -856,7 +1046,7 @@ final class Database: @unchecked Sendable {
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);
                 """
                 var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return -1 }
                 defer { sqlite3_finalize(stmt) }
                 bindText(stmt, 1, event.locationId)
                 sqlite3_bind_int64(stmt, 2, Int64(event.startTs))
@@ -867,7 +1057,7 @@ final class Database: @unchecked Sendable {
                 bindText(stmt, 7, appsJSON)
                 bindText(stmt, 8, destsJSON)
                 bindText(stmt, 9, seriesJSON)
-                sqlite3_step(stmt)
+                guard sqlite3_step(stmt) == SQLITE_DONE else { return -1 }
                 return sqlite3_last_insert_rowid(db)
             }
         }
@@ -882,7 +1072,7 @@ final class Database: @unchecked Sendable {
         }
     }
 
-    /// 合并同一物理接口与名称下网关 MAC 尚未填入的重复位置行，确保全部迁移与增量数据归属于最早创建的主位置行
+    /// 合并同一物理接口与名称下网关 MAC 尚未填入的重复位置行（全参数化绑定 + 严格事务校验，任意一步失败立即回滚，绝不误删源数据）
     private func mergeDuplicateBlankLocationsRaw() {
         guard let db else { return }
         let allLocs = queryAllLocationsRaw().sorted { $0.createdTs < $1.createdTs }
@@ -903,99 +1093,161 @@ final class Database: @unchecked Sendable {
         }
         guard !duplicatesToMerge.isEmpty else { return }
 
-        execRaw("BEGIN IMMEDIATE TRANSACTION;")
-        for pair in duplicatesToMerge {
+        guard execCheckedRaw("BEGIN IMMEDIATE TRANSACTION;") else { return }
+        var ok = true
+
+        for pair in duplicatesToMerge where ok {
             let dup = pair.dupId
             let target = pair.targetId
 
             // 1. samples_minute
             var s1: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT ts, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up FROM samples_minute WHERE location_id = ?1;", -1, &s1, nil) == SQLITE_OK {
+            if sqlite3_prepare_v2(db, "SELECT ts, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up, idle_wan_down FROM samples_minute WHERE location_id = ?1;", -1, &s1, nil) == SQLITE_OK {
                 bindText(s1, 1, dup)
                 var rows: [(Int, TrafficBucket)] = []
-                while sqlite3_step(s1) == SQLITE_ROW {
+                var rc = sqlite3_step(s1)
+                while rc == SQLITE_ROW {
                     rows.append((Int(sqlite3_column_int64(s1, 0)), TrafficBucket(
                         wanUp: colU64(s1, 1), wanDown: colU64(s1, 2), lanUp: colU64(s1, 3), lanDown: colU64(s1, 4),
-                        totalUp: colU64(s1, 5), totalDown: colU64(s1, 6), idleWanUp: colU64(s1, 7)
+                        totalUp: colU64(s1, 5), totalDown: colU64(s1, 6), idleWanUp: colU64(s1, 7), idleWanDown: colU64(s1, 8)
                     )))
+                    rc = sqlite3_step(s1)
                 }
                 sqlite3_finalize(s1)
-                for (ts, b) in rows { upsertSampleMinuteRaw(ts: ts, locationId: target, bucket: b) }
+                ok = ok && (rc == SQLITE_DONE)
+                for (ts, b) in rows where ok {
+                    ok = upsertSampleMinuteRaw(ts: ts, locationId: target, bucket: b)
+                }
+            } else {
+                ok = false
             }
-            execRaw("DELETE FROM samples_minute WHERE location_id = '\(dup.replacingOccurrences(of: "'", with: "''"))';")
+            if ok {
+                ok = execParameterizedRaw("DELETE FROM samples_minute WHERE location_id = ?1;", params: [dup])
+            }
 
             // 2. totals_hour
-            var s2: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT hour_ts, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up FROM totals_hour WHERE location_id = ?1;", -1, &s2, nil) == SQLITE_OK {
-                bindText(s2, 1, dup)
-                var rows: [(Int, TrafficBucket)] = []
-                while sqlite3_step(s2) == SQLITE_ROW {
-                    rows.append((Int(sqlite3_column_int64(s2, 0)), TrafficBucket(
-                        wanUp: colU64(s2, 1), wanDown: colU64(s2, 2), lanUp: colU64(s2, 3), lanDown: colU64(s2, 4),
-                        totalUp: colU64(s2, 5), totalDown: colU64(s2, 6), idleWanUp: colU64(s2, 7)
-                    )))
+            if ok {
+                var s2: OpaquePointer?
+                if sqlite3_prepare_v2(db, "SELECT hour_ts, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up, idle_wan_down FROM totals_hour WHERE location_id = ?1;", -1, &s2, nil) == SQLITE_OK {
+                    bindText(s2, 1, dup)
+                    var rows: [(Int, TrafficBucket)] = []
+                    var rc = sqlite3_step(s2)
+                    while rc == SQLITE_ROW {
+                        rows.append((Int(sqlite3_column_int64(s2, 0)), TrafficBucket(
+                            wanUp: colU64(s2, 1), wanDown: colU64(s2, 2), lanUp: colU64(s2, 3), lanDown: colU64(s2, 4),
+                            totalUp: colU64(s2, 5), totalDown: colU64(s2, 6), idleWanUp: colU64(s2, 7), idleWanDown: colU64(s2, 8)
+                        )))
+                        rc = sqlite3_step(s2)
+                    }
+                    sqlite3_finalize(s2)
+                    ok = ok && (rc == SQLITE_DONE)
+                    for (h, b) in rows where ok {
+                        ok = upsertTotalsHourRaw(hourTs: h, locationId: target, bucket: b)
+                    }
+                } else {
+                    ok = false
                 }
-                sqlite3_finalize(s2)
-                for (h, b) in rows { upsertTotalsHourRaw(hourTs: h, locationId: target, bucket: b) }
             }
-            execRaw("DELETE FROM totals_hour WHERE location_id = '\(dup.replacingOccurrences(of: "'", with: "''"))';")
+            if ok {
+                ok = execParameterizedRaw("DELETE FROM totals_hour WHERE location_id = ?1;", params: [dup])
+            }
 
             // 3. usage_hour
-            var s3: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT hour_ts, process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, idle_wan_up FROM usage_hour WHERE location_id = ?1;", -1, &s3, nil) == SQLITE_OK {
-                bindText(s3, 1, dup)
-                var rows: [(Int, ProcessDeltaRecord)] = []
-                while sqlite3_step(s3) == SQLITE_ROW {
-                    rows.append((Int(sqlite3_column_int64(s3, 0)), ProcessDeltaRecord(
-                        process: colText(s3, 1), bundleId: colText(s3, 2), path: colText(s3, 3),
-                        wanUp: colU64(s3, 4), wanDown: colU64(s3, 5), lanUp: colU64(s3, 6), lanDown: colU64(s3, 7), idleWanUp: colU64(s3, 8)
-                    )))
+            if ok {
+                var s3: OpaquePointer?
+                if sqlite3_prepare_v2(db, "SELECT hour_ts, process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, idle_wan_up FROM usage_hour WHERE location_id = ?1;", -1, &s3, nil) == SQLITE_OK {
+                    bindText(s3, 1, dup)
+                    var rows: [(Int, ProcessDeltaRecord)] = []
+                    var rc = sqlite3_step(s3)
+                    while rc == SQLITE_ROW {
+                        rows.append((Int(sqlite3_column_int64(s3, 0)), ProcessDeltaRecord(
+                            process: colText(s3, 1), bundleId: colText(s3, 2), path: colText(s3, 3),
+                            wanUp: colU64(s3, 4), wanDown: colU64(s3, 5), lanUp: colU64(s3, 6), lanDown: colU64(s3, 7), idleWanUp: colU64(s3, 8)
+                        )))
+                        rc = sqlite3_step(s3)
+                    }
+                    sqlite3_finalize(s3)
+                    ok = ok && (rc == SQLITE_DONE)
+                    for (h, rec) in rows where ok {
+                        ok = upsertUsageHourRaw(hourTs: h, locationId: target, rec: rec)
+                    }
+                } else {
+                    ok = false
                 }
-                sqlite3_finalize(s3)
-                for (h, rec) in rows { upsertUsageHourRaw(hourTs: h, locationId: target, rec: rec) }
             }
-            execRaw("DELETE FROM usage_hour WHERE location_id = '\(dup.replacingOccurrences(of: "'", with: "''"))';")
+            if ok {
+                ok = execParameterizedRaw("DELETE FROM usage_hour WHERE location_id = ?1;", params: [dup])
+            }
 
             // 4. proxy_attribution_hour
-            var s4: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT hour_ts, proxy_process, app_process, bundle_id, path, est_wan_up, est_wan_down, est_idle_wan_up FROM proxy_attribution_hour WHERE location_id = ?1;", -1, &s4, nil) == SQLITE_OK {
-                bindText(s4, 1, dup)
-                var rows: [(Int, ProxyAttributionRecord)] = []
-                while sqlite3_step(s4) == SQLITE_ROW {
-                    rows.append((Int(sqlite3_column_int64(s4, 0)), ProxyAttributionRecord(
-                        proxyProcess: colText(s4, 1), appProcess: colText(s4, 2), bundleId: colText(s4, 3), path: colText(s4, 4),
-                        estWanUp: colU64(s4, 5), estWanDown: colU64(s4, 6), estIdleWanUp: colU64(s4, 7)
-                    )))
+            if ok {
+                var s4: OpaquePointer?
+                if sqlite3_prepare_v2(db, "SELECT hour_ts, proxy_process, app_process, bundle_id, path, est_wan_up, est_wan_down, est_idle_wan_up FROM proxy_attribution_hour WHERE location_id = ?1;", -1, &s4, nil) == SQLITE_OK {
+                    bindText(s4, 1, dup)
+                    var rows: [(Int, ProxyAttributionRecord)] = []
+                    var rc = sqlite3_step(s4)
+                    while rc == SQLITE_ROW {
+                        rows.append((Int(sqlite3_column_int64(s4, 0)), ProxyAttributionRecord(
+                            proxyProcess: colText(s4, 1), appProcess: colText(s4, 2), bundleId: colText(s4, 3), path: colText(s4, 4),
+                            estWanUp: colU64(s4, 5), estWanDown: colU64(s4, 6), estIdleWanUp: colU64(s4, 7)
+                        )))
+                        rc = sqlite3_step(s4)
+                    }
+                    sqlite3_finalize(s4)
+                    ok = ok && (rc == SQLITE_DONE)
+                    for (h, rec) in rows where ok {
+                        ok = upsertProxyAttributionHourRaw(hourTs: h, locationId: target, rec: rec)
+                    }
+                } else {
+                    ok = false
                 }
-                sqlite3_finalize(s4)
-                for (h, rec) in rows { upsertProxyAttributionHourRaw(hourTs: h, locationId: target, rec: rec) }
             }
-            execRaw("DELETE FROM proxy_attribution_hour WHERE location_id = '\(dup.replacingOccurrences(of: "'", with: "''"))';")
+            if ok {
+                ok = execParameterizedRaw("DELETE FROM proxy_attribution_hour WHERE location_id = ?1;", params: [dup])
+            }
 
             // 5. destinations_hour
-            var s5: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT hour_ts, dest_key, service_name, is_proxied, app_process, bundle_id, wan_up, wan_down, last_seen_ts FROM destinations_hour WHERE location_id = ?1;", -1, &s5, nil) == SQLITE_OK {
-                bindText(s5, 1, dup)
-                var rows: [(Int, DestinationDeltaRecord)] = []
-                while sqlite3_step(s5) == SQLITE_ROW {
-                    rows.append((Int(sqlite3_column_int64(s5, 0)), DestinationDeltaRecord(
-                        destKey: colText(s5, 1), serviceName: colText(s5, 2), isProxied: sqlite3_column_int(s5, 3) != 0,
-                        appProcess: colText(s5, 4), bundleId: colText(s5, 5), wanUp: colU64(s5, 6), wanDown: colU64(s5, 7),
-                        seenTs: Int(sqlite3_column_int64(s5, 8))
-                    )))
+            if ok {
+                var s5: OpaquePointer?
+                if sqlite3_prepare_v2(db, "SELECT hour_ts, dest_key, service_name, is_proxied, app_process, bundle_id, wan_up, wan_down, last_seen_ts FROM destinations_hour WHERE location_id = ?1;", -1, &s5, nil) == SQLITE_OK {
+                    bindText(s5, 1, dup)
+                    var rows: [(Int, DestinationDeltaRecord)] = []
+                    var rc = sqlite3_step(s5)
+                    while rc == SQLITE_ROW {
+                        rows.append((Int(sqlite3_column_int64(s5, 0)), DestinationDeltaRecord(
+                            destKey: colText(s5, 1), serviceName: colText(s5, 2), isProxied: sqlite3_column_int(s5, 3) != 0,
+                            appProcess: colText(s5, 4), bundleId: colText(s5, 5), wanUp: colU64(s5, 6), wanDown: colU64(s5, 7),
+                            seenTs: Int(sqlite3_column_int64(s5, 8))
+                        )))
+                        rc = sqlite3_step(s5)
+                    }
+                    sqlite3_finalize(s5)
+                    ok = ok && (rc == SQLITE_DONE)
+                    for (h, rec) in rows where ok {
+                        ok = upsertDestinationHourRaw(hourTs: h, locationId: target, rec: rec)
+                    }
+                } else {
+                    ok = false
                 }
-                sqlite3_finalize(s5)
-                for (h, rec) in rows { upsertDestinationHourRaw(hourTs: h, locationId: target, rec: rec) }
             }
-            execRaw("DELETE FROM destinations_hour WHERE location_id = '\(dup.replacingOccurrences(of: "'", with: "''"))';")
+            if ok {
+                ok = execParameterizedRaw("DELETE FROM destinations_hour WHERE location_id = ?1;", params: [dup])
+            }
 
             // 6. upload_events & locations
-            let escTarget = target.replacingOccurrences(of: "'", with: "''")
-            let escDup = dup.replacingOccurrences(of: "'", with: "''")
-            execRaw("UPDATE upload_events SET location_id = '\(escTarget)' WHERE location_id = '\(escDup)';")
-            execRaw("DELETE FROM locations WHERE location_id = '\(escDup)';")
+            if ok {
+                ok = execParameterizedRaw("UPDATE upload_events SET location_id = ?1 WHERE location_id = ?2;", params: [target, dup])
+            }
+            if ok {
+                ok = execParameterizedRaw("DELETE FROM locations WHERE location_id = ?1;", params: [dup])
+            }
         }
-        execRaw("COMMIT;")
+
+        if ok && execCheckedRaw("COMMIT;") {
+            return
+        } else {
+            execRaw("ROLLBACK;")
+        }
     }
 
     private func cleanupNonPublicDestinationsRaw() {
@@ -1053,6 +1305,44 @@ final class Database: @unchecked Sendable {
     }
 
     // MARK: - Meta & Settings
+
+    func getMeta(_ key: String) -> String? {
+        getMetaRaw(key)
+    }
+
+    func setMeta(_ key: String, _ value: String) {
+        if DispatchQueue.getSpecific(key: Self.onWriteQueueKey) == true {
+            setMetaRaw(key, value)
+        } else {
+            queue.async { [weak self] in
+                self?.setMetaRaw(key, value)
+            }
+        }
+    }
+
+    func loadFiredQuotaCategories() -> Set<String> {
+        withReadConnection([]) { db in
+            let prefix = "quota_fired_"
+            let sql = "SELECT key FROM meta WHERE key LIKE 'quota_fired_%';"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var out = Set<String>()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let fullKey = colText(stmt, 0)
+                if fullKey.hasPrefix(prefix) {
+                    out.insert(String(fullKey.dropFirst(prefix.count)))
+                }
+            }
+            return out
+        }
+    }
+
+    func clearFiredQuotaAlertsAsync() {
+        queue.async { [weak self] in
+            self?.execRaw("DELETE FROM meta WHERE key LIKE 'quota_fired_%';")
+        }
+    }
 
     func getMetaStringAsync(_ key: String, completion: @escaping @MainActor @Sendable (String?) -> Void) {
         readQueue.async { [weak self] in
@@ -1134,6 +1424,7 @@ final class Database: @unchecked Sendable {
                 && execCheckedRaw("DELETE FROM destinations_hour;")
                 && execCheckedRaw("DELETE FROM upload_events;")
                 && execCheckedRaw("DELETE FROM totals_hour;")
+                && execCheckedRaw("DELETE FROM meta WHERE key LIKE 'quota_fired_%';")
                 && setMetaCheckedRaw("since_ts", nowStr)
                 && setMetaCheckedRaw("user_cleared_at", nowStr)
                 && setMetaCheckedRaw("boot_time", String(currentBootTime))
@@ -1167,6 +1458,8 @@ final class Database: @unchecked Sendable {
         let yesterdaySamePeriod: TrafficBucket
         let monthBase: TrafficBucket
         let cycleBase: TrafficBucket
+        let last7DaysBase: TrafficBucket
+        let last30DaysBase: TrafficBucket
         let todayHourlyMap: [Int: TrafficBucket]
         let monthHourlyMap: [Int: TrafficBucket]
         let prior7DaysAvgWanUp: UInt64
@@ -1187,12 +1480,12 @@ final class Database: @unchecked Sendable {
         readQueue.async { [weak self] in
             autoreleasepool {
                 guard let self else { return }
-                let cal = Calendar.current
+                let cal = Calendar.autoupdatingCurrent
                 let dayKey = Fmt.dayKeyFormatter.string(from: now)
-                let todayStart = TimeBucket.startOfDay(now)
-                let todayEnd = TimeBucket.endOfDay(now)
-                let curHourTs = TimeBucket.startOfHour(now)
-                let curMinuteBucket = Int(now.timeIntervalSince1970) / 300
+                let todayStart = TimeBucket.startOfDay(now, calendar: cal)
+                let todayEnd = TimeBucket.endOfDay(now, calendar: cal)
+                let curHourTs = TimeBucket.startOfHour(now, calendar: cal)
+                let curMinuteBucket = Int(now.timeIntervalSince1970) / 60
                 let clearedStamp = "\(self.getMetaRaw("user_cleared_at") ?? "")|\(curMinuteBucket)"
 
                 let cacheKey = HistoricalBaselineCacheKey(
@@ -1214,21 +1507,36 @@ final class Database: @unchecked Sendable {
                 } else {
                     var ySame = TrafficBucket()
                     if let yDate = cal.date(byAdding: .day, value: -1, to: now) {
-                        let yStart = TimeBucket.startOfDay(yDate)
-                        let fullHoursOffset = max(0, curHourTs - todayStart)
-                        if fullHoursOffset > 0 {
-                            ySame = self.queryTotalsRaw(from: yStart, to: yStart + fullHoursOffset, locationFilter: locationFilter)
+                        let yStart = TimeBucket.startOfDay(yDate, calendar: cal)
+                        let yCurHourTs = TimeBucket.startOfHour(yDate, calendar: cal)
+                        if yCurHourTs > yStart {
+                            ySame = self.queryTotalsRaw(from: yStart, to: yCurHourTs, locationFilter: locationFilter)
                         }
-                        // 对当前未满整点的分钟级进度联合查询 samples_minute，使「昨日同期」精确对齐到分钟而非多算一整小时
+                        // 对当前未满整点的分钟级进度联合查询 samples_minute：整分钟精确累加 + 当前分钟按秒占比折算，缓存粒度对齐 1 分钟
                         let yExactNowTs = Int(yDate.timeIntervalSince1970)
-                        let yPartialStart = yStart + fullHoursOffset
-                        if yExactNowTs > yPartialStart {
-                            let partialMin = self.queryMinutesTotalsRaw(from: yPartialStart, to: yExactNowTs + 60, locationFilter: locationFilter)
-                            ySame.add(partialMin)
+                        let yMinuteFloor = TimeBucket.startOfMinute(yDate)
+                        if yMinuteFloor > yCurHourTs {
+                            let fullMins = self.queryMinutesTotalsRaw(from: yCurHourTs, to: yMinuteFloor, locationFilter: locationFilter)
+                            ySame.add(fullMins)
+                        }
+                        let secIntoMinute = max(0, yExactNowTs - yMinuteFloor)
+                        if secIntoMinute > 0 && yMinuteFloor >= yCurHourTs {
+                            let curMin = self.queryMinutesTotalsRaw(from: yMinuteFloor, to: yMinuteFloor + 60, locationFilter: locationFilter)
+                            let frac = min(1.0, Double(secIntoMinute) / 60.0)
+                            ySame.add(TrafficBucket(
+                                wanUp: UInt64(Double(curMin.wanUp) * frac),
+                                wanDown: UInt64(Double(curMin.wanDown) * frac),
+                                lanUp: UInt64(Double(curMin.lanUp) * frac),
+                                lanDown: UInt64(Double(curMin.lanDown) * frac),
+                                totalUp: UInt64(Double(curMin.totalUp) * frac),
+                                totalDown: UInt64(Double(curMin.totalDown) * frac),
+                                idleWanUp: UInt64(Double(curMin.idleWanUp) * frac),
+                                idleWanDown: UInt64(Double(curMin.idleWanDown) * frac)
+                            ))
                         }
                     }
 
-                    let monthRange = TimeBucket.startOfMonth(now)
+                    let monthRange = TimeBucket.startOfMonth(now, calendar: cal)
                     let mStart = Int(monthRange.start.timeIntervalSince1970)
                     let preTodayMonthHourly = mStart < todayStart
                         ? self.queryHourlyTotalsRaw(from: mStart, to: todayStart, locationFilter: locationFilter)
@@ -1236,10 +1544,20 @@ final class Database: @unchecked Sendable {
                     var preTodayMonthSum = TrafficBucket()
                     for (_, b) in preTodayMonthHourly { preTodayMonthSum.add(b) }
 
-                    let cycleRange = TimeBucket.billingCycleRange(now: now, startDay: billingStartDay)
+                    let cycleRange = TimeBucket.billingCycleRange(now: now, startDay: billingStartDay, calendar: cal)
                     let cStart = Int(cycleRange.start.timeIntervalSince1970)
                     let preTodayCycleSum = cStart < todayStart
                         ? self.queryTotalsRaw(from: cStart, to: todayStart, locationFilter: locationFilter)
+                        : TrafficBucket()
+
+                    let r7Start = cal.date(byAdding: .day, value: -6, to: Date(timeIntervalSince1970: TimeInterval(todayStart))).map { Int($0.timeIntervalSince1970) } ?? (todayStart - 6 * 86400)
+                    let preToday7Sum = r7Start < todayStart
+                        ? self.queryTotalsRaw(from: r7Start, to: todayStart, locationFilter: locationFilter)
+                        : TrafficBucket()
+
+                    let r30Start = cal.date(byAdding: .day, value: -29, to: Date(timeIntervalSince1970: TimeInterval(todayStart))).map { Int($0.timeIntervalSince1970) } ?? (todayStart - 29 * 86400)
+                    let preToday30Sum = r30Start < todayStart
+                        ? self.queryTotalsRaw(from: r30Start, to: todayStart, locationFilter: locationFilter)
                         : TrafficBucket()
 
                     let prior7Start = cal.date(byAdding: .day, value: -7, to: Date(timeIntervalSince1970: TimeInterval(todayStart))).map { Int($0.timeIntervalSince1970) } ?? (todayStart - 7 * 86400)
@@ -1257,15 +1575,30 @@ final class Database: @unchecked Sendable {
 
                     let priorProcs = self.queryAppUsageRaw(from: prior7Start, to: todayStart, locationFilter: locationFilter, categoryOverrides: categoryOverrides)
                     let priorAttrs = self.queryProxyAttributionRaw(from: prior7Start, to: todayStart, locationFilter: locationFilter)
+                    let mergedPrior = ProxyAttributionEngine.merge(rawProcs: priorProcs, proxyAttrs: priorAttrs, overrides: categoryOverrides).byUpload
                     var knownNames = Set<String>()
-                    for r in priorProcs where r.wanUp > 0 { knownNames.insert(r.displayName) }
-                    for a in priorAttrs where a.estWanUp > 0 { knownNames.insert(a.displayName) }
+                    for r in priorProcs where r.wanUp > 0 {
+                        knownNames.insert(r.displayName)
+                        knownNames.insert(r.process)
+                        for mp in r.memberProcesses { knownNames.insert(mp) }
+                    }
+                    for a in priorAttrs where a.estWanUp > 0 && a.appProcess != "__proxy_direct__" {
+                        knownNames.insert(a.displayName)
+                        knownNames.insert(a.appProcess)
+                    }
+                    for m in mergedPrior where m.wanUp > 0 {
+                        knownNames.insert(m.displayName)
+                        knownNames.insert(m.process)
+                        for mp in m.memberProcesses { knownNames.insert(mp) }
+                    }
 
                     let computed = HistoricalBaselineCacheValue(
                         key: cacheKey,
                         yesterdaySamePeriod: ySame,
                         preTodayMonthBase: preTodayMonthSum,
                         preTodayCycleBase: preTodayCycleSum,
+                        preToday7DaysBase: preToday7Sum,
+                        preToday30DaysBase: preToday30Sum,
                         preTodayMonthHourlyMap: preTodayMonthHourly,
                         prior7DaysAvgWanUp: priorAvg,
                         prior7DaysAvgWanDown: priorAvgDown,
@@ -1293,6 +1626,12 @@ final class Database: @unchecked Sendable {
                 var cycleBase = hist.preTodayCycleBase
                 cycleBase.add(todayBase)
 
+                var last7Base = hist.preToday7DaysBase
+                last7Base.add(todayBase)
+
+                var last30Base = hist.preToday30DaysBase
+                last30Base.add(todayBase)
+
                 var monthHourly = hist.preTodayMonthHourlyMap
                 for (h, b) in todayHourly { monthHourly[h] = b }
 
@@ -1308,6 +1647,8 @@ final class Database: @unchecked Sendable {
                     yesterdaySamePeriod: hist.yesterdaySamePeriod,
                     monthBase: monthBase,
                     cycleBase: cycleBase,
+                    last7DaysBase: last7Base,
+                    last30DaysBase: last30Base,
                     todayHourlyMap: todayHourly,
                     monthHourlyMap: monthHourly,
                     prior7DaysAvgWanUp: hist.prior7DaysAvgWanUp,
@@ -1343,14 +1684,18 @@ final class Database: @unchecked Sendable {
         from startTs: Int,
         to endTs: Int,
         locationFilter: LocationFilterSelection,
+        includeProxyAttribution: Bool = true,
+        parentProxy: String? = nil,
         completion: @escaping @MainActor @Sendable ([Int: TrafficBucket]) -> Void
     ) {
         readQueue.async { [weak self] in
-            let merged = self?.queryProcessesHourlyRaw(
+            let merged = self?.querySingleAppHourlyRaw(
                 processes: processes,
                 from: startTs,
                 to: endTs,
-                locationFilter: locationFilter
+                locationFilter: locationFilter,
+                includeProxyAttribution: includeProxyAttribution,
+                parentProxy: parentProxy
             ) ?? [:]
             DispatchQueue.main.async { completion(merged) }
         }
@@ -1392,7 +1737,7 @@ final class Database: @unchecked Sendable {
         }
     }
 
-    /// A8 最近 4 周 7×24 公网上传热力图查询
+    /// A8 最近 4 周 7×24 多维流量热力图查询（同时承载公网↑/↓、空闲↑/↓、局域网↑/↓、接口总计）
     func query4WeekHeatmapAsync(
         now: Date = Date(),
         locationFilter: LocationFilterSelection,
@@ -1400,31 +1745,160 @@ final class Database: @unchecked Sendable {
     ) {
         readQueue.async { [weak self] in
             guard let self else { return }
-            let endTs = TimeBucket.endOfDay(now)
-            let startTs = endTs - 28 * 86400
+            let localCal = Calendar.autoupdatingCurrent
+            let endTs = TimeBucket.endOfDay(now, calendar: localCal)
+            let startTs = localCal.date(byAdding: .day, value: -28, to: Date(timeIntervalSince1970: TimeInterval(endTs))).map { Int($0.timeIntervalSince1970) } ?? (endTs - 28 * 86400)
             let hourlyMap = self.queryHourlyTotalsRaw(from: startTs, to: endTs, locationFilter: locationFilter)
             var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = localCal.timeZone
             cal.locale = Locale(identifier: "zh_CN")
 
-            var grid = Array(repeating: UInt64(0), count: 7 * 24)
-            for (hTs, b) in hourlyMap where b.wanUp > 0 {
+            var grid = Array(repeating: TrafficBucket(), count: 7 * 24)
+            for (hTs, b) in hourlyMap {
+                guard b.wanUp > 0 || b.wanDown > 0 || b.lanUp > 0 || b.lanDown > 0 || b.totalUp > 0 || b.totalDown > 0 else { continue }
                 let d = Date(timeIntervalSince1970: TimeInterval(hTs))
                 let comps = cal.dateComponents([.weekday, .hour], from: d)
                 // Gregorian weekday: 1=Sun, 2=Mon ... 7=Sat -> 转为 0=周一 ... 6=周日
                 let wdRaw = comps.weekday ?? 2
                 let weekdayIdx = (wdRaw + 5) % 7
                 let hrIdx = min(23, max(0, comps.hour ?? 0))
-                grid[weekdayIdx * 24 + hrIdx] &+= b.wanUp
+                let capped = TrafficBucket(
+                    wanUp: b.totalUp > 0 ? min(b.wanUp, b.totalUp) : b.wanUp,
+                    wanDown: b.totalDown > 0 ? min(b.wanDown, b.totalDown) : b.wanDown,
+                    lanUp: b.lanUp,
+                    lanDown: b.lanDown,
+                    totalUp: b.totalUp,
+                    totalDown: b.totalDown,
+                    idleWanUp: b.idleWanUp,
+                    idleWanDown: b.idleWanDown
+                )
+                grid[weekdayIdx * 24 + hrIdx].add(capped)
             }
             var cells: [HeatmapCell] = []
             cells.reserveCapacity(7 * 24)
             for w in 0..<7 {
                 for h in 0..<24 {
-                    cells.append(HeatmapCell(weekday: w, hour: h, wanUpBytes: grid[w * 24 + h]))
+                    cells.append(HeatmapCell(weekday: w, hour: h, bucket: grid[w * 24 + h]))
                 }
             }
             let immutableCells = cells
             DispatchQueue.main.async { completion(immutableCells) }
+        }
+    }
+
+    /// 概览页全宽趋势图多跨度查询（1h / 7h 从 samples_minute 聚合，1天 / 7天 / 14天 / 30天从 totals_hour 聚合）
+    func queryOverviewTrendSeriesAsync(
+        window: OverviewTrendWindow,
+        now: Date = Date(),
+        locationFilter: LocationFilterSelection,
+        completion: @escaping @MainActor @Sendable ([OverviewTrendPoint]) -> Void
+    ) {
+        readQueue.async { [weak self] in
+            guard let self, !window.isLiveRateWindow else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let cal = Calendar.autoupdatingCurrent
+            let stepSec = window.bucketSeconds
+            let slots = window.totalSlots
+            let out: [OverviewTrendPoint]
+
+            switch window {
+            case .h1, .h7:
+                let curMinTs = TimeBucket.startOfMinute(now)
+                let alignedEnd = (curMinTs / stepSec) * stepSec + stepSec
+                let startTs = alignedEnd - slots * stepSec
+                let minMap = self.queryMinuteSeriesRaw(from: startTs, to: alignedEnd, locationFilter: locationFilter)
+                var buckets: [Int: TrafficBucket] = [:]
+                for (mTs, b) in minMap {
+                    let slot = startTs + ((max(0, mTs - startTs)) / stepSec) * stepSec
+                    buckets[slot, default: TrafficBucket()].add(b)
+                }
+                var list: [OverviewTrendPoint] = []
+                list.reserveCapacity(slots)
+                for i in 0..<slots {
+                    let sTs = startTs + i * stepSec
+                    let eTs = sTs + stepSec
+                    let d = Date(timeIntervalSince1970: TimeInterval(sTs))
+                    let ed = Date(timeIntervalSince1970: TimeInterval(eTs))
+                    let lbl = Fmt.timeHMFormatter.string(from: d)
+                    let tip = window == .h1 ? lbl : "\(lbl)–\(Fmt.timeHMFormatter.string(from: ed))"
+                    list.append(OverviewTrendPoint(
+                        slotTs: sTs,
+                        endTs: eTs,
+                        label: lbl,
+                        tooltipTitle: tip,
+                        bucket: buckets[sTs] ?? TrafficBucket()
+                    ))
+                }
+                out = list
+
+            case .d1, .d7:
+                let curHourTs = TimeBucket.startOfHour(now, calendar: cal)
+                let endTs = curHourTs + 3600
+                let startTs = endTs - slots * stepSec
+                let hrMap = self.queryHourlyTotalsRaw(from: startTs, to: endTs, locationFilter: locationFilter)
+                var buckets: [Int: TrafficBucket] = [:]
+                for (hTs, b) in hrMap {
+                    let slot = startTs + ((max(0, hTs - startTs)) / stepSec) * stepSec
+                    buckets[slot, default: TrafficBucket()].add(b)
+                }
+                var list: [OverviewTrendPoint] = []
+                list.reserveCapacity(slots)
+                for i in 0..<slots {
+                    let sTs = startTs + i * stepSec
+                    let eTs = sTs + stepSec
+                    let d = Date(timeIntervalSince1970: TimeInterval(sTs))
+                    let lbl = window == .d1
+                        ? Fmt.timeHMFormatter.string(from: d)
+                        : Fmt.shortStartTimeFormatter.string(from: d)
+                    let tip = window == .d1
+                        ? Fmt.shortStartTimeFormatter.string(from: d)
+                        : "\(Fmt.shortStartTimeFormatter.string(from: d)) (6h)"
+                    list.append(OverviewTrendPoint(
+                        slotTs: sTs,
+                        endTs: eTs,
+                        label: lbl,
+                        tooltipTitle: tip,
+                        bucket: buckets[sTs] ?? TrafficBucket()
+                    ))
+                }
+                out = list
+
+            case .d14, .d30:
+                let todayStartDate = cal.startOfDay(for: now)
+                let startDayDate = cal.date(byAdding: .day, value: -(slots - 1), to: todayStartDate) ?? todayStartDate
+                let startTs = TimeBucket.startOfDay(startDayDate, calendar: cal)
+                let endTs = TimeBucket.endOfDay(now, calendar: cal)
+                let hrMap = self.queryHourlyTotalsRaw(from: startTs, to: endTs, locationFilter: locationFilter)
+                var dayMap: [String: TrafficBucket] = [:]
+                for (hTs, b) in hrMap {
+                    let k = Fmt.dayKeyFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(hTs)))
+                    dayMap[k, default: TrafficBucket()].add(b)
+                }
+                var list: [OverviewTrendPoint] = []
+                list.reserveCapacity(slots)
+                var curDate = startDayDate
+                for _ in 0..<slots {
+                    let k = Fmt.dayKeyFormatter.string(from: curDate)
+                    let sTs = TimeBucket.startOfDay(curDate, calendar: cal)
+                    let eTs = TimeBucket.endOfDay(curDate, calendar: cal)
+                    list.append(OverviewTrendPoint(
+                        slotTs: sTs,
+                        endTs: eTs,
+                        label: String(k.dropFirst(5)),
+                        tooltipTitle: k,
+                        bucket: dayMap[k] ?? TrafficBucket()
+                    ))
+                    curDate = cal.date(byAdding: .day, value: 1, to: curDate) ?? curDate.addingTimeInterval(86400)
+                }
+                out = list
+
+            case .m1, .m5, .m10:
+                out = []
+            }
+
+            DispatchQueue.main.async { completion(out) }
         }
     }
 
@@ -1491,13 +1965,15 @@ final class Database: @unchecked Sendable {
     ) {
         readQueue.async { [weak self] in
             guard let self else { return }
-            let endTs = TimeBucket.endOfDay(now)
-            let startTs = endTs - 28 * 86400
+            let localCal = Calendar.autoupdatingCurrent
+            let endTs = TimeBucket.endOfDay(now, calendar: localCal)
+            let startTs = localCal.date(byAdding: .day, value: -28, to: Date(timeIntervalSince1970: TimeInterval(endTs))).map { Int($0.timeIntervalSince1970) } ?? (endTs - 28 * 86400)
             var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = localCal.timeZone
             cal.locale = Locale(identifier: "zh_CN")
 
             var matchedHourWindows: [Int] = []
-            var cursor = (startTs / 3600) * 3600
+            var cursor = TimeBucket.startOfHour(Date(timeIntervalSince1970: TimeInterval(startTs)), calendar: localCal)
             while cursor < endTs {
                 let d = Date(timeIntervalSince1970: TimeInterval(cursor))
                 let comps = cal.dateComponents([.weekday, .hour], from: d)
@@ -1514,177 +1990,172 @@ final class Database: @unchecked Sendable {
             var attrMap: [String: ProxyAttributionRow] = [:]
             var destMap: [String: DestinationSummaryRow] = [:]
 
-            if let db = self.activeReadHandle, !matchedHourWindows.isEmpty {
-                let hourPlaceholders = matchedHourWindows.enumerated().map { "?\($0.offset + 1)" }.joined(separator: ",")
-                let locParamIdx = Int32(matchedHourWindows.count + 1)
-                let locCond = self.locationSQLClause(for: locationFilter, paramIndex: locParamIdx)
+            if !matchedHourWindows.isEmpty {
+                self.withReadConnection(()) { db in
+                    let hourPlaceholders = matchedHourWindows.enumerated().map { "?\($0.offset + 1)" }.joined(separator: ",")
+                    let locParamIdx = Int32(matchedHourWindows.count + 1)
+                    let locCond = self.locationSQLClause(for: locationFilter, paramIndex: locParamIdx)
+                    let pLocCond = self.locationSQLClause(for: locationFilter, paramIndex: locParamIdx, columnName: "p.location_id")
 
-                func bindHoursAndLoc(_ stmt: OpaquePointer?) {
-                    for (i, hTs) in matchedHourWindows.enumerated() {
-                        sqlite3_bind_int64(stmt, Int32(i + 1), Int64(hTs))
+                    func bindHoursAndLoc(_ stmt: OpaquePointer?, locVal: String?) {
+                        for (i, hTs) in matchedHourWindows.enumerated() {
+                            sqlite3_bind_int64(stmt, Int32(i + 1), Int64(hTs))
+                        }
+                        if let loc = locVal {
+                            self.bindText(stmt, locParamIdx, loc)
+                        }
                     }
-                    if let loc = locCond.bindLoc {
-                        self.bindText(stmt, locParamIdx, loc)
-                    }
-                }
 
-                // 1. 一次查询聚合全部匹配整点的 totals_hour
-                let totSQL = """
-                SELECT COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-                       COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
-                       COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
-                       COALESCE(SUM(idle_wan_up),0)
-                FROM totals_hour
-                WHERE hour_ts IN (\(hourPlaceholders)) AND \(locCond.clause);
-                """
-                var totStmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, totSQL, -1, &totStmt, nil) == SQLITE_OK {
-                    bindHoursAndLoc(totStmt)
-                    if sqlite3_step(totStmt) == SQLITE_ROW {
-                        sumBucket = TrafficBucket(
-                            wanUp: self.colU64(totStmt, 0),
-                            wanDown: self.colU64(totStmt, 1),
-                            lanUp: self.colU64(totStmt, 2),
-                            lanDown: self.colU64(totStmt, 3),
-                            totalUp: self.colU64(totStmt, 4),
-                            totalDown: self.colU64(totStmt, 5),
-                            idleWanUp: self.colU64(totStmt, 6)
-                        )
-                    }
-                }
-                sqlite3_finalize(totStmt)
-
-                // 2. 一次查询聚合全部匹配整点的 usage_hour
-                let appSQL = """
-                SELECT process, MAX(bundle_id), MAX(path),
-                       COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-                       COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
-                       COALESCE(SUM(idle_wan_up),0)
-                FROM usage_hour
-                WHERE hour_ts IN (\(hourPlaceholders)) AND \(locCond.clause)
-                GROUP BY process;
-                """
-                var appStmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, appSQL, -1, &appStmt, nil) == SQLITE_OK {
-                    bindHoursAndLoc(appStmt)
-                    while sqlite3_step(appStmt) == SQLITE_ROW {
-                        let proc = self.colText(appStmt, 0)
-                        let bid = self.colText(appStmt, 1)
-                        let path = self.colText(appStmt, 2)
-                        let disp = AppResolver.shared.displayName(for: proc, bundleId: bid, path: path)
-                        let cat = AppCategoryCatalog.classify(process: proc, displayName: disp, bundleId: bid, overrides: categoryOverrides)
-                        let row = AppUsageRow(
-                            process: proc,
-                            memberProcesses: [proc],
-                            displayName: disp,
-                            bundleId: bid,
-                            path: path,
-                            category: cat,
-                            wanUp: self.colU64(appStmt, 3),
-                            wanDown: self.colU64(appStmt, 4),
-                            lanUp: self.colU64(appStmt, 5),
-                            lanDown: self.colU64(appStmt, 6),
-                            idleWanUp: self.colU64(appStmt, 7)
-                        )
-                        rawAppMap[proc] = row
-                    }
-                }
-                sqlite3_finalize(appStmt)
-
-                // 3. 一次查询聚合全部匹配整点的 proxy_attribution_hour
-                let attrSQL = """
-                SELECT proxy_process, app_process, MAX(bundle_id), MAX(path),
-                       COALESCE(SUM(est_wan_up),0), COALESCE(SUM(est_wan_down),0), COALESCE(SUM(est_idle_wan_up),0)
-                FROM proxy_attribution_hour
-                WHERE hour_ts IN (\(hourPlaceholders)) AND \(locCond.clause)
-                GROUP BY proxy_process, app_process;
-                """
-                var attrStmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, attrSQL, -1, &attrStmt, nil) == SQLITE_OK {
-                    bindHoursAndLoc(attrStmt)
-                    while sqlite3_step(attrStmt) == SQLITE_ROW {
-                        let pProc = self.colText(attrStmt, 0)
-                        let aProc = self.colText(attrStmt, 1)
-                        let bid = self.colText(attrStmt, 2)
-                        let path = self.colText(attrStmt, 3)
-                        let disp = AppResolver.shared.displayName(for: aProc, bundleId: bid, path: path)
-                        let key = "\(pProc)|\(disp)"
-                        if var cur = attrMap[key] {
-                            cur.estWanUp &+= self.colU64(attrStmt, 4)
-                            cur.estWanDown &+= self.colU64(attrStmt, 5)
-                            cur.estIdleWanUp &+= self.colU64(attrStmt, 6)
-                            attrMap[key] = cur
-                        } else {
-                            attrMap[key] = ProxyAttributionRow(
-                                proxyProcess: pProc,
-                                appProcess: aProc,
-                                displayName: disp,
-                                bundleId: bid,
-                                path: path,
-                                estWanUp: self.colU64(attrStmt, 4),
-                                estWanDown: self.colU64(attrStmt, 5),
-                                estIdleWanUp: self.colU64(attrStmt, 6)
+                    // 1. 一次查询聚合全部匹配整点的 totals_hour
+                    let totSQL = """
+                    SELECT COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                           COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                           COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
+                           COALESCE(SUM(idle_wan_up),0), COALESCE(SUM(idle_wan_down),0)
+                    FROM totals_hour
+                    WHERE hour_ts IN (\(hourPlaceholders)) AND \(locCond.clause);
+                    """
+                    var totStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, totSQL, -1, &totStmt, nil) == SQLITE_OK {
+                        bindHoursAndLoc(totStmt, locVal: locCond.bindLoc)
+                        if sqlite3_step(totStmt) == SQLITE_ROW {
+                            sumBucket = TrafficBucket(
+                                wanUp: self.colU64(totStmt, 0),
+                                wanDown: self.colU64(totStmt, 1),
+                                lanUp: self.colU64(totStmt, 2),
+                                lanDown: self.colU64(totStmt, 3),
+                                totalUp: self.colU64(totStmt, 4),
+                                totalDown: self.colU64(totStmt, 5),
+                                idleWanUp: self.colU64(totStmt, 6),
+                                idleWanDown: self.colU64(totStmt, 7)
                             )
                         }
                     }
-                }
-                sqlite3_finalize(attrStmt)
+                    sqlite3_finalize(totStmt)
 
-                // 4. 一次查询聚合全部匹配整点的 destinations_hour
-                let destSQL = """
-                SELECT dest_key, MAX(service_name), MAX(is_proxied), app_process, MAX(bundle_id),
-                       COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-                       MIN(first_seen_ts), MAX(last_seen_ts)
-                FROM destinations_hour
-                WHERE hour_ts IN (\(hourPlaceholders)) AND \(locCond.clause)
-                GROUP BY dest_key, app_process;
-                """
-                var destStmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, destSQL, -1, &destStmt, nil) == SQLITE_OK {
-                    bindHoursAndLoc(destStmt)
-                    var dGrouped: [String: (svc: String, proxied: Bool, wu: UInt64, wd: UInt64, fTs: Int, lTs: Int, apps: [String: DestinationAppSlice])] = [:]
-                    while sqlite3_step(destStmt) == SQLITE_ROW {
-                        let dk = self.colText(destStmt, 0)
-                        if Self.isExcludedDestinationKey(dk) { continue }
-                        let svc = self.colText(destStmt, 1)
-                        let isProx = sqlite3_column_int(destStmt, 2) != 0
-                        let aProc = self.colText(destStmt, 3)
-                        let bid = self.colText(destStmt, 4)
-                        let wu = self.colU64(destStmt, 5)
-                        let wd = self.colU64(destStmt, 6)
-                        let fTs = Int(sqlite3_column_int64(destStmt, 7))
-                        let lTs = Int(sqlite3_column_int64(destStmt, 8))
-                        let disp = AppResolver.shared.displayName(for: aProc, bundleId: bid, path: "")
-                        var entry = dGrouped[dk] ?? (svc: svc, proxied: isProx, wu: 0, wd: 0, fTs: fTs, lTs: lTs, apps: [:])
-                        if entry.svc.isEmpty && !svc.isEmpty { entry.svc = svc }
-                        if isProx { entry.proxied = true }
-                        entry.wu &+= wu
-                        entry.wd &+= wd
-                        if fTs > 0 { entry.fTs = entry.fTs == 0 ? fTs : min(entry.fTs, fTs) }
-                        entry.lTs = max(entry.lTs, lTs)
-                        if var ae = entry.apps[disp] {
-                            ae.wanUp &+= wu
-                            ae.wanDown &+= wd
-                            entry.apps[disp] = ae
-                        } else {
-                            entry.apps[disp] = DestinationAppSlice(process: aProc, displayName: disp, bundleId: bid, wanUp: wu, wanDown: wd)
+                    // 2. 一次查询聚合全部匹配整点的 usage_hour
+                    let appSQL = """
+                    SELECT process, MAX(bundle_id), MAX(path),
+                           COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                           COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                           COALESCE(SUM(idle_wan_up),0)
+                    FROM usage_hour
+                    WHERE hour_ts IN (\(hourPlaceholders)) AND \(locCond.clause)
+                    GROUP BY process;
+                    """
+                    var appStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, appSQL, -1, &appStmt, nil) == SQLITE_OK {
+                        bindHoursAndLoc(appStmt, locVal: locCond.bindLoc)
+                        while sqlite3_step(appStmt) == SQLITE_ROW {
+                            let proc = self.colText(appStmt, 0)
+                            let bid = self.colText(appStmt, 1)
+                            let path = self.colText(appStmt, 2)
+                            let disp = AppResolver.shared.displayName(for: proc, bundleId: bid, path: path)
+                            let cat = AppCategoryCatalog.classify(process: proc, displayName: disp, bundleId: bid, overrides: categoryOverrides)
+                            let row = AppUsageRow(
+                                process: proc,
+                                memberProcesses: [proc],
+                                displayName: disp,
+                                bundleId: bid,
+                                path: path,
+                                category: cat,
+                                wanUp: self.colU64(appStmt, 3),
+                                wanDown: self.colU64(appStmt, 4),
+                                lanUp: self.colU64(appStmt, 5),
+                                lanDown: self.colU64(appStmt, 6),
+                                idleWanUp: self.colU64(appStmt, 7)
+                            )
+                            rawAppMap[proc] = row
                         }
-                        dGrouped[dk] = entry
                     }
-                    for (dk, v) in dGrouped where v.wu > 0 || v.wd > 0 {
-                        destMap[dk] = DestinationSummaryRow(
-                            destKey: dk,
-                            serviceName: v.svc,
-                            isProxiedNode: v.proxied,
-                            wanUp: v.wu,
-                            wanDown: v.wd,
-                            firstSeenTs: v.fTs,
-                            lastSeenTs: v.lTs,
-                            apps: v.apps.values.sorted { ($0.wanUp &+ $0.wanDown) > ($1.wanUp &+ $1.wanDown) }
-                        )
+                    sqlite3_finalize(appStmt)
+
+                    // 3. 按 (hour_ts, location_id, proxy_process) 逐小时核验父代理预算上限后再汇总客户端归因，防止跨小时超额抵扣
+                    let attrSQL = """
+                    SELECT p.hour_ts, p.location_id, p.proxy_process, p.app_process, p.bundle_id, p.path,
+                           p.est_wan_up, p.est_wan_down, p.est_idle_wan_up,
+                           u.wan_up, u.wan_down
+                    FROM proxy_attribution_hour p
+                    LEFT JOIN usage_hour u
+                      ON u.hour_ts = p.hour_ts AND u.location_id = p.location_id AND u.process = p.proxy_process
+                    WHERE p.hour_ts IN (\(hourPlaceholders)) AND \(pLocCond.clause);
+                    """
+                    var attrStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, attrSQL, -1, &attrStmt, nil) == SQLITE_OK {
+                        bindHoursAndLoc(attrStmt, locVal: pLocCond.bindLoc)
+                        let clampedRows = self.collectAndClampProxyRowsPerHour(stmt: attrStmt)
+                        for r in clampedRows {
+                            let key = "\(r.proxyProcess)|\(r.displayName)"
+                            if var cur = attrMap[key] {
+                                cur.estWanUp &+= r.estWanUp
+                                cur.estWanDown &+= r.estWanDown
+                                cur.estIdleWanUp &+= r.estIdleWanUp
+                                if cur.bundleId.isEmpty && !r.bundleId.isEmpty { cur.bundleId = r.bundleId }
+                                if cur.path.isEmpty && !r.path.isEmpty { cur.path = r.path }
+                                attrMap[key] = cur
+                            } else {
+                                attrMap[key] = r
+                            }
+                        }
                     }
+                    sqlite3_finalize(attrStmt)
+
+                    // 4. 一次查询聚合全部匹配整点的 destinations_hour
+                    let destSQL = """
+                    SELECT dest_key, MAX(service_name), MAX(is_proxied), app_process, MAX(bundle_id),
+                           COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                           MIN(first_seen_ts), MAX(last_seen_ts)
+                    FROM destinations_hour
+                    WHERE hour_ts IN (\(hourPlaceholders)) AND \(locCond.clause)
+                    GROUP BY dest_key, app_process;
+                    """
+                    var destStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, destSQL, -1, &destStmt, nil) == SQLITE_OK {
+                        bindHoursAndLoc(destStmt, locVal: locCond.bindLoc)
+                        var dGrouped: [String: (svc: String, proxied: Bool, wu: UInt64, wd: UInt64, fTs: Int, lTs: Int, apps: [String: DestinationAppSlice])] = [:]
+                        while sqlite3_step(destStmt) == SQLITE_ROW {
+                            let dk = self.colText(destStmt, 0)
+                            if Self.isExcludedDestinationKey(dk) { continue }
+                            let svc = self.colText(destStmt, 1)
+                            let isProx = sqlite3_column_int(destStmt, 2) != 0
+                            let aProc = self.colText(destStmt, 3)
+                            let bid = self.colText(destStmt, 4)
+                            let wu = self.colU64(destStmt, 5)
+                            let wd = self.colU64(destStmt, 6)
+                            let fTs = Int(sqlite3_column_int64(destStmt, 7))
+                            let lTs = Int(sqlite3_column_int64(destStmt, 8))
+                            let disp = AppResolver.shared.displayName(for: aProc, bundleId: bid, path: "")
+                            var entry = dGrouped[dk] ?? (svc: svc, proxied: isProx, wu: 0, wd: 0, fTs: fTs, lTs: lTs, apps: [:])
+                            if entry.svc.isEmpty && !svc.isEmpty { entry.svc = svc }
+                            if isProx { entry.proxied = true }
+                            entry.wu &+= wu
+                            entry.wd &+= wd
+                            if fTs > 0 { entry.fTs = entry.fTs == 0 ? fTs : min(entry.fTs, fTs) }
+                            entry.lTs = max(entry.lTs, lTs)
+                            if var ae = entry.apps[disp] {
+                                ae.wanUp &+= wu
+                                ae.wanDown &+= wd
+                                entry.apps[disp] = ae
+                            } else {
+                                entry.apps[disp] = DestinationAppSlice(process: aProc, displayName: disp, bundleId: bid, wanUp: wu, wanDown: wd)
+                            }
+                            dGrouped[dk] = entry
+                        }
+                        for (dk, v) in dGrouped where v.wu > 0 || v.wd > 0 {
+                            destMap[dk] = DestinationSummaryRow(
+                                destKey: dk,
+                                serviceName: v.svc,
+                                isProxiedNode: v.proxied,
+                                wanUp: v.wu,
+                                wanDown: v.wd,
+                                firstSeenTs: v.fTs,
+                                lastSeenTs: v.lTs,
+                                apps: v.apps.values.sorted { ($0.wanUp &+ $0.wanDown) > ($1.wanUp &+ $1.wanDown) }
+                            )
+                        }
+                    }
+                    sqlite3_finalize(destStmt)
                 }
-                sqlite3_finalize(destStmt)
             }
 
             let mergedApps = Self.mergeProxyIntoRealApps(
@@ -1720,101 +2191,282 @@ final class Database: @unchecked Sendable {
 
     // MARK: - Raw Query Implementations (Queue Isolated)
 
-    func queryMinutesTotalsRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> TrafficBucket {
-        guard let db = activeReadHandle else { return TrafficBucket() }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-               COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
-               COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
-               COALESCE(SUM(idle_wan_up),0)
-        FROM samples_minute
-        WHERE ts >= ?1 AND ts < ?2 AND \(locCond.clause);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return TrafficBucket() }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return TrafficBucket(
-                wanUp: colU64(stmt, 0),
-                wanDown: colU64(stmt, 1),
-                lanUp: colU64(stmt, 2),
-                lanDown: colU64(stmt, 3),
-                totalUp: colU64(stmt, 4),
-                totalDown: colU64(stmt, 5),
-                idleWanUp: colU64(stmt, 6)
-            )
+    private struct RawHourlyProxyRow {
+        let hourTs: Int
+        let locId: String
+        let proxyProc: String
+        let appProc: String
+        let bid: String
+        let path: String
+        let estUp: UInt64
+        let estDown: UInt64
+        let estIdleUp: UInt64
+        let parentCapUp: UInt64?
+        let parentCapDown: UInt64?
+    }
+
+    private func clampRawHourlyProxyRows(_ rawRows: [RawHourlyProxyRow]) -> [(hourTs: Int, row: ProxyAttributionRow)] {
+        guard !rawRows.isEmpty else { return [] }
+        struct GroupKey: Hashable {
+            let hourTs: Int
+            let locId: String
+            let proxyProc: String
         }
-        return TrafficBucket()
+        var sumByGroup: [GroupKey: (up: UInt64, down: UInt64)] = [:]
+        var capByGroup: [GroupKey: (up: UInt64?, down: UInt64?)] = [:]
+        var usedByGroup: [GroupKey: (up: UInt64, down: UInt64)] = [:]
+        var bundleToCanonical: [String: String] = [:]
+        var dispCache: [String: String] = [:]
+
+        for r in rawRows {
+            let gk = GroupKey(hourTs: r.hourTs, locId: r.locId, proxyProc: r.proxyProc)
+            if r.appProc != "__proxy_direct__" {
+                var cur = sumByGroup[gk] ?? (0, 0)
+                cur.up &+= r.estUp
+                cur.down &+= r.estDown
+                sumByGroup[gk] = cur
+            }
+            capByGroup[gk] = (r.parentCapUp, r.parentCapDown)
+
+            let ck = "\(r.appProc)|\(r.bid)|\(r.path)"
+            let disp: String
+            if let hit = dispCache[ck] {
+                disp = hit
+            } else {
+                let d = AppResolver.shared.displayName(for: r.appProc, bundleId: r.bid, path: r.path)
+                dispCache[ck] = d
+                disp = d
+            }
+            if !r.bid.isEmpty && r.appProc != "__proxy_direct__" && bundleToCanonical[r.bid.lowercased()] == nil {
+                bundleToCanonical[r.bid.lowercased()] = disp
+            }
+        }
+
+        var output: [(hourTs: Int, row: ProxyAttributionRow)] = []
+        output.reserveCapacity(rawRows.count)
+
+        for r in rawRows {
+            let gk = GroupKey(hourTs: r.hourTs, locId: r.locId, proxyProc: r.proxyProc)
+            let caps = capByGroup[gk] ?? (nil, nil)
+            let sums = sumByGroup[gk] ?? (0, 0)
+            var used = usedByGroup[gk] ?? (0, 0)
+
+            let capUp = caps.up ?? 0
+            let effUp: UInt64
+            if r.appProc == "__proxy_direct__" {
+                effUp = min(r.estUp, capUp)
+            } else {
+                let rem = capUp > used.up ? (capUp - used.up) : 0
+                if capUp == 0 || rem == 0 {
+                    effUp = 0
+                } else if sums.up > capUp && sums.up > 0 {
+                    effUp = min(rem, UInt64((Double(r.estUp) * Double(capUp)) / Double(sums.up)))
+                } else {
+                    effUp = min(rem, r.estUp)
+                }
+                used.up &+= effUp
+            }
+
+            let capDown = caps.down ?? 0
+            let effDown: UInt64
+            if r.appProc == "__proxy_direct__" {
+                effDown = min(r.estDown, capDown)
+            } else {
+                let rem = capDown > used.down ? (capDown - used.down) : 0
+                if capDown == 0 || rem == 0 {
+                    effDown = 0
+                } else if sums.down > capDown && sums.down > 0 {
+                    effDown = min(rem, UInt64((Double(r.estDown) * Double(capDown)) / Double(sums.down)))
+                } else {
+                    effDown = min(rem, r.estDown)
+                }
+                used.down &+= effDown
+            }
+            usedByGroup[gk] = used
+
+            guard effUp > 0 || effDown > 0 else { continue }
+            let effIdle = min(effUp, r.estIdleUp)
+            let ck = "\(r.appProc)|\(r.bid)|\(r.path)"
+            let baseDisp = dispCache[ck] ?? AppResolver.shared.displayName(for: r.appProc, bundleId: r.bid, path: r.path)
+            let canonicalDisp = (!r.bid.isEmpty && r.appProc != "__proxy_direct__" ? bundleToCanonical[r.bid.lowercased()] : nil) ?? baseDisp
+
+            output.append((
+                r.hourTs,
+                ProxyAttributionRow(
+                    proxyProcess: r.proxyProc,
+                    appProcess: r.appProc,
+                    displayName: canonicalDisp,
+                    bundleId: r.bid,
+                    path: r.path,
+                    estWanUp: effUp,
+                    estWanDown: effDown,
+                    estIdleWanUp: effIdle
+                )
+            ))
+        }
+        return output
+    }
+
+    private func collectAndClampProxyRowsPerHour(stmt: OpaquePointer?) -> [ProxyAttributionRow] {
+        var rawRows: [RawHourlyProxyRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let capUp: UInt64? = sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : colU64(stmt, 9)
+            let capDown: UInt64? = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : colU64(stmt, 10)
+            rawRows.append(RawHourlyProxyRow(
+                hourTs: Int(sqlite3_column_int64(stmt, 0)),
+                locId: colText(stmt, 1),
+                proxyProc: colText(stmt, 2),
+                appProc: colText(stmt, 3),
+                bid: colText(stmt, 4),
+                path: colText(stmt, 5),
+                estUp: colU64(stmt, 6),
+                estDown: colU64(stmt, 7),
+                estIdleUp: colU64(stmt, 8),
+                parentCapUp: capUp,
+                parentCapDown: capDown
+            ))
+        }
+        return clampRawHourlyProxyRows(rawRows).map(\.row)
+    }
+
+    func queryMinuteSeriesRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> [Int: TrafficBucket] {
+        withReadConnection([:]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                   COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                   COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
+                   COALESCE(SUM(idle_wan_up),0), COALESCE(SUM(idle_wan_down),0)
+            FROM samples_minute
+            WHERE ts >= ?1 AND ts < ?2 AND \(locCond.clause)
+            GROUP BY ts
+            ORDER BY ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            var out: [Int: TrafficBucket] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let m = Int(sqlite3_column_int64(stmt, 0))
+                out[m] = TrafficBucket(
+                    wanUp: colU64(stmt, 1),
+                    wanDown: colU64(stmt, 2),
+                    lanUp: colU64(stmt, 3),
+                    lanDown: colU64(stmt, 4),
+                    totalUp: colU64(stmt, 5),
+                    totalDown: colU64(stmt, 6),
+                    idleWanUp: colU64(stmt, 7),
+                    idleWanDown: colU64(stmt, 8)
+                )
+            }
+            return out
+        }
+    }
+
+    func queryMinutesTotalsRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> TrafficBucket {
+        withReadConnection(TrafficBucket()) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                   COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                   COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
+                   COALESCE(SUM(idle_wan_up),0), COALESCE(SUM(idle_wan_down),0)
+            FROM samples_minute
+            WHERE ts >= ?1 AND ts < ?2 AND \(locCond.clause);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return TrafficBucket() }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                return TrafficBucket(
+                    wanUp: colU64(stmt, 0),
+                    wanDown: colU64(stmt, 1),
+                    lanUp: colU64(stmt, 2),
+                    lanDown: colU64(stmt, 3),
+                    totalUp: colU64(stmt, 4),
+                    totalDown: colU64(stmt, 5),
+                    idleWanUp: colU64(stmt, 6),
+                    idleWanDown: colU64(stmt, 7)
+                )
+            }
+            return TrafficBucket()
+        }
     }
 
     func queryTotalsRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> TrafficBucket {
-        guard let db = activeReadHandle else { return TrafficBucket() }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-               COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
-               COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
-               COALESCE(SUM(idle_wan_up),0)
-        FROM totals_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return TrafficBucket() }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return TrafficBucket(
-                wanUp: colU64(stmt, 0),
-                wanDown: colU64(stmt, 1),
-                lanUp: colU64(stmt, 2),
-                lanDown: colU64(stmt, 3),
-                totalUp: colU64(stmt, 4),
-                totalDown: colU64(stmt, 5),
-                idleWanUp: colU64(stmt, 6)
-            )
+        withReadConnection(TrafficBucket()) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                   COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                   COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
+                   COALESCE(SUM(idle_wan_up),0), COALESCE(SUM(idle_wan_down),0)
+            FROM totals_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return TrafficBucket() }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                return TrafficBucket(
+                    wanUp: colU64(stmt, 0),
+                    wanDown: colU64(stmt, 1),
+                    lanUp: colU64(stmt, 2),
+                    lanDown: colU64(stmt, 3),
+                    totalUp: colU64(stmt, 4),
+                    totalDown: colU64(stmt, 5),
+                    idleWanUp: colU64(stmt, 6),
+                    idleWanDown: colU64(stmt, 7)
+                )
+            }
+            return TrafficBucket()
         }
-        return TrafficBucket()
     }
 
     func queryHourlyTotalsRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> [Int: TrafficBucket] {
-        guard let db = activeReadHandle else { return [:] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT hour_ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-               COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
-               COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
-               COALESCE(SUM(idle_wan_up),0)
-        FROM totals_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        GROUP BY hour_ts
-        ORDER BY hour_ts ASC;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        var out: [Int: TrafficBucket] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let h = Int(sqlite3_column_int64(stmt, 0))
-            out[h] = TrafficBucket(
-                wanUp: colU64(stmt, 1),
-                wanDown: colU64(stmt, 2),
-                lanUp: colU64(stmt, 3),
-                lanDown: colU64(stmt, 4),
-                totalUp: colU64(stmt, 5),
-                totalDown: colU64(stmt, 6),
-                idleWanUp: colU64(stmt, 7)
-            )
+        withReadConnection([:]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT hour_ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                   COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                   COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
+                   COALESCE(SUM(idle_wan_up),0), COALESCE(SUM(idle_wan_down),0)
+            FROM totals_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+            GROUP BY hour_ts
+            ORDER BY hour_ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            var out: [Int: TrafficBucket] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let h = Int(sqlite3_column_int64(stmt, 0))
+                out[h] = TrafficBucket(
+                    wanUp: colU64(stmt, 1),
+                    wanDown: colU64(stmt, 2),
+                    lanUp: colU64(stmt, 3),
+                    lanDown: colU64(stmt, 4),
+                    totalUp: colU64(stmt, 5),
+                    totalDown: colU64(stmt, 6),
+                    idleWanUp: colU64(stmt, 7),
+                    idleWanDown: colU64(stmt, 8)
+                )
+            }
+            return out
         }
-        return out
     }
 
     /// B4 通用归并规则：先按非空 bundleId 归并，再按友好应用名 displayName 归并；同时提取最近 8 个时段迷你趋势
@@ -1824,591 +2476,688 @@ final class Database: @unchecked Sendable {
         locationFilter: LocationFilterSelection,
         categoryOverrides: [String: AppCategory]
     ) -> [AppUsageRow] {
-        guard let db = activeReadHandle else { return [] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT hour_ts, process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, idle_wan_up
-        FROM usage_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        ORDER BY hour_ts ASC;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT hour_ts, process, bundle_id, path, wan_up, wan_down, lan_up, lan_down, idle_wan_up
+            FROM usage_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+            ORDER BY hour_ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
 
-        struct RawEntry {
-            let hourTs: Int
-            let proc: String
-            let bid: String
-            let path: String
-            let disp: String
-            let wu: UInt64
-            let wd: UInt64
-            let lu: UInt64
-            let ld: UInt64
-            let iu: UInt64
-        }
-        var entries: [RawEntry] = []
-        var bundleToCanonicalName: [String: String] = [:]
-        var displayCache: [String: String] = [:]
-
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let hTs = Int(sqlite3_column_int64(stmt, 0))
-            let proc = colText(stmt, 1)
-            let bid = colText(stmt, 2)
-            let path = colText(stmt, 3)
-            let cacheKey = "\(proc)|\(bid)|\(path)"
-            let disp: String
-            if let hit = displayCache[cacheKey] {
-                disp = hit
-            } else {
-                let resolved = AppResolver.shared.displayName(for: proc, bundleId: bid, path: path)
-                displayCache[cacheKey] = resolved
-                disp = resolved
+            struct RawEntry {
+                let hourTs: Int
+                let proc: String
+                let bid: String
+                let path: String
+                let disp: String
+                let wu: UInt64
+                let wd: UInt64
+                let lu: UInt64
+                let ld: UInt64
+                let iu: UInt64
             }
-            if !bid.isEmpty && !ProxyDetector.isProxyCore(proc) && bundleToCanonicalName[bid.lowercased()] == nil {
-                bundleToCanonicalName[bid.lowercased()] = disp
-            }
-            entries.append(RawEntry(
-                hourTs: hTs,
-                proc: proc,
-                bid: bid,
-                path: path,
-                disp: disp,
-                wu: colU64(stmt, 4),
-                wd: colU64(stmt, 5),
-                lu: colU64(stmt, 6),
-                ld: colU64(stmt, 7),
-                iu: colU64(stmt, 8)
-            ))
-        }
+            var entries: [RawEntry] = []
+            var bundleToCanonicalName: [String: String] = [:]
+            var displayCache: [String: String] = [:]
 
-        // 构建迷你趋势桶（分成 8 段）
-        let span = max(3600, endTs - startTs)
-        let bucketWidth = max(3600, span / 8)
-
-        var grouped: [String: AppUsageRow] = [:]
-        for e in entries {
-            let canonicalDisp: String
-            if ProxyDetector.isProxyCore(e.proc) {
-                canonicalDisp = e.disp
-            } else if !e.bid.isEmpty, let bDisp = bundleToCanonicalName[e.bid.lowercased()] {
-                canonicalDisp = bDisp
-            } else {
-                canonicalDisp = e.disp
-            }
-            let groupKey = ProxyDetector.isProxyCore(e.proc) ? "proxy::\(e.proc)" : "app::\(canonicalDisp)"
-            let slotIdx = min(7, max(0, (e.hourTs - startTs) / bucketWidth))
-
-            if var cur = grouped[groupKey] {
-                cur.wanUp &+= e.wu
-                cur.wanDown &+= e.wd
-                cur.lanUp &+= e.lu
-                cur.lanDown &+= e.ld
-                cur.idleWanUp &+= e.iu
-                if !cur.memberProcesses.contains(e.proc) {
-                    cur.memberProcesses.append(e.proc)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let hTs = Int(sqlite3_column_int64(stmt, 0))
+                let proc = colText(stmt, 1)
+                let bid = colText(stmt, 2)
+                let path = colText(stmt, 3)
+                let cacheKey = "\(proc)|\(bid)|\(path)"
+                let disp: String
+                if let hit = displayCache[cacheKey] {
+                    disp = hit
+                } else {
+                    let resolved = AppResolver.shared.displayName(for: proc, bundleId: bid, path: path)
+                    displayCache[cacheKey] = resolved
+                    disp = resolved
                 }
-                if cur.bundleId.isEmpty && !e.bid.isEmpty { cur.bundleId = e.bid }
-                if cur.path.isEmpty && !e.path.isEmpty { cur.path = e.path }
-                cur.trendSparkline[slotIdx] += Double(e.wu > 0 ? e.wu : (e.lu &+ e.wd))
-                cur.category = AppCategoryCatalog.classify(process: cur.process, displayName: cur.displayName, bundleId: cur.bundleId, overrides: categoryOverrides)
-                grouped[groupKey] = cur
-            } else {
-                var spark = Array(repeating: 0.0, count: 8)
-                spark[slotIdx] = Double(e.wu > 0 ? e.wu : (e.lu &+ e.wd))
-                let cat = AppCategoryCatalog.classify(process: e.proc, displayName: canonicalDisp, bundleId: e.bid, overrides: categoryOverrides)
-                grouped[groupKey] = AppUsageRow(
-                    process: e.proc,
-                    memberProcesses: [e.proc],
-                    displayName: canonicalDisp,
-                    bundleId: e.bid,
-                    path: e.path,
-                    category: cat,
-                    wanUp: e.wu,
-                    wanDown: e.wd,
-                    lanUp: e.lu,
-                    lanDown: e.ld,
-                    idleWanUp: e.iu,
-                    trendSparkline: spark
-                )
+                if !bid.isEmpty && !ProxyDetector.isProxyCore(proc) && bundleToCanonicalName[bid.lowercased()] == nil {
+                    bundleToCanonicalName[bid.lowercased()] = disp
+                }
+                entries.append(RawEntry(
+                    hourTs: hTs,
+                    proc: proc,
+                    bid: bid,
+                    path: path,
+                    disp: disp,
+                    wu: colU64(stmt, 4),
+                    wd: colU64(stmt, 5),
+                    lu: colU64(stmt, 6),
+                    ld: colU64(stmt, 7),
+                    iu: colU64(stmt, 8)
+                ))
             }
+
+            // 构建迷你趋势桶（分成 8 段）
+            let span = max(3600, endTs - startTs)
+            let bucketWidth = max(3600, span / 8)
+
+            var grouped: [String: AppUsageRow] = [:]
+            for e in entries {
+                let canonicalDisp: String
+                if ProxyDetector.isProxyCore(e.proc) {
+                    canonicalDisp = e.disp
+                } else if !e.bid.isEmpty, let bDisp = bundleToCanonicalName[e.bid.lowercased()] {
+                    canonicalDisp = bDisp
+                } else {
+                    canonicalDisp = e.disp
+                }
+                let groupKey = ProxyDetector.isProxyCore(e.proc) ? "proxy::\(e.proc)" : "app::\(canonicalDisp)"
+                let slotIdx = min(7, max(0, (e.hourTs - startTs) / bucketWidth))
+
+                if var cur = grouped[groupKey] {
+                    cur.wanUp &+= e.wu
+                    cur.wanDown &+= e.wd
+                    cur.lanUp &+= e.lu
+                    cur.lanDown &+= e.ld
+                    cur.idleWanUp &+= e.iu
+                    if !cur.memberProcesses.contains(e.proc) {
+                        cur.memberProcesses.append(e.proc)
+                    }
+                    if cur.bundleId.isEmpty && !e.bid.isEmpty { cur.bundleId = e.bid }
+                    if cur.path.isEmpty && !e.path.isEmpty { cur.path = e.path }
+                    cur.trendSparkline[slotIdx] += Double(e.wu > 0 ? e.wu : (e.lu &+ e.wd))
+                    cur.category = AppCategoryCatalog.classify(process: cur.process, displayName: cur.displayName, bundleId: cur.bundleId, overrides: categoryOverrides)
+                    grouped[groupKey] = cur
+                } else {
+                    var spark = Array(repeating: 0.0, count: 8)
+                    spark[slotIdx] = Double(e.wu > 0 ? e.wu : (e.lu &+ e.wd))
+                    let cat = AppCategoryCatalog.classify(process: e.proc, displayName: canonicalDisp, bundleId: e.bid, overrides: categoryOverrides)
+                    grouped[groupKey] = AppUsageRow(
+                        process: e.proc,
+                        memberProcesses: [e.proc],
+                        displayName: canonicalDisp,
+                        bundleId: e.bid,
+                        path: e.path,
+                        category: cat,
+                        wanUp: e.wu,
+                        wanDown: e.wd,
+                        lanUp: e.lu,
+                        lanDown: e.ld,
+                        idleWanUp: e.iu,
+                        trendSparkline: spark
+                    )
+                }
+            }
+            return grouped.values.sorted { $0.wanUp > $1.wanUp }
         }
-        return grouped.values.sorted { $0.wanUp > $1.wanUp }
     }
 
     func queryProxyAttributionRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> [ProxyAttributionRow] {
-        guard let db = activeReadHandle else { return [] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT proxy_process, app_process, MAX(bundle_id), MAX(path),
-               COALESCE(SUM(est_wan_up),0), COALESCE(SUM(est_wan_down),0), COALESCE(SUM(est_idle_wan_up),0)
-        FROM proxy_attribution_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        GROUP BY proxy_process, app_process;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter, columnName: "p.location_id")
+            let sql = """
+            SELECT p.hour_ts, p.location_id, p.proxy_process, p.app_process, p.bundle_id, p.path,
+                   p.est_wan_up, p.est_wan_down, p.est_idle_wan_up,
+                   u.wan_up, u.wan_down
+            FROM proxy_attribution_hour p
+            LEFT JOIN usage_hour u
+              ON u.hour_ts = p.hour_ts AND u.location_id = p.location_id AND u.process = p.proxy_process
+            WHERE p.hour_ts >= ?1 AND p.hour_ts < ?2 AND \(locCond.clause)
+            ORDER BY p.hour_ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
 
-        struct RawAttr {
-            let proxyProc: String
-            let appProc: String
-            let bid: String
-            let path: String
-            let disp: String
-            let wu: UInt64
-            let wd: UInt64
-            let iu: UInt64
-        }
-        var rawList: [RawAttr] = []
-        var bundleToCanonical: [String: String] = [:]
-
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let proxyProc = colText(stmt, 0)
-            let appProc = colText(stmt, 1)
-            let bid = colText(stmt, 2)
-            let path = colText(stmt, 3)
-            let disp = AppResolver.shared.displayName(for: appProc, bundleId: bid, path: path)
-            if !bid.isEmpty && bundleToCanonical[bid.lowercased()] == nil {
-                bundleToCanonical[bid.lowercased()] = disp
+            var rawRows: [RawHourlyProxyRow] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let capUp: UInt64? = sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : colU64(stmt, 9)
+                let capDown: UInt64? = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : colU64(stmt, 10)
+                rawRows.append(RawHourlyProxyRow(
+                    hourTs: Int(sqlite3_column_int64(stmt, 0)),
+                    locId: colText(stmt, 1),
+                    proxyProc: colText(stmt, 2),
+                    appProc: colText(stmt, 3),
+                    bid: colText(stmt, 4),
+                    path: colText(stmt, 5),
+                    estUp: colU64(stmt, 6),
+                    estDown: colU64(stmt, 7),
+                    estIdleUp: colU64(stmt, 8),
+                    parentCapUp: capUp,
+                    parentCapDown: capDown
+                ))
             }
-            rawList.append(RawAttr(
-                proxyProc: proxyProc,
-                appProc: appProc,
-                bid: bid,
-                path: path,
-                disp: disp,
-                wu: colU64(stmt, 4),
-                wd: colU64(stmt, 5),
-                iu: colU64(stmt, 6)
-            ))
-        }
 
-        var grouped: [String: ProxyAttributionRow] = [:]
-        for item in rawList {
-            let canonicalDisp = (!item.bid.isEmpty ? bundleToCanonical[item.bid.lowercased()] : nil) ?? item.disp
-            let key = "\(item.proxyProc)|\(canonicalDisp)"
-            if var existing = grouped[key] {
-                existing.estWanUp &+= item.wu
-                existing.estWanDown &+= item.wd
-                existing.estIdleWanUp &+= item.iu
-                if existing.bundleId.isEmpty && !item.bid.isEmpty { existing.bundleId = item.bid }
-                if existing.path.isEmpty && !item.path.isEmpty { existing.path = item.path }
-                grouped[key] = existing
-            } else {
-                grouped[key] = ProxyAttributionRow(
-                    proxyProcess: item.proxyProc,
-                    appProcess: item.appProc,
-                    displayName: canonicalDisp,
-                    bundleId: item.bid,
-                    path: item.path,
-                    estWanUp: item.wu,
-                    estWanDown: item.wd,
-                    estIdleWanUp: item.iu
-                )
+            let span = max(3600, endTs - startTs)
+            let bucketWidth = max(3600, span / 8)
+            let clampedWithHour = clampRawHourlyProxyRows(rawRows)
+            var grouped: [String: ProxyAttributionRow] = [:]
+            for (hTs, item) in clampedWithHour {
+                let slotIdx = min(7, max(0, (hTs - startTs) / bucketWidth))
+                let signal = Double(item.estWanUp > 0 ? item.estWanUp : item.estWanDown)
+                let key = "\(item.proxyProcess)|\(item.displayName)"
+                if var existing = grouped[key] {
+                    existing.estWanUp &+= item.estWanUp
+                    existing.estWanDown &+= item.estWanDown
+                    existing.estIdleWanUp &+= item.estIdleWanUp
+                    if existing.bundleId.isEmpty && !item.bundleId.isEmpty { existing.bundleId = item.bundleId }
+                    if existing.path.isEmpty && !item.path.isEmpty { existing.path = item.path }
+                    if existing.trendSparkline.count < 8 {
+                        existing.trendSparkline = Array(repeating: 0.0, count: 8)
+                    }
+                    existing.trendSparkline[slotIdx] += signal
+                    grouped[key] = existing
+                } else {
+                    var copy = item
+                    var spark = Array(repeating: 0.0, count: 8)
+                    spark[slotIdx] = signal
+                    copy.trendSparkline = spark
+                    grouped[key] = copy
+                }
             }
+            return grouped.values.sorted { $0.estWanUp > $1.estWanUp }
         }
-        return grouped.values.sorted { $0.estWanUp > $1.estWanUp }
     }
 
-    private func queryProcessesHourlyRaw(
+    func querySingleAppHourlyRaw(
         processes: [String],
         from startTs: Int,
         to endTs: Int,
-        locationFilter: LocationFilterSelection
+        locationFilter: LocationFilterSelection,
+        includeProxyAttribution: Bool = true,
+        parentProxy: String? = nil
     ) -> [Int: TrafficBucket] {
-        guard let db = activeReadHandle, !processes.isEmpty else { return [:] }
         let uniqueProcs = Array(Set(processes)).filter { !$0.isEmpty }
         guard !uniqueProcs.isEmpty else { return [:] }
+        let targetSet = Set(uniqueProcs)
 
-        let procPlaceholders = uniqueProcs.enumerated()
-            .map { "?\($0.offset + 3)" }
-            .joined(separator: ",")
-        let locBindIdx = Int32(uniqueProcs.count + 3)
-        let locCond = locationSQLClause(for: locationFilter, paramIndex: locBindIdx)
+        return withReadConnection([:]) { db in
+            var out: [Int: TrafficBucket] = [:]
 
-        let sql = """
-        SELECT hour_ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0), COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0), COALESCE(SUM(idle_wan_up),0)
-        FROM usage_hour
-        WHERE process IN (\(procPlaceholders)) AND hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        GROUP BY hour_ts
-        ORDER BY hour_ts ASC;
-        """
-        var stmt: OpaquePointer?
-        var out: [Int: TrafficBucket] = [:]
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_int64(stmt, 1, Int64(startTs))
-            sqlite3_bind_int64(stmt, 2, Int64(endTs))
-            for (idx, proc) in uniqueProcs.enumerated() {
-                bindText(stmt, Int32(idx + 3), proc)
+            // 若指定了 parentProxy（代理展开子行），仅统计经该父代理转发的客户端分时估算流量，并严格按每小时每位置父代理物理上限钳制
+            if let parent = parentProxy, !parent.isEmpty {
+                guard includeProxyAttribution else { return [:] }
+                let locCond = locationSQLClause(for: locationFilter, paramIndex: 4, columnName: "p.location_id")
+                let sql = """
+                SELECT p.hour_ts, p.location_id, p.proxy_process, p.app_process, p.bundle_id, p.path,
+                       p.est_wan_up, p.est_wan_down, p.est_idle_wan_up,
+                       u.wan_up, u.wan_down
+                FROM proxy_attribution_hour p
+                LEFT JOIN usage_hour u
+                  ON u.hour_ts = p.hour_ts AND u.location_id = p.location_id AND u.process = p.proxy_process
+                WHERE p.hour_ts >= ?1 AND p.hour_ts < ?2 AND p.proxy_process = ?3 AND \(locCond.clause)
+                ORDER BY p.hour_ts ASC;
+                """
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_int64(stmt, 1, Int64(startTs))
+                    sqlite3_bind_int64(stmt, 2, Int64(endTs))
+                    bindText(stmt, 3, parent)
+                    if let loc = locCond.bindLoc {
+                        bindText(stmt, 4, loc)
+                    }
+                    var rawRows: [RawHourlyProxyRow] = []
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let capUp: UInt64? = sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : colU64(stmt, 9)
+                        let capDown: UInt64? = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : colU64(stmt, 10)
+                        rawRows.append(RawHourlyProxyRow(
+                            hourTs: Int(sqlite3_column_int64(stmt, 0)),
+                            locId: colText(stmt, 1),
+                            proxyProc: colText(stmt, 2),
+                            appProc: colText(stmt, 3),
+                            bid: colText(stmt, 4),
+                            path: colText(stmt, 5),
+                            estUp: colU64(stmt, 6),
+                            estDown: colU64(stmt, 7),
+                            estIdleUp: colU64(stmt, 8),
+                            parentCapUp: capUp,
+                            parentCapDown: capDown
+                        ))
+                    }
+                    for (h, r) in clampRawHourlyProxyRows(rawRows) where targetSet.contains(r.appProcess) {
+                        var cur = out[h] ?? TrafficBucket()
+                        cur.wanUp &+= r.estWanUp
+                        cur.wanDown &+= r.estWanDown
+                        cur.totalUp &+= r.estWanUp
+                        cur.totalDown &+= r.estWanDown
+                        cur.idleWanUp &+= r.estIdleWanUp
+                        out[h] = cur
+                    }
+                }
+                sqlite3_finalize(stmt)
+                return out
             }
-            if let loc = locCond.bindLoc {
-                bindText(stmt, locBindIdx, loc)
-            }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let h = Int(sqlite3_column_int64(stmt, 0))
-                let wu = colU64(stmt, 1)
-                let wd = colU64(stmt, 2)
-                let lu = colU64(stmt, 3)
-                let ld = colU64(stmt, 4)
-                let iu = colU64(stmt, 5)
-                out[h] = TrafficBucket(
-                    wanUp: wu,
-                    wanDown: wd,
-                    lanUp: lu,
-                    lanDown: ld,
-                    totalUp: wu &+ lu,
-                    totalDown: wd &+ ld,
-                    idleWanUp: iu
-                )
-            }
-        }
-        sqlite3_finalize(stmt)
 
-        // 若所查进程并非代理内核本身，同时合入 proxy_attribution_hour 中经代理转发的分时公网字节，确保代理后应用右侧趋势图完整展示
-        let nonProxyProcs = uniqueProcs.filter { !ProxyDetector.isProxyCore($0) && $0 != "__proxy_direct__" && $0 != "__unattributed_history__" }
-        if !nonProxyProcs.isEmpty {
-            let attrPlaceholders = nonProxyProcs.enumerated().map { "?\($0.offset + 3)" }.joined(separator: ",")
-            let attrLocIdx = Int32(nonProxyProcs.count + 3)
-            let attrLocCond = locationSQLClause(for: locationFilter, paramIndex: attrLocIdx)
-            let attrSQL = """
-            SELECT hour_ts, COALESCE(SUM(est_wan_up),0), COALESCE(SUM(est_wan_down),0), COALESCE(SUM(est_idle_wan_up),0)
-            FROM proxy_attribution_hour
-            WHERE app_process IN (\(attrPlaceholders)) AND hour_ts >= ?1 AND hour_ts < ?2 AND \(attrLocCond.clause)
-            GROUP BY hour_ts;
+            // 1. 直连物理套接字分时流量
+            let procPlaceholders = uniqueProcs.enumerated()
+                .map { "?\($0.offset + 3)" }
+                .joined(separator: ",")
+            let locBindIdx = Int32(uniqueProcs.count + 3)
+            let locCond = locationSQLClause(for: locationFilter, paramIndex: locBindIdx)
+
+            let sql = """
+            SELECT hour_ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0), COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0), COALESCE(SUM(idle_wan_up),0)
+            FROM usage_hour
+            WHERE process IN (\(procPlaceholders)) AND hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+            GROUP BY hour_ts
+            ORDER BY hour_ts ASC;
             """
-            var attrStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, attrSQL, -1, &attrStmt, nil) == SQLITE_OK {
-                sqlite3_bind_int64(attrStmt, 1, Int64(startTs))
-                sqlite3_bind_int64(attrStmt, 2, Int64(endTs))
-                for (idx, proc) in nonProxyProcs.enumerated() {
-                    bindText(attrStmt, Int32(idx + 3), proc)
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_int64(stmt, 1, Int64(startTs))
+                sqlite3_bind_int64(stmt, 2, Int64(endTs))
+                for (idx, proc) in uniqueProcs.enumerated() {
+                    bindText(stmt, Int32(idx + 3), proc)
                 }
-                if let loc = attrLocCond.bindLoc {
-                    bindText(attrStmt, attrLocIdx, loc)
+                if let loc = locCond.bindLoc {
+                    bindText(stmt, locBindIdx, loc)
                 }
-                while sqlite3_step(attrStmt) == SQLITE_ROW {
-                    let h = Int(sqlite3_column_int64(attrStmt, 0))
-                    let ewu = colU64(attrStmt, 1)
-                    let ewd = colU64(attrStmt, 2)
-                    let eiu = colU64(attrStmt, 3)
-                    var cur = out[h] ?? TrafficBucket()
-                    cur.wanUp &+= ewu
-                    cur.wanDown &+= ewd
-                    cur.totalUp &+= ewu
-                    cur.totalDown &+= ewd
-                    cur.idleWanUp &+= eiu
-                    out[h] = cur
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let h = Int(sqlite3_column_int64(stmt, 0))
+                    let wu = colU64(stmt, 1)
+                    let wd = colU64(stmt, 2)
+                    let lu = colU64(stmt, 3)
+                    let ld = colU64(stmt, 4)
+                    let iu = colU64(stmt, 5)
+                    out[h] = TrafficBucket(
+                        wanUp: wu,
+                        wanDown: wd,
+                        lanUp: lu,
+                        lanDown: ld,
+                        totalUp: wu &+ lu,
+                        totalDown: wd &+ ld,
+                        idleWanUp: iu
+                    )
                 }
             }
-            sqlite3_finalize(attrStmt)
-        }
+            sqlite3_finalize(stmt)
 
-        return out
+            // 2. 合入经代理转发的分时公网估算（按每小时每位置核验父代理物理上限）
+            let nonProxyProcs = uniqueProcs.filter {
+                !ProxyDetector.isProxyCore($0) && $0 != "__proxy_direct__" && $0 != "__unattributed_history__"
+            }
+            if includeProxyAttribution && !nonProxyProcs.isEmpty {
+                let targetNonProxySet = Set(nonProxyProcs)
+                let pLocCond = locationSQLClause(for: locationFilter, paramIndex: 3, columnName: "p.location_id")
+                let attrSQL = """
+                SELECT p.hour_ts, p.location_id, p.proxy_process, p.app_process, p.bundle_id, p.path,
+                       p.est_wan_up, p.est_wan_down, p.est_idle_wan_up,
+                       u.wan_up, u.wan_down
+                FROM proxy_attribution_hour p
+                LEFT JOIN usage_hour u
+                  ON u.hour_ts = p.hour_ts AND u.location_id = p.location_id AND u.process = p.proxy_process
+                WHERE p.hour_ts >= ?1 AND p.hour_ts < ?2 AND \(pLocCond.clause)
+                ORDER BY p.hour_ts ASC;
+                """
+                var attrStmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, attrSQL, -1, &attrStmt, nil) == SQLITE_OK {
+                    sqlite3_bind_int64(attrStmt, 1, Int64(startTs))
+                    sqlite3_bind_int64(attrStmt, 2, Int64(endTs))
+                    if let loc = pLocCond.bindLoc {
+                        bindText(attrStmt, 3, loc)
+                    }
+                    var rawRows: [RawHourlyProxyRow] = []
+                    while sqlite3_step(attrStmt) == SQLITE_ROW {
+                        let capUp: UInt64? = sqlite3_column_type(attrStmt, 9) == SQLITE_NULL ? nil : colU64(attrStmt, 9)
+                        let capDown: UInt64? = sqlite3_column_type(attrStmt, 10) == SQLITE_NULL ? nil : colU64(attrStmt, 10)
+                        rawRows.append(RawHourlyProxyRow(
+                            hourTs: Int(sqlite3_column_int64(attrStmt, 0)),
+                            locId: colText(attrStmt, 1),
+                            proxyProc: colText(attrStmt, 2),
+                            appProc: colText(attrStmt, 3),
+                            bid: colText(attrStmt, 4),
+                            path: colText(attrStmt, 5),
+                            estUp: colU64(attrStmt, 6),
+                            estDown: colU64(attrStmt, 7),
+                            estIdleUp: colU64(attrStmt, 8),
+                            parentCapUp: capUp,
+                            parentCapDown: capDown
+                        ))
+                    }
+                    for (h, r) in clampRawHourlyProxyRows(rawRows) where targetNonProxySet.contains(r.appProcess) {
+                        var cur = out[h] ?? TrafficBucket()
+                        cur.wanUp &+= r.estWanUp
+                        cur.wanDown &+= r.estWanDown
+                        cur.totalUp &+= r.estWanUp
+                        cur.totalDown &+= r.estWanDown
+                        cur.idleWanUp &+= r.estIdleWanUp
+                        out[h] = cur
+                    }
+                }
+                sqlite3_finalize(attrStmt)
+            }
+
+            return out
+        }
     }
 
     func queryUploadEventsRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> [UploadEventRecord] {
-        guard let db = activeReadHandle else { return [] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT id, location_id, start_ts, end_ts, total_wan_up, peak_rate_bps, was_idle,
-               top_apps_json, top_dests_json, series_json
-        FROM upload_events
-        WHERE start_ts >= ?1 AND start_ts < ?2 AND \(locCond.clause)
-        ORDER BY start_ts DESC;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT id, location_id, start_ts, end_ts, total_wan_up, peak_rate_bps, was_idle,
+                   top_apps_json, top_dests_json, series_json
+            FROM upload_events
+            WHERE start_ts >= ?1 AND start_ts < ?2 AND \(locCond.clause)
+            ORDER BY start_ts DESC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
 
-        let dec = JSONDecoder()
-        var list: [UploadEventRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let rowId = sqlite3_column_int64(stmt, 0)
-            let locId = colText(stmt, 1)
-            let sTs = Int(sqlite3_column_int64(stmt, 2))
-            let eTs = Int(sqlite3_column_int64(stmt, 3))
-            let tot = colU64(stmt, 4)
-            let peak = sqlite3_column_double(stmt, 5)
-            let idle = sqlite3_column_int(stmt, 6) != 0
-            let appsStr = colText(stmt, 7)
-            let destsStr = colText(stmt, 8)
-            let serStr = colText(stmt, 9)
+            let dec = JSONDecoder()
+            var list: [UploadEventRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let rowId = sqlite3_column_int64(stmt, 0)
+                let locId = colText(stmt, 1)
+                let sTs = Int(sqlite3_column_int64(stmt, 2))
+                let eTs = Int(sqlite3_column_int64(stmt, 3))
+                let tot = colU64(stmt, 4)
+                let peak = sqlite3_column_double(stmt, 5)
+                let idle = sqlite3_column_int(stmt, 6) != 0
+                let appsStr = colText(stmt, 7)
+                let destsStr = colText(stmt, 8)
+                let serStr = colText(stmt, 9)
 
-            let apps = (try? dec.decode([UploadEventAppSlice].self, from: Data(appsStr.utf8))) ?? []
-            let dests = (try? dec.decode([UploadEventDestSlice].self, from: Data(destsStr.utf8))) ?? []
-            let series = (try? dec.decode([Double].self, from: Data(serStr.utf8))) ?? []
+                let apps = (try? dec.decode([UploadEventAppSlice].self, from: Data(appsStr.utf8))) ?? []
+                let dests = (try? dec.decode([UploadEventDestSlice].self, from: Data(destsStr.utf8))) ?? []
+                let series = (try? dec.decode([Double].self, from: Data(serStr.utf8))) ?? []
 
-            list.append(UploadEventRecord(
-                id: rowId,
-                locationId: locId,
-                startTs: sTs,
-                endTs: eTs,
-                totalWanUp: tot,
-                peakRateBps: peak,
-                wasIdle: idle,
-                topApps: apps,
-                topDestinations: dests,
-                rateSeries: series
-            ))
+                list.append(UploadEventRecord(
+                    id: rowId,
+                    locationId: locId,
+                    startTs: sTs,
+                    endTs: eTs,
+                    totalWanUp: tot,
+                    peakRateBps: peak,
+                    wasIdle: idle,
+                    topApps: apps,
+                    topDestinations: dests,
+                    rateSeries: series
+                ))
+            }
+            return list
         }
-        return list
     }
 
     func queryUploadEventsCountRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> Int {
-        guard let db = activeReadHandle else { return 0 }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = "SELECT COUNT(*) FROM upload_events WHERE start_ts >= ?1 AND start_ts < ?2 AND \(locCond.clause);"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return Int(sqlite3_column_int64(stmt, 0))
+        withReadConnection(0) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = "SELECT COUNT(*) FROM upload_events WHERE start_ts >= ?1 AND start_ts < ?2 AND \(locCond.clause);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                return Int(sqlite3_column_int64(stmt, 0))
+            }
+            return 0
         }
-        return 0
     }
 
     func queryDestinationsCountRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> Int {
-        guard let db = activeReadHandle else { return 0 }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT dest_key FROM destinations_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND (wan_up > 0 OR wan_down > 0) AND \(locCond.clause)
-        GROUP BY dest_key;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        var count = 0
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let dk = colText(stmt, 0)
-            if !Self.isExcludedDestinationKey(dk) {
-                count += 1
+        withReadConnection(0) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT dest_key FROM destinations_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND (wan_up > 0 OR wan_down > 0) AND \(locCond.clause)
+            GROUP BY dest_key;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            var count = 0
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let dk = colText(stmt, 0)
+                if !Self.isExcludedDestinationKey(dk) {
+                    count += 1
+                }
             }
+            return count
         }
-        return count
     }
 
     func queryDestinationsRaw(from startTs: Int, to endTs: Int, locationFilter: LocationFilterSelection) -> [DestinationSummaryRow] {
-        guard let db = activeReadHandle else { return [] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT dest_key, MAX(service_name), MAX(is_proxied), app_process, MAX(bundle_id),
-               COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-               MIN(first_seen_ts), MAX(last_seen_ts)
-        FROM destinations_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        GROUP BY dest_key, app_process;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(startTs))
-        sqlite3_bind_int64(stmt, 2, Int64(endTs))
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT dest_key, MAX(service_name), MAX(is_proxied), app_process, MAX(bundle_id),
+                   COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                   MIN(first_seen_ts), MAX(last_seen_ts)
+            FROM destinations_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+            GROUP BY dest_key, app_process;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
 
-        var map: [String: (svc: String, proxied: Bool, wu: UInt64, wd: UInt64, firstTs: Int, lastTs: Int, apps: [String: DestinationAppSlice])] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let destKey = colText(stmt, 0)
-            if Self.isExcludedDestinationKey(destKey) {
-                continue
+            var map: [String: (svc: String, proxied: Bool, wu: UInt64, wd: UInt64, firstTs: Int, lastTs: Int, apps: [String: DestinationAppSlice])] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let destKey = colText(stmt, 0)
+                if Self.isExcludedDestinationKey(destKey) {
+                    continue
+                }
+                let svc = colText(stmt, 1)
+                let isProxied = sqlite3_column_int(stmt, 2) != 0
+                let appProc = colText(stmt, 3)
+                let bid = colText(stmt, 4)
+                let wu = colU64(stmt, 5)
+                let wd = colU64(stmt, 6)
+                let fTs = Int(sqlite3_column_int64(stmt, 7))
+                let lTs = Int(sqlite3_column_int64(stmt, 8))
+                let disp = AppResolver.shared.displayName(for: appProc, bundleId: bid, path: "")
+
+                var entry = map[destKey] ?? (svc: svc, proxied: isProxied, wu: 0, wd: 0, firstTs: fTs, lastTs: lTs, apps: [:])
+                if entry.svc.isEmpty && !svc.isEmpty { entry.svc = svc }
+                if isProxied { entry.proxied = true }
+                entry.wu &+= wu
+                entry.wd &+= wd
+                if fTs > 0 { entry.firstTs = entry.firstTs == 0 ? fTs : min(entry.firstTs, fTs) }
+                entry.lastTs = max(entry.lastTs, lTs)
+
+                if var appEntry = entry.apps[disp] {
+                    appEntry.wanUp &+= wu
+                    appEntry.wanDown &+= wd
+                    entry.apps[disp] = appEntry
+                } else {
+                    entry.apps[disp] = DestinationAppSlice(
+                        process: appProc,
+                        displayName: disp,
+                        bundleId: bid,
+                        wanUp: wu,
+                        wanDown: wd
+                    )
+                }
+                map[destKey] = entry
             }
-            let svc = colText(stmt, 1)
-            let isProxied = sqlite3_column_int(stmt, 2) != 0
-            let appProc = colText(stmt, 3)
-            let bid = colText(stmt, 4)
-            let wu = colU64(stmt, 5)
-            let wd = colU64(stmt, 6)
-            let fTs = Int(sqlite3_column_int64(stmt, 7))
-            let lTs = Int(sqlite3_column_int64(stmt, 8))
-            let disp = AppResolver.shared.displayName(for: appProc, bundleId: bid, path: "")
 
-            var entry = map[destKey] ?? (svc: svc, proxied: isProxied, wu: 0, wd: 0, firstTs: fTs, lastTs: lTs, apps: [:])
-            if entry.svc.isEmpty && !svc.isEmpty { entry.svc = svc }
-            if isProxied { entry.proxied = true }
-            entry.wu &+= wu
-            entry.wd &+= wd
-            if fTs > 0 { entry.firstTs = entry.firstTs == 0 ? fTs : min(entry.firstTs, fTs) }
-            entry.lastTs = max(entry.lastTs, lTs)
-
-            if var appEntry = entry.apps[disp] {
-                appEntry.wanUp &+= wu
-                appEntry.wanDown &+= wd
-                entry.apps[disp] = appEntry
-            } else {
-                entry.apps[disp] = DestinationAppSlice(
-                    process: appProc,
-                    displayName: disp,
-                    bundleId: bid,
-                    wanUp: wu,
-                    wanDown: wd
+            return map.map { destKey, v in
+                DestinationSummaryRow(
+                    destKey: destKey,
+                    serviceName: v.svc,
+                    isProxiedNode: v.proxied,
+                    wanUp: v.wu,
+                    wanDown: v.wd,
+                    firstSeenTs: v.firstTs,
+                    lastSeenTs: v.lastTs,
+                    apps: v.apps.values.sorted { ($0.wanUp &+ $0.wanDown) > ($1.wanUp &+ $1.wanDown) }
                 )
             }
-            map[destKey] = entry
+            .filter { $0.wanUp > 0 || $0.wanDown > 0 }
+            .sorted { $0.wanUp != $1.wanUp ? ($0.wanUp > $1.wanUp) : ($0.wanDown > $1.wanDown) }
         }
-
-        return map.map { destKey, v in
-            DestinationSummaryRow(
-                destKey: destKey,
-                serviceName: v.svc,
-                isProxiedNode: v.proxied,
-                wanUp: v.wu,
-                wanDown: v.wd,
-                firstSeenTs: v.firstTs,
-                lastSeenTs: v.lastTs,
-                apps: v.apps.values.sorted { ($0.wanUp &+ $0.wanDown) > ($1.wanUp &+ $1.wanDown) }
-            )
-        }
-        .filter { $0.wanUp > 0 || $0.wanDown > 0 }
-        .sorted { $0.wanUp != $1.wanUp ? ($0.wanUp > $1.wanUp) : ($0.wanDown > $1.wanDown) }
     }
 
     func queryAllTotalsHoursForExport(locationFilter: LocationFilterSelection = .allLocations) -> [(hourTs: Int, bucket: TrafficBucket)] {
-        guard let db = activeReadHandle else { return [] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT hour_ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-               COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
-               COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
-               COALESCE(SUM(idle_wan_up),0)
-        FROM totals_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        GROUP BY hour_ts
-        ORDER BY hour_ts ASC;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, 0)
-        sqlite3_bind_int64(stmt, 2, Int64.max / 2)
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        var list: [(Int, TrafficBucket)] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            list.append((
-                Int(sqlite3_column_int64(stmt, 0)),
-                TrafficBucket(
-                    wanUp: colU64(stmt, 1),
-                    wanDown: colU64(stmt, 2),
-                    lanUp: colU64(stmt, 3),
-                    lanDown: colU64(stmt, 4),
-                    totalUp: colU64(stmt, 5),
-                    totalDown: colU64(stmt, 6),
-                    idleWanUp: colU64(stmt, 7)
-                )
-            ))
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT hour_ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                   COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                   COALESCE(SUM(total_up),0), COALESCE(SUM(total_down),0),
+                   COALESCE(SUM(idle_wan_up),0), COALESCE(SUM(idle_wan_down),0)
+            FROM totals_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+            GROUP BY hour_ts
+            ORDER BY hour_ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, 0)
+            sqlite3_bind_int64(stmt, 2, Int64.max / 2)
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            var list: [(Int, TrafficBucket)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                list.append((
+                    Int(sqlite3_column_int64(stmt, 0)),
+                    TrafficBucket(
+                        wanUp: colU64(stmt, 1),
+                        wanDown: colU64(stmt, 2),
+                        lanUp: colU64(stmt, 3),
+                        lanDown: colU64(stmt, 4),
+                        totalUp: colU64(stmt, 5),
+                        totalDown: colU64(stmt, 6),
+                        idleWanUp: colU64(stmt, 7),
+                        idleWanDown: colU64(stmt, 8)
+                    )
+                ))
+            }
+            return list
         }
-        return list
+    }
+
+    func queryAllTotalsByLocationAndHourForExport() -> [(locationId: String, hourTs: Int, bucket: TrafficBucket)] {
+        withReadConnection([]) { db in
+            let sql = """
+            SELECT location_id, hour_ts, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up, idle_wan_down
+            FROM totals_hour
+            ORDER BY location_id ASC, hour_ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var list: [(String, Int, TrafficBucket)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                list.append((
+                    colText(stmt, 0),
+                    Int(sqlite3_column_int64(stmt, 1)),
+                    TrafficBucket(
+                        wanUp: colU64(stmt, 2),
+                        wanDown: colU64(stmt, 3),
+                        lanUp: colU64(stmt, 4),
+                        lanDown: colU64(stmt, 5),
+                        totalUp: colU64(stmt, 6),
+                        totalDown: colU64(stmt, 7),
+                        idleWanUp: colU64(stmt, 8),
+                        idleWanDown: colU64(stmt, 9)
+                    )
+                ))
+            }
+            return list
+        }
     }
 
     func queryAllUsageHoursForExport(locationFilter: LocationFilterSelection = .allLocations) -> [(hourTs: Int, row: AppUsageRow)] {
-        guard let db = activeReadHandle else { return [] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT hour_ts, process, MAX(bundle_id), MAX(path),
-               COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
-               COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
-               COALESCE(SUM(idle_wan_up),0)
-        FROM usage_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        GROUP BY hour_ts, process
-        ORDER BY hour_ts ASC, SUM(wan_up) DESC;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, 0)
-        sqlite3_bind_int64(stmt, 2, Int64.max / 2)
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        var list: [(Int, AppUsageRow)] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let h = Int(sqlite3_column_int64(stmt, 0))
-            let proc = colText(stmt, 1)
-            let bid = colText(stmt, 2)
-            let path = colText(stmt, 3)
-            let disp = AppResolver.shared.displayName(for: proc, bundleId: bid, path: path)
-            list.append((
-                h,
-                AppUsageRow(
-                    process: proc,
-                    displayName: disp,
-                    bundleId: bid,
-                    path: path,
-                    wanUp: colU64(stmt, 4),
-                    wanDown: colU64(stmt, 5),
-                    lanUp: colU64(stmt, 6),
-                    lanDown: colU64(stmt, 7),
-                    idleWanUp: colU64(stmt, 8)
-                )
-            ))
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let sql = """
+            SELECT hour_ts, process, MAX(bundle_id), MAX(path),
+                   COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0),
+                   COALESCE(SUM(lan_up),0), COALESCE(SUM(lan_down),0),
+                   COALESCE(SUM(idle_wan_up),0)
+            FROM usage_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+            GROUP BY hour_ts, process
+            ORDER BY hour_ts ASC, SUM(wan_up) DESC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, 0)
+            sqlite3_bind_int64(stmt, 2, Int64.max / 2)
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            var list: [(Int, AppUsageRow)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let h = Int(sqlite3_column_int64(stmt, 0))
+                let proc = colText(stmt, 1)
+                let bid = colText(stmt, 2)
+                let path = colText(stmt, 3)
+                let disp = AppResolver.shared.displayName(for: proc, bundleId: bid, path: path)
+                list.append((
+                    h,
+                    AppUsageRow(
+                        process: proc,
+                        displayName: disp,
+                        bundleId: bid,
+                        path: path,
+                        wanUp: colU64(stmt, 4),
+                        wanDown: colU64(stmt, 5),
+                        lanUp: colU64(stmt, 6),
+                        lanDown: colU64(stmt, 7),
+                        idleWanUp: colU64(stmt, 8)
+                    )
+                ))
+            }
+            return list
         }
-        return list
     }
 
     func queryAllProxyAttributionHoursForExport(locationFilter: LocationFilterSelection = .allLocations) -> [(hourTs: Int, row: ProxyAttributionRow)] {
-        guard let db = activeReadHandle else { return [] }
-        let locCond = locationSQLClause(for: locationFilter)
-        let sql = """
-        SELECT hour_ts, proxy_process, app_process, MAX(bundle_id), MAX(path),
-               COALESCE(SUM(est_wan_up),0), COALESCE(SUM(est_wan_down),0), COALESCE(SUM(est_idle_wan_up),0)
-        FROM proxy_attribution_hour
-        WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
-        GROUP BY hour_ts, proxy_process, app_process
-        ORDER BY hour_ts ASC;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, 0)
-        sqlite3_bind_int64(stmt, 2, Int64.max / 2)
-        if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
-        var dispCache: [String: String] = [:]
-        var list: [(Int, ProxyAttributionRow)] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let h = Int(sqlite3_column_int64(stmt, 0))
-            let proxyProc = colText(stmt, 1)
-            let appProc = colText(stmt, 2)
-            let bid = colText(stmt, 3)
-            let path = colText(stmt, 4)
-            let ck = "\(appProc)|\(bid)|\(path)"
-            let disp: String
-            if let cached = dispCache[ck] {
-                disp = cached
-            } else {
-                let r = AppResolver.shared.displayName(for: appProc, bundleId: bid, path: path)
-                dispCache[ck] = r
-                disp = r
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter, columnName: "p.location_id")
+            let sql = """
+            SELECT p.hour_ts, p.location_id, p.proxy_process, p.app_process, p.bundle_id, p.path,
+                   p.est_wan_up, p.est_wan_down, p.est_idle_wan_up,
+                   u.wan_up, u.wan_down
+            FROM proxy_attribution_hour p
+            LEFT JOIN usage_hour u
+              ON u.hour_ts = p.hour_ts AND u.location_id = p.location_id AND u.process = p.proxy_process
+            WHERE p.hour_ts >= ?1 AND p.hour_ts < ?2 AND \(locCond.clause)
+            ORDER BY p.hour_ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, 0)
+            sqlite3_bind_int64(stmt, 2, Int64.max / 2)
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            var rawRows: [RawHourlyProxyRow] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let capUp: UInt64? = sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : colU64(stmt, 9)
+                let capDown: UInt64? = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : colU64(stmt, 10)
+                rawRows.append(RawHourlyProxyRow(
+                    hourTs: Int(sqlite3_column_int64(stmt, 0)),
+                    locId: colText(stmt, 1),
+                    proxyProc: colText(stmt, 2),
+                    appProc: colText(stmt, 3),
+                    bid: colText(stmt, 4),
+                    path: colText(stmt, 5),
+                    estUp: colU64(stmt, 6),
+                    estDown: colU64(stmt, 7),
+                    estIdleUp: colU64(stmt, 8),
+                    parentCapUp: capUp,
+                    parentCapDown: capDown
+                ))
             }
-            list.append((
-                h,
-                ProxyAttributionRow(
-                    proxyProcess: proxyProc,
-                    appProcess: appProc,
-                    displayName: disp,
-                    bundleId: bid,
-                    path: path,
-                    estWanUp: colU64(stmt, 5),
-                    estWanDown: colU64(stmt, 6),
-                    estIdleWanUp: colU64(stmt, 7)
-                )
-            ))
+            return clampRawHourlyProxyRows(rawRows)
         }
-        return list
     }
 
     // MARK: - Low-level SQLite Upsert Helpers (Cached Prepared Statements)
@@ -2429,8 +3178,8 @@ final class Database: @unchecked Sendable {
     @discardableResult
     private func upsertSampleMinuteRaw(ts: Int, locationId: String, bucket: TrafficBucket) -> Bool {
         let sql = """
-        INSERT INTO samples_minute (ts, location_id, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        INSERT INTO samples_minute (ts, location_id, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up, idle_wan_down)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
         ON CONFLICT(ts, location_id) DO UPDATE SET
             wan_up = wan_up + excluded.wan_up,
             wan_down = wan_down + excluded.wan_down,
@@ -2438,7 +3187,8 @@ final class Database: @unchecked Sendable {
             lan_down = lan_down + excluded.lan_down,
             total_up = total_up + excluded.total_up,
             total_down = total_down + excluded.total_down,
-            idle_wan_up = idle_wan_up + excluded.idle_wan_up;
+            idle_wan_up = idle_wan_up + excluded.idle_wan_up,
+            idle_wan_down = idle_wan_down + excluded.idle_wan_down;
         """
         guard let stmt = prepareOrReset(&stmtUpsertMinute, sql: sql) else { return false }
         sqlite3_bind_int64(stmt, 1, Int64(ts))
@@ -2450,14 +3200,15 @@ final class Database: @unchecked Sendable {
         bindU64(stmt, 7, bucket.totalUp)
         bindU64(stmt, 8, bucket.totalDown)
         bindU64(stmt, 9, bucket.idleWanUp)
+        bindU64(stmt, 10, bucket.idleWanDown)
         return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     @discardableResult
     private func upsertTotalsHourRaw(hourTs: Int, locationId: String, bucket: TrafficBucket) -> Bool {
         let sql = """
-        INSERT INTO totals_hour (hour_ts, location_id, total_up, total_down, lan_up, lan_down, wan_up, wan_down, idle_wan_up)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        INSERT INTO totals_hour (hour_ts, location_id, total_up, total_down, lan_up, lan_down, wan_up, wan_down, idle_wan_up, idle_wan_down)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
         ON CONFLICT(hour_ts, location_id) DO UPDATE SET
             total_up = total_up + excluded.total_up,
             total_down = total_down + excluded.total_down,
@@ -2465,7 +3216,8 @@ final class Database: @unchecked Sendable {
             lan_down = lan_down + excluded.lan_down,
             wan_up = wan_up + excluded.wan_up,
             wan_down = wan_down + excluded.wan_down,
-            idle_wan_up = idle_wan_up + excluded.idle_wan_up;
+            idle_wan_up = idle_wan_up + excluded.idle_wan_up,
+            idle_wan_down = idle_wan_down + excluded.idle_wan_down;
         """
         guard let stmt = prepareOrReset(&stmtUpsertTotalsHour, sql: sql) else { return false }
         sqlite3_bind_int64(stmt, 1, Int64(hourTs))
@@ -2477,6 +3229,7 @@ final class Database: @unchecked Sendable {
         bindU64(stmt, 7, bucket.wanUp)
         bindU64(stmt, 8, bucket.wanDown)
         bindU64(stmt, 9, bucket.idleWanUp)
+        bindU64(stmt, 10, bucket.idleWanDown)
         return sqlite3_step(stmt) == SQLITE_DONE
     }
 
@@ -2566,16 +3319,17 @@ final class Database: @unchecked Sendable {
     }
 
     private func getMetaRaw(_ key: String) -> String? {
-        guard let db = activeReadHandle else { return nil }
-        let sql = "SELECT value FROM meta WHERE key = ?1;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, key)
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return colText(stmt, 0)
+        withReadConnection(nil) { db in
+            let sql = "SELECT value FROM meta WHERE key = ?1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, key)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                return colText(stmt, 0)
+            }
+            return nil
         }
-        return nil
     }
 
     private func setMetaRaw(_ key: String, _ value: String) {
@@ -2591,6 +3345,18 @@ final class Database: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, key)
         bindText(stmt, 2, value)
+        return sqlite3_step(stmt) == SQLITE_DONE
+    }
+
+    @discardableResult
+    private func execParameterizedRaw(_ sql: String, params: [String]) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        for (i, p) in params.enumerated() {
+            bindText(stmt, Int32(i + 1), p)
+        }
         return sqlite3_step(stmt) == SQLITE_DONE
     }
 

@@ -11,10 +11,15 @@ enum LoginItemManager {
     }
 
     static var isEnabled: Bool {
-        if SMAppService.mainApp.status == .enabled {
+        let status = SMAppService.mainApp.status
+        if status == .enabled || status == .requiresApproval {
             return true
         }
         return FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
+
+    static var requiresSystemApproval: Bool {
+        SMAppService.mainApp.status == .requiresApproval
     }
 
     @discardableResult
@@ -22,17 +27,25 @@ enum LoginItemManager {
         if enabled {
             do {
                 try SMAppService.mainApp.register()
-                if SMAppService.mainApp.status == .enabled {
+                let st = SMAppService.mainApp.status
+                if st == .enabled || st == .requiresApproval {
+                    // SMAppService 已生效或等待系统设置批准时，移除旧 LaunchAgent plist 避免批准后产生双重自启
                     try? FileManager.default.removeItem(at: launchAgentURL)
                     return true
                 }
             } catch {
-                // ad-hoc 签名或非 /Applications 路径下回退到 LaunchAgent plist
+                let st = SMAppService.mainApp.status
+                if st == .enabled || st == .requiresApproval {
+                    try? FileManager.default.removeItem(at: launchAgentURL)
+                    return true
+                }
+                // ad-hoc 签名或非标准目录受限时回退到 LaunchAgent plist
             }
             return installLaunchAgentPlist()
         } else {
             var ok = true
-            if SMAppService.mainApp.status == .enabled {
+            let st = SMAppService.mainApp.status
+            if st == .enabled || st == .requiresApproval {
                 do {
                     try SMAppService.mainApp.unregister()
                 } catch {
@@ -51,19 +64,34 @@ enum LoginItemManager {
     }
 
     private static func installLaunchAgentPlist() -> Bool {
+        let bundleURL = Bundle.main.bundleURL.standardizedFileURL
+        let bundlePath = bundleURL.path
+        let isSafeBundleLocation = !bundlePath.hasPrefix("/tmp/")
+            && !bundlePath.hasPrefix("/private/tmp/")
+            && !bundlePath.contains("/build/")
         let preferredInstalledExe = "/Applications/NetMeter.app/Contents/MacOS/NetMeter"
+
         let exe: String
-        if FileManager.default.isExecutableFile(atPath: preferredInstalledExe) {
+        if bundleURL.pathExtension == "app",
+           isSafeBundleLocation,
+           let curExe = Bundle.main.executablePath,
+           FileManager.default.isExecutableFile(atPath: curExe) {
+            exe = curExe
+        } else if FileManager.default.isExecutableFile(atPath: preferredInstalledExe) {
             exe = preferredInstalledExe
-        } else if let curExe = Bundle.main.executablePath, !curExe.hasPrefix("/tmp/") && !curExe.hasPrefix("/private/tmp/") {
+        } else if let curExe = Bundle.main.executablePath,
+                  !curExe.hasPrefix("/tmp/"),
+                  !curExe.hasPrefix("/private/tmp/"),
+                  !curExe.contains("/build/"),
+                  FileManager.default.isExecutableFile(atPath: curExe) {
             exe = curExe
         } else {
             return false
         }
-        // 仅在用户登录时启动一次，不设置 KeepAlive 强制拉起以免干扰用户主动强退或升级
+        // 仅在用户登录时后台静默启动一次（传入 --launched-at-login 防止冷启动抢占焦点），不设置 KeepAlive 强制拉起
         let plist: [String: Any] = [
             "Label": agentLabel,
-            "ProgramArguments": [exe],
+            "ProgramArguments": [exe, "--launched-at-login"],
             "RunAtLoad": true,
             "ProcessType": "Interactive",
         ]

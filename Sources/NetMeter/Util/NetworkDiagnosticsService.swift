@@ -49,10 +49,14 @@ struct WiFiRadioDetail: Equatable, Sendable {
 struct ActiveTunnelInfo: Identifiable, Equatable, Sendable {
     var id: String { bsdName }
     var bsdName: String                // 如 "utun4" / "utun1024"
-    var displayName: String            // 如 "Tailscale" / "TUN 代理隧道"
+    var displayName: String            // 如 "Tailscale" / "TUN 代理"
     var ipv4: String = ""
     var ipv6: String = ""
     var mtu: Int = 0
+
+    var isProxyTunnel: Bool {
+        !LANClassifier.isOverlayOrCGNAT(ipv4, isV6: false) && !LANClassifier.isOverlayOrCGNAT(ipv6, isV6: true)
+    }
 }
 
 struct NetworkInterfaceDetail: Equatable, Sendable {
@@ -92,7 +96,7 @@ struct SegmentedLinkHealth: Equatable, Sendable {
 struct LocalInterfaceAddress: Identifiable, Equatable, Sendable {
     var id: String { "\(bsdName)|\(address)" }
     let bsdName: String             // 如 "en0", "en1"
-    let interfaceLabel: String      // 如 "有线 en0", "Wi‑Fi en1"
+    var interfaceLabel: String      // 如 "有线 en0", "Wi‑Fi en1"
     let address: String             // 完整 IPv4 或 IPv6
     let isIPv6: Bool
     let kindBadge: String           // 如 "内网 IPv4", "电信公网 IPv6", "内网 IPv6"
@@ -113,6 +117,22 @@ private actor GeoIPMemoryCache {
             cache.removeAll(keepingCapacity: true)
         }
         cache[ip] = badge
+    }
+}
+
+actor BoundDirectProfileCache {
+    static let shared = BoundDirectProfileCache()
+    private var cache: [String: ExitIPProfile] = [:]
+
+    func get(_ ip: String) -> ExitIPProfile? {
+        cache[ip.lowercased()]
+    }
+
+    func set(_ ip: String, profile: ExitIPProfile) {
+        if cache.count >= 256 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[ip.lowercased()] = profile
     }
 }
 
@@ -254,12 +274,12 @@ final class NetworkDiagnosticsService: ObservableObject {
             }.value
             applyHardwareSnapshot(snap)
         }
-        if !directPublicIP.contains(".") && !isRefreshingIPs {
+        if !directPublicIP.contains(".") && directPublicIPv6.isEmpty && !isRefreshingIPs {
             refreshNetworkAndIPs(force: false)
         }
         // 等待正在进行的公网 IP 探测收敛（上限 4.2 秒，不阻塞后续超时降级）
         for _ in 0..<28 {
-            if !isRefreshingIPs && (directPublicIP.contains(".") || directPublicIP == "获取失败") {
+            if !isRefreshingIPs && (directPublicIP.contains(".") || !directPublicIPv6.isEmpty || directPublicIP == "获取失败") {
                 break
             }
             try? await Task.sleep(nanoseconds: 150_000_000)
@@ -516,11 +536,16 @@ final class NetworkDiagnosticsService: ObservableObject {
                 guard let bsd = SCNetworkInterfaceGetBSDName(iface) as String?, bsd.hasPrefix("en"),
                       let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else { continue }
                 let disp = (SCNetworkInterfaceGetLocalizedDisplayName(iface) as String?) ?? bsd
+                let normDisp = disp.replacingOccurrences(of: "\u{2011}", with: "-")
                 portNameByBSD[bsd] = disp
                 if let mac = SCNetworkInterfaceGetHardwareAddressString(iface) as String?, !mac.isEmpty {
                     scMACByBSD[bsd] = mac.uppercased()
                 }
-                if type == (kSCNetworkInterfaceTypeIEEE80211 as String) || disp.localizedCaseInsensitiveContains("Wi-Fi") {
+                if type == (kSCNetworkInterfaceTypeIEEE80211 as String)
+                    || normDisp.localizedCaseInsensitiveContains("wi-fi")
+                    || normDisp.localizedCaseInsensitiveContains("wifi")
+                    || normDisp.localizedCaseInsensitiveContains("airport")
+                    || normDisp.contains("无线") {
                     wifiBSDSet.insert(bsd)
                 } else {
                     ethBSDList.append((bsd, disp))
@@ -529,7 +554,11 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
 
         // 若某块 en* 是 CoreWLAN 接口但未在上面命中，补充标记为 Wi‑Fi
-        for candidate in ["en0", "en1"] where CWWiFiClient.shared().interface(withName: candidate) != nil {
+        var cwCandidates = Set(["en0", "en1"])
+        if let cwNames = CWWiFiClient.shared().interfaceNames() {
+            cwCandidates.formUnion(cwNames)
+        }
+        for candidate in cwCandidates.sorted() where CWWiFiClient.shared().interface(withName: candidate) != nil {
             wifiBSDSet.insert(candidate)
             if portNameByBSD[candidate] == nil {
                 portNameByBSD[candidate] = "Wi‑Fi"
@@ -538,6 +567,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
 
         var ipv4ByBSD: [String: String] = [:]
+        var globalIPv6ByBSD: [String: String] = [:]
         var netmaskByBSD: [String: String] = [:]
         var baudByBSD: [String: UInt64] = [:]
         var mtuByBSD: [String: Int] = [:]
@@ -610,10 +640,13 @@ final class NetworkDiagnosticsService: ObservableObject {
                                 }
                             } else if fam == AF_INET6 {
                                 if lower != "::1" && !lower.hasPrefix("fe80:") {
+                                    let v6Meta = classifyIPv6Address(lower)
+                                    if v6Meta.isPublic && !LANClassifier.isFakeIP(lower, isV6: true) && globalIPv6ByBSD[name] == nil {
+                                        globalIPv6ByBSD[name] = lower
+                                    }
                                     let dedup = "\(name)|\(lower)"
                                     if !seenKey.contains(dedup) {
                                         seenKey.insert(dedup)
-                                        let v6Meta = classifyIPv6Address(lower)
                                         collected.append(LocalInterfaceAddress(
                                             bsdName: name,
                                             interfaceLabel: ifaceLabel,
@@ -661,6 +694,38 @@ final class NetworkDiagnosticsService: ObservableObject {
             }
         }
 
+        // 兜底归类：若 getifaddrs 发现持有有效 IPv4/IPv6 的活跃 en* / pdp_ip* 网卡未被 SCNetworkInterfaceCopyAll 返回（如受限环境、热插拔扩展坞、雷雳网卡），确保 100% 归入 Wi‑Fi 或有线网卡，绝不同时报告「Wi‑Fi 未连接 + 无有线网卡」
+        let activePhysicalBSDs = Set(ipv4ByBSD.keys).union(globalIPv6ByBSD.keys)
+            .filter { $0.hasPrefix("en") || $0.hasPrefix("pdp_ip") }
+            .sorted()
+        for bsd in activePhysicalBSDs {
+            if !wifiBSDSet.contains(bsd) && !ethBSDList.contains(where: { $0.bsd == bsd }) {
+                if NetworkInfoReader.isWiFiInterface(bsd, hwPorts: portNameByBSD)
+                    || (bsd == "en0" && ipv4ByBSD[bsd]?.hasPrefix("172.20.10.") == true) {
+                    wifiBSDSet.insert(bsd)
+                    if portNameByBSD[bsd] == nil {
+                        portNameByBSD[bsd] = "Wi‑Fi"
+                    }
+                } else {
+                    let fallbackPortName = bsd.hasPrefix("pdp_ip")
+                        ? "蜂窝移动网络"
+                        : (portNameByBSD[bsd] ?? "以太网 (\(bsd))")
+                    ethBSDList.append((bsd, fallbackPortName))
+                }
+            }
+        }
+
+        for idx in collected.indices {
+            let b = collected[idx].bsdName
+            if wifiBSDSet.contains(b) {
+                collected[idx].interfaceLabel = "Wi‑Fi \(b)"
+            } else if b.hasPrefix("pdp_ip") {
+                collected[idx].interfaceLabel = "蜂窝 \(b)"
+            } else {
+                collected[idx].interfaceLabel = "有线 \(b)"
+            }
+        }
+
         // 排序：IPv4 优先 -> 公网 IPv6 次之 -> 内网 ULA 最后；同级按 en0 优先
         collected.sort { a, b in
             func rank(_ x: LocalInterfaceAddress) -> Int {
@@ -676,10 +741,11 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
 
         let (serviceConfigs, globalDNS) = readServiceRoutingAndDNSSync()
+        let hasActiveIP: (String) -> Bool = { ipv4ByBSD[$0] != nil || globalIPv6ByBSD[$0] != nil }
 
         // 1. Wi-Fi 状态与完整射频详情
         let sortedWifiBSDs = Array(wifiBSDSet).sorted()
-        let selectedWifiBSD = sortedWifiBSDs.first(where: { ipv4ByBSD[$0] != nil }) ?? sortedWifiBSDs.first ?? "en0"
+        let selectedWifiBSD = sortedWifiBSDs.first(where: { hasActiveIP($0) }) ?? sortedWifiBSDs.first ?? "en0"
         var wifiDetail = NetworkInterfaceDetail(
             kind: .wifi,
             bsdName: selectedWifiBSD,
@@ -691,11 +757,11 @@ final class NetworkDiagnosticsService: ObservableObject {
         if sortedWifiBSDs.contains(selectedWifiBSD) || CWWiFiClient.shared().interface(withName: selectedWifiBSD) != nil {
             status.wifiInterface = selectedWifiBSD
             let cw = CWWiFiClient.shared().interface(withName: selectedWifiBSD)
-            let powerOn = cw?.powerOn() ?? false
+            let powerOn = cw?.powerOn() ?? hasActiveIP(selectedWifiBSD)
             let rssi = cw?.rssiValue() ?? 0
             let noise = cw?.noiseMeasurement() ?? 0
             let tx = cw?.transmitRate() ?? 0
-            let isConn = ipv4ByBSD[selectedWifiBSD] != nil || (powerOn && rssi != 0)
+            let isConn = hasActiveIP(selectedWifiBSD) || (powerOn && rssi != 0)
 
             var radio = WiFiRadioDetail(powerOn: powerOn)
             if let ssid = cw?.ssid(), !ssid.isEmpty {
@@ -763,7 +829,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
 
         // 2. 以太网状态与完整链路详情
-        let selectedEth = ethBSDList.first(where: { ipv4ByBSD[$0.bsd] != nil }) ?? ethBSDList.first
+        let selectedEth = ethBSDList.first(where: { hasActiveIP($0.bsd) }) ?? ethBSDList.first
         let ethBSD = selectedEth?.bsd ?? ""
         let ethRateStr = ethBSD.isEmpty ? "" : formatLinkBaudrate(baudByBSD[ethBSD] ?? 0)
         var ethernetDetail = NetworkInterfaceDetail(
@@ -772,11 +838,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             hardwarePortName: selectedEth?.name ?? "以太网",
             macAddress: ethBSD.isEmpty ? "" : (liveMACByBSD[ethBSD] ?? scMACByBSD[ethBSD] ?? ""),
             mtu: ethBSD.isEmpty ? 0 : (mtuByBSD[ethBSD] ?? 0),
-            isConnected: !ethBSD.isEmpty && ipv4ByBSD[ethBSD] != nil,
+            isConnected: !ethBSD.isEmpty && hasActiveIP(ethBSD),
             linkSpeedText: ethRateStr
         )
 
-        if let activeEth = selectedEth, ipv4ByBSD[activeEth.bsd] != nil {
+        if let activeEth = selectedEth, hasActiveIP(activeEth.bsd) {
             status.ethernetConnected = true
             status.ethernetInterface = activeEth.bsd
             status.ethernetSummary = ethRateStr.isEmpty ? "\(activeEth.bsd) · 已连接" : "\(activeEth.bsd) · 已连接 · \(ethRateStr)"
@@ -913,10 +979,14 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     private nonisolated static func classifyTunnelDisplayName(ipv4: String, ipv6: String) -> String {
-        if ipv4.hasPrefix("100.") || ipv6.hasPrefix("fd7a:115c:") {
+        if (!ipv4.isEmpty && LANClassifier.isOverlayOrCGNAT(ipv4, isV6: false))
+            || (!ipv6.isEmpty && LANClassifier.isOverlayOrCGNAT(ipv6, isV6: true)) {
             return "Tailscale"
         }
-        if ipv4.hasPrefix("198.18.") || ipv4.hasPrefix("198.19.") || ipv4.hasPrefix("172.19.") || ipv6.hasPrefix("fdfe:dcba:") {
+        if LANClassifier.isFakeIP(ipv4, isV6: false)
+            || ipv4.hasPrefix("198.19.")
+            || ipv4.hasPrefix("172.19.")
+            || LANClassifier.isFakeIP(ipv6, isV6: true) {
             return "TUN 代理"
         }
         return "VPN 隧道"
@@ -990,7 +1060,19 @@ final class NetworkDiagnosticsService: ObservableObject {
                     var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
                         let ip = String(cString: hostname)
-                        if !ip.hasPrefix("169.254.") && !ip.hasPrefix("100.64.") {
+                        if !ip.hasPrefix("169.254.")
+                            && !ip.hasPrefix("127.")
+                            && !LANClassifier.isOverlayOrCGNAT(ip, isV6: false) {
+                            return true
+                        }
+                    }
+                } else if fam == AF_INET6 {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let raw = String(cString: hostname)
+                        let clean = String(raw.split(separator: "%", maxSplits: 1).first ?? Substring(raw)).lowercased()
+                        if LANClassifier.isFakeIP(clean, isV6: true)
+                            && !LANClassifier.isOverlayOrCGNAT(clean, isV6: true) {
                             return true
                         }
                     }
@@ -1043,18 +1125,36 @@ final class NetworkDiagnosticsService: ObservableObject {
         fallbackInterfaceV6: String = ""
     ) async -> String {
         if ipv6 {
-            for u in ["https://6.ipw.cn", "https://api6.ipify.org"] {
-                if let ip = runCurlForPlainIP(args: [
-                    "-s", "--interface", interfaceBSD, "--noproxy", "*",
-                    "--max-time", "4", "-6", u
-                ], expectIPv6: true) {
-                    return ip
+            let v6Candidates: [DirectEchoCandidate] = [
+                DirectEchoCandidate(host: "6.ipw.cn", port: 443, url: "https://6.ipw.cn"),
+                DirectEchoCandidate(host: "api6.ipify.org", port: 443, url: "https://api6.ipify.org"),
+            ]
+            for c in v6Candidates {
+                if let realAAAA = resolveViaBoundUDPDNS(domain: c.host, interfaceBSD: interfaceBSD, qtype: 28) {
+                    if let ip6 = runCurlForPlainIP(args: [
+                        "-s", "--interface", interfaceBSD, "--noproxy", "*",
+                        "--resolve", "\(c.host):\(c.port):[\(realAAAA)]",
+                        "--max-time", "4", "-6", c.url
+                    ], expectIPv6: true) {
+                        return ip6
+                    }
+                }
+            }
+            // 若局域网拦截外部 UDP 53，仅在系统解析未返回 Fake-IPv6 (fdfe:dcba::/32 等) 时使用显式 --resolve 兜底
+            for c in v6Candidates {
+                if let sysAAAA = resolveNonFakeSystemIP(host: c.host, ipv6: true),
+                   let ip6 = runCurlForPlainIP(args: [
+                       "-s", "--interface", interfaceBSD, "--noproxy", "*",
+                       "--resolve", "\(c.host):\(c.port):[\(sysAAAA)]",
+                       "--max-time", "3.5", "-6", c.url
+                   ], expectIPv6: true) {
+                    return ip6
                 }
             }
             return fallbackInterfaceV6
         }
 
-        // IPv4：全量使用毫秒级响应的 HTTPS 加密回显（移除已下线超时的 https://4.ipw.cn，避免拖慢直连基线导致 WebRTC 漏报）
+        // IPv4：全量使用毫秒级响应的 HTTPS 加密回显，并直接从物理网卡响应报文提取运营商/省份画像写入本地缓存（杜绝二次经代理解析泄露真实宽带 IP）
         let candidates: [DirectEchoCandidate] = [
             DirectEchoCandidate(host: "api.bilibili.com", port: 443, url: "https://api.bilibili.com/x/web-interface/zone"),
             DirectEchoCandidate(host: "myip.ipip.net", port: 443, url: "https://myip.ipip.net"),
@@ -1067,7 +1167,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         for c in candidates {
             let realA: String? = {
                 if let hit = resolvedHostCache[c.host] { return hit }
-                if let queried = resolveIPv4ViaBoundUDPDNS(domain: c.host, interfaceBSD: interfaceBSD) {
+                if let queried = resolveViaBoundUDPDNS(domain: c.host, interfaceBSD: interfaceBSD, qtype: 1) {
                     resolvedHostCache[c.host] = queried
                     return queried
                 }
@@ -1075,22 +1175,26 @@ final class NetworkDiagnosticsService: ObservableObject {
             }()
 
             if let realA {
-                if let ip = runCurlForPlainIP(args: [
-                    "-s", "--interface", interfaceBSD, "--noproxy", "*",
-                    "--resolve", "\(c.host):\(c.port):\(realA)",
-                    "--max-time", "4", "-4", c.url
-                ], expectIPv6: false, allowExtractFromText: true) {
+                if let ip = await runBoundDirectEchoAndCacheGeo(
+                    candidate: c,
+                    resolvedIP: realA,
+                    interfaceBSD: interfaceBSD,
+                    maxTime: "4"
+                ) {
                     return ip
                 }
             }
         }
 
-        // 兜底：若局域网防火墙拦截外部 UDP 53（此时通常未开 Fake-IP），尝试直接绑定物理网卡请求
+        // 兜底：若局域网防火墙拦截外部 UDP 53，必须先校验系统 DNS 返回值绝非 Fake-IP (198.18.0.0/15)，严禁向物理网卡 en0 发送目的为 198.18.* 的 SYN 包
         for c in candidates {
-            if let ip = runCurlForPlainIP(args: [
-                "-s", "--interface", interfaceBSD, "--noproxy", "*",
-                "--max-time", "3.5", "-4", c.url
-            ], expectIPv6: false, allowExtractFromText: true) {
+            if let safeSysA = resolveNonFakeSystemIP(host: c.host, ipv6: false),
+               let ip = await runBoundDirectEchoAndCacheGeo(
+                   candidate: c,
+                   resolvedIP: safeSysA,
+                   interfaceBSD: interfaceBSD,
+                   maxTime: "3.5"
+               ) {
                 return ip
             }
         }
@@ -1098,16 +1202,197 @@ final class NetworkDiagnosticsService: ObservableObject {
         return "获取失败"
     }
 
-    /// 绑定指定物理网卡 (IP_BOUND_IF) 直接向公共 DNS (223.5.5.5 / 119.29.29.29 / 114.114.114.114) 发送 RFC 1035 A 记录查询，100% 绕过 TUN 与 Fake-IP
+    private nonisolated static func runBoundDirectEchoAndCacheGeo(
+        candidate: DirectEchoCandidate,
+        resolvedIP: String,
+        interfaceBSD: String,
+        maxTime: String
+    ) async -> String? {
+        let args = [
+            "-s", "--interface", interfaceBSD, "--noproxy", "*",
+            "--resolve", "\(candidate.host):\(candidate.port):\(resolvedIP)",
+            "--max-time", maxTime, "-4", candidate.url
+        ]
+        guard let out = SafeProcessRunner.run(executable: "/usr/bin/curl", arguments: args, timeout: 5.5),
+              !out.timedOut, out.status == 0, !out.stdout.isEmpty else {
+            return nil
+        }
+
+        if candidate.host == "api.bilibili.com",
+           let json = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any],
+           let d = json["data"] as? [String: Any],
+           let addr = d["addr"] as? String,
+           isValidIPLiteral(addr, expectIPv6: false),
+           !LANClassifier.isFakeIP(addr, isV6: false) {
+            let country = (d["country"] as? String) ?? "中国"
+            let prov = (d["province"] as? String) ?? ""
+            let city = (d["city"] as? String) ?? ""
+            let isp = (d["isp"] as? String) ?? ""
+            let cc = (country.contains("中国") || country.uppercased() == "CN") ? "CN" : ""
+            if !cc.isEmpty || !isp.isEmpty {
+                let badge = buildConciseGeoBadge(countryCode: cc.isEmpty ? "CN" : cc, country: country, region: prov, isp: isp)
+                await GeoIPMemoryCache.shared.set(addr.lowercased(), badge: badge)
+                let prof = ExitIPProfile(
+                    ip: addr,
+                    country: country,
+                    countryCode: cc.isEmpty ? "CN" : cc,
+                    region: prov,
+                    city: city,
+                    isp: isp,
+                    org: isp,
+                    asn: "",
+                    timezone: "Asia/Shanghai",
+                    isMobile: isp.contains("移动") || isp.localizedCaseInsensitiveContains("mobile"),
+                    isProxyFlagged: false,
+                    isHostingDatacenter: false
+                )
+                await BoundDirectProfileCache.shared.set(addr, profile: prof)
+            }
+            return addr
+        }
+
+        if candidate.host == "whois.pconline.com.cn" {
+            let gbkEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+            let str = String(data: out.stdout, encoding: String.Encoding(rawValue: gbkEnc))
+                ?? String(decoding: out.stdout, as: UTF8.self)
+            if let sIdx = str.firstIndex(of: "{"),
+               let eIdx = str.lastIndex(of: "}"),
+               let subData = String(str[sIdx...eIdx]).data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: subData) as? [String: Any],
+               let ip = json["ip"] as? String,
+               isValidIPLiteral(ip, expectIPv6: false),
+               !LANClassifier.isFakeIP(ip, isV6: false) {
+                let pro = ((json["pro"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let city = ((json["city"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let addrDesc = ((json["addr"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let badge = buildConciseGeoBadge(countryCode: "CN", country: "中国", region: pro, isp: addrDesc)
+                await GeoIPMemoryCache.shared.set(ip.lowercased(), badge: badge)
+                let prof = ExitIPProfile(
+                    ip: ip,
+                    country: "中国",
+                    countryCode: "CN",
+                    region: pro,
+                    city: city,
+                    isp: addrDesc,
+                    org: addrDesc,
+                    asn: "",
+                    timezone: "Asia/Shanghai",
+                    isMobile: addrDesc.contains("移动"),
+                    isProxyFlagged: false,
+                    isHostingDatacenter: false
+                )
+                await BoundDirectProfileCache.shared.set(ip, profile: prof)
+                return ip
+            }
+        }
+
+        let rawText = String(decoding: out.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.host == "myip.ipip.net", let extracted = extractFirstIPv4(from: rawText) {
+            if rawText.contains("中国") {
+                let badge = buildConciseGeoBadge(countryCode: "CN", country: "中国", region: "", isp: rawText)
+                await GeoIPMemoryCache.shared.set(extracted.lowercased(), badge: badge)
+                let prof = ExitIPProfile(
+                    ip: extracted,
+                    country: "中国",
+                    countryCode: "CN",
+                    region: "",
+                    city: "",
+                    isp: badge.shortLabel,
+                    org: badge.shortLabel,
+                    asn: "",
+                    timezone: "Asia/Shanghai",
+                    isMobile: rawText.contains("移动"),
+                    isProxyFlagged: false,
+                    isHostingDatacenter: false
+                )
+                await BoundDirectProfileCache.shared.set(extracted, profile: prof)
+            }
+            return extracted
+        }
+
+        if isValidIPLiteral(rawText, expectIPv6: false), !LANClassifier.isFakeIP(rawText, isV6: false), !rawText.hasPrefix("127.") {
+            return rawText
+        }
+        return extractFirstIPv4(from: rawText)
+    }
+
+    private nonisolated static func resolveNonFakeSystemIP(host: String, ipv6: Bool) -> String? {
+        var hints = addrinfo()
+        hints.ai_family = ipv6 ? AF_INET6 : AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return nil }
+        defer { freeaddrinfo(first) }
+
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let entry = cur {
+            if ipv6, entry.pointee.ai_family == AF_INET6 {
+                var a6 = entry.pointee.ai_addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                if inet_ntop(AF_INET6, &a6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                    let s = String(cString: buf).lowercased()
+                    if !LANClassifier.isFakeIP(s, isV6: true) && !LANClassifier.isPrivateV6(s) {
+                        return s
+                    }
+                }
+            } else if !ipv6, entry.pointee.ai_family == AF_INET {
+                var a4 = entry.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &a4, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let s = String(cString: buf)
+                    if !LANClassifier.isFakeIP(s, isV6: false)
+                        && !s.hasPrefix("198.19.")
+                        && !s.hasPrefix("127.")
+                        && !s.hasPrefix("0.") {
+                        return s
+                    }
+                }
+            }
+            cur = entry.pointee.ai_next
+        }
+        return nil
+    }
+
+    /// 供 VPS 验机与直连体检调用：绑定物理网卡解析真实主机 IP（自动过滤 Fake-IP）
+    nonisolated static func resolveHostViaBoundUDPDNS(_ rawHost: String, interfaceBSD: String, ipv6: Bool = false) -> String? {
+        var cleaned = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: cleaned), let h = url.host, !h.isEmpty {
+            cleaned = h
+        } else if let slashIdx = cleaned.firstIndex(of: "/") {
+            cleaned = String(cleaned[..<slashIdx])
+        }
+        if cleaned.hasPrefix("["), let closeIdx = cleaned.firstIndex(of: "]") {
+            cleaned = String(cleaned[cleaned.index(after: cleaned.startIndex)..<closeIdx])
+        } else if let colonIdx = cleaned.lastIndex(of: ":"), cleaned.filter({ $0 == ":" }).count == 1 {
+            cleaned = String(cleaned[..<colonIdx])
+        }
+        guard !cleaned.isEmpty else { return nil }
+
+        if isValidIPLiteral(cleaned, expectIPv6: ipv6) {
+            guard !LANClassifier.isFakeIP(cleaned, isV6: ipv6) else { return nil }
+            return ipv6 ? cleaned.lowercased() : cleaned
+        }
+
+        if let bound = resolveViaBoundUDPDNS(domain: cleaned, interfaceBSD: interfaceBSD, qtype: ipv6 ? 28 : 1) {
+            return bound
+        }
+        return resolveNonFakeSystemIP(host: cleaned, ipv6: ipv6)
+    }
+
     private nonisolated static func resolveIPv4ViaBoundUDPDNS(domain: String, interfaceBSD: String) -> String? {
+        resolveViaBoundUDPDNS(domain: domain, interfaceBSD: interfaceBSD, qtype: 1)
+    }
+
+    /// 绑定指定物理网卡 (IP_BOUND_IF / IPV6_BOUND_IF) 直接向公共 DNS (223.5.5.5 / 119.29.29.29 / 114.114.114.114) 发送 RFC 1035 A(1) / AAAA(28) 记录查询，100% 绕过 TUN 与 Fake-IP
+    nonisolated static func resolveViaBoundUDPDNS(domain: String, interfaceBSD: String, qtype: UInt16 = 1) -> String? {
         let ifIndex = if_nametoindex(interfaceBSD)
         guard ifIndex > 0 else { return nil }
 
         let labels = domain.split(separator: ".").map(String.init)
         guard !labels.isEmpty, labels.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 63 }) else { return nil }
 
-        let txIDHi: UInt8 = 0x4E
-        let txIDLo: UInt8 = 0x4D
+        let txIDHi = UInt8.random(in: 1...254)
+        let txIDLo = UInt8.random(in: 1...254)
         var packet: [UInt8] = [
             txIDHi, txIDLo,
             0x01, 0x00,   // Standard query, RD = 1
@@ -1121,8 +1406,61 @@ final class NetworkDiagnosticsService: ObservableObject {
             packet.append(contentsOf: label.utf8)
         }
         packet.append(0x00)
-        packet.append(contentsOf: [0x00, 0x01, 0x00, 0x01]) // QTYPE = A (1), QCLASS = IN (1)
+        packet.append(contentsOf: [UInt8(qtype >> 8), UInt8(qtype & 0xFF), 0x00, 0x01]) // QTYPE = A(1)/AAAA(28), QCLASS = IN(1)
 
+        func parseAnswerFromResponse(_ resp: [UInt8], count n: Int) -> String? {
+            guard n >= 12,
+                  resp[0] == txIDHi, resp[1] == txIDLo,
+                  (resp[2] & 0x80) != 0,
+                  (resp[3] & 0x0F) == 0 else {
+                return nil
+            }
+            let qdCount = (Int(resp[4]) << 8) | Int(resp[5])
+            let anCount = (Int(resp[6]) << 8) | Int(resp[7])
+            guard anCount > 0 else { return nil }
+
+            var offset = 12
+            for _ in 0..<qdCount {
+                guard let nextOff = skipDNSName(resp, limit: n, from: offset), nextOff + 4 <= n else {
+                    return nil
+                }
+                offset = nextOff + 4
+            }
+
+            for _ in 0..<anCount {
+                guard let nameEnd = skipDNSName(resp, limit: n, from: offset), nameEnd + 10 <= n else {
+                    break
+                }
+                let rtype = (UInt16(resp[nameEnd]) << 8) | UInt16(resp[nameEnd + 1])
+                let rdlen = (Int(resp[nameEnd + 8]) << 8) | Int(resp[nameEnd + 9])
+                let rdataStart = nameEnd + 10
+                guard rdataStart + rdlen <= n else { break }
+
+                if qtype == 1 && rtype == 1 && rdlen == 4 {
+                    let ip = "\(resp[rdataStart]).\(resp[rdataStart + 1]).\(resp[rdataStart + 2]).\(resp[rdataStart + 3])"
+                    if !LANClassifier.isFakeIP(ip, isV6: false)
+                        && !ip.hasPrefix("198.19.")
+                        && !ip.hasPrefix("127.")
+                        && !ip.hasPrefix("0.") {
+                        return ip
+                    }
+                } else if qtype == 28 && rtype == 28 && rdlen == 16 {
+                    var raw6 = Array(resp[rdataStart..<(rdataStart + 16)])
+                    var cbuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &raw6, &cbuf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        let ip6 = String(cString: cbuf).lowercased()
+                        if !LANClassifier.isFakeIP(ip6, isV6: true)
+                            && !LANClassifier.isPrivateV6(ip6) {
+                            return ip6
+                        }
+                    }
+                }
+                offset = rdataStart + rdlen
+            }
+            return nil
+        }
+
+        var anyV4Sent = false
         for dnsServer in ["223.5.5.5", "119.29.29.29", "114.114.114.114"] {
             let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else { continue }
@@ -1152,47 +1490,51 @@ final class NetworkDiagnosticsService: ObservableObject {
                 }
             }
             guard sent == packet.count else { continue }
+            anyV4Sent = true
 
             var resp = [UInt8](repeating: 0, count: 512)
             let n = recv(fd, &resp, resp.count, 0)
-            guard n >= 12,
-                  resp[0] == txIDHi, resp[1] == txIDLo,
-                  (resp[2] & 0x80) != 0,
-                  (resp[3] & 0x0F) == 0 else {
-                continue
+            if let hit = parseAnswerFromResponse(resp, count: n) {
+                return hit
             }
+        }
 
-            let qdCount = (Int(resp[4]) << 8) | Int(resp[5])
-            let anCount = (Int(resp[6]) << 8) | Int(resp[7])
-            guard anCount > 0 else { continue }
+        // 纯 IPv6 网络环境下通过 IPV6_BOUND_IF 向阿里/腾讯公共 IPv6 DNS 查询
+        if !anyV4Sent {
+            for dns6 in ["2400:3200::1", "2402:4e00::"] {
+                let fd6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+                guard fd6 >= 0 else { continue }
+                defer { close(fd6) }
 
-            var offset = 12
-            var validParse = true
-            for _ in 0..<qdCount {
-                guard let nextOff = skipDNSName(resp, limit: n, from: offset), nextOff + 4 <= n else {
-                    validParse = false
-                    break
+                var boundIdx = ifIndex
+                guard setsockopt(fd6, IPPROTO_IPV6, IPV6_BOUND_IF, &boundIdx, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+                    continue
                 }
-                offset = nextOff + 4
-            }
-            guard validParse else { continue }
+                var tv = timeval(tv_sec: 1, tv_usec: 300_000)
+                _ = setsockopt(fd6, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                _ = setsockopt(fd6, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-            for _ in 0..<anCount {
-                guard let nameEnd = skipDNSName(resp, limit: n, from: offset), nameEnd + 10 <= n else {
-                    break
-                }
-                let rtype = (Int(resp[nameEnd]) << 8) | Int(resp[nameEnd + 1])
-                let rdlen = (Int(resp[nameEnd + 8]) << 8) | Int(resp[nameEnd + 9])
-                let rdataStart = nameEnd + 10
-                guard rdataStart + rdlen <= n else { break }
+                var dst6 = sockaddr_in6()
+                dst6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                dst6.sin6_family = sa_family_t(AF_INET6)
+                dst6.sin6_port = UInt16(53).bigEndian
+                guard inet_pton(AF_INET6, dns6, &dst6.sin6_addr) == 1 else { continue }
 
-                if rtype == 1 && rdlen == 4 {
-                    let ip = "\(resp[rdataStart]).\(resp[rdataStart + 1]).\(resp[rdataStart + 2]).\(resp[rdataStart + 3])"
-                    if !ip.hasPrefix("198.18.") && !ip.hasPrefix("198.19.") && !ip.hasPrefix("127.") && !ip.hasPrefix("0.") {
-                        return ip
+                let sent6 = packet.withUnsafeBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return withUnsafePointer(to: &dst6) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            sendto(fd6, base, packet.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                        }
                     }
                 }
-                offset = rdataStart + rdlen
+                guard sent6 == packet.count else { continue }
+
+                var resp = [UInt8](repeating: 0, count: 512)
+                let n = recv(fd6, &resp, resp.count, 0)
+                if let hit = parseAnswerFromResponse(resp, count: n) {
+                    return hit
+                }
             }
         }
         return nil
@@ -1384,27 +1726,157 @@ final class NetworkDiagnosticsService: ObservableObject {
         return false
     }
 
-    // MARK: - GeoIP Country Flag Emoji + Region/ISP Resolver (Cached Per Unique IP)
+    // MARK: - GeoIP Country Flag Emoji + Region/ISP Resolver (Cached Per Unique IP, Zero Proxy Leak for Direct IP)
+
+    /// 供「IP 体检」获取本机真实宽带直连出口画像：严格限定在离线库 / 物理网卡直连缓存 / 绑定物理网卡通道，绝不将真实家庭宽带 IP 发送至代理节点
+    nonisolated static func cachedOrFetchBoundDirectProfile(for ip: String, interfaceBSD: String) async -> ExitIPProfile? {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidIPLiteral(trimmed, expectIPv6: false), !LANClassifier.isFakeIP(trimmed, isV6: false) else {
+            return nil
+        }
+        if let cached = await BoundDirectProfileCache.shared.get(trimmed) {
+            return cached
+        }
+        let bsd = interfaceBSD.isEmpty ? (NetworkInfoReader.primaryPhysicalInterface() ?? "en0") : interfaceBSD
+
+        // 1. 尝试绑定物理网卡向国内 Bilibili / 太平洋 IP 库拉取本机直连画像（无需在 URL 中拼接 IP）
+        let domCandidates: [DirectEchoCandidate] = [
+            DirectEchoCandidate(host: "api.bilibili.com", port: 443, url: "https://api.bilibili.com/x/web-interface/zone"),
+            DirectEchoCandidate(host: "whois.pconline.com.cn", port: 443, url: "https://whois.pconline.com.cn/ipJson.jsp?json=true"),
+        ]
+        for c in domCandidates {
+            if let realA = resolveHostViaBoundUDPDNS(c.host, interfaceBSD: bsd, ipv6: false) {
+                _ = await runBoundDirectEchoAndCacheGeo(candidate: c, resolvedIP: realA, interfaceBSD: bsd, maxTime: "4")
+                if let hit = await BoundDirectProfileCache.shared.get(trimmed) {
+                    return hit
+                }
+            }
+        }
+
+        // 2. 若需补充 ASN/时区（例如身处海外使用非 CN 宽带直连），严格绑定 --interface <bsd> --noproxy * 查询 ipwho.is
+        if let apiA = resolveHostViaBoundUDPDNS("ipwho.is", interfaceBSD: bsd, ipv6: false) {
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
+            let args = [
+                "-s", "--interface", bsd, "--noproxy", "*",
+                "--resolve", "ipwho.is:443:\(apiA)",
+                "--max-time", "4.0", "-4",
+                "https://ipwho.is/\(encoded)?lang=zh-CN"
+            ]
+            if let out = SafeProcessRunner.run(executable: "/usr/bin/curl", arguments: args, timeout: 5.0),
+               !out.timedOut, out.status == 0,
+               let json = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any],
+               (json["success"] as? Bool) != false {
+                let conn = json["connection"] as? [String: Any]
+                let tz = json["timezone"] as? [String: Any]
+                let isp = (conn?["isp"] as? String) ?? ""
+                let org = (conn?["org"] as? String) ?? isp
+                let asnNum = conn?["asn"].map { "AS\($0)" } ?? ""
+                let prof = ExitIPProfile(
+                    ip: (json["ip"] as? String) ?? trimmed,
+                    country: (json["country"] as? String) ?? "",
+                    countryCode: (json["country_code"] as? String) ?? "",
+                    region: (json["region"] as? String) ?? "",
+                    city: (json["city"] as? String) ?? "",
+                    isp: isp,
+                    org: org,
+                    asn: asnNum,
+                    timezone: (tz?["id"] as? String) ?? TimeZone.current.identifier,
+                    isMobile: isp.contains("移动") || isp.localizedCaseInsensitiveContains("mobile"),
+                    isProxyFlagged: false,
+                    isHostingDatacenter: false
+                )
+                await BoundDirectProfileCache.shared.set(trimmed, profile: prof)
+                return prof
+            }
+        }
+
+        // 3. 离线前缀库保底（零网络外发）
+        if let offline = OfflineGeoIPDatabase.lookup(ipOrKey: trimmed) {
+            let isCN = offline.flag == "🇨🇳"
+            return ExitIPProfile(
+                ip: trimmed,
+                country: isCN ? "中国" : offline.shortLabel,
+                countryCode: isCN ? "CN" : "",
+                region: "",
+                city: "",
+                isp: offline.shortLabel,
+                org: offline.shortLabel,
+                asn: "",
+                timezone: isCN ? "Asia/Shanghai" : TimeZone.current.identifier,
+                isMobile: offline.shortLabel.contains("移动"),
+                isProxyFlagged: false,
+                isHostingDatacenter: false
+            )
+        }
+
+        return ExitIPProfile(
+            ip: trimmed,
+            country: "直连公网",
+            countryCode: "",
+            region: "",
+            city: "",
+            isp: "物理网卡直连",
+            org: "",
+            asn: "",
+            timezone: TimeZone.current.identifier,
+            isMobile: false,
+            isProxyFlagged: false,
+            isHostingDatacenter: false
+        )
+    }
 
     private nonisolated static func resolveGeoIPBadge(
         for ip: String,
         interfaceBSD: String? = nil,
         proxyArg: String? = nil
     ) async -> GeoIPBadge? {
-        guard isValidIPLiteral(ip) else { return nil }
+        guard isValidIPLiteral(ip), !LANClassifier.isFakeIP(ip) else { return nil }
         let lower = ip.lowercased()
 
-        // 1. 优先查本地零延迟离线前缀库
+        // 1. 优先查本地零延迟离线前缀库与直连探测阶段已提取的内存缓存
         if let offline = OfflineGeoIPDatabase.lookup(ipOrKey: lower) {
             return offline
         }
-
         if let cached = await GeoIPMemoryCache.shared.get(lower) {
             return cached
         }
 
-        // 2. 仅对本机自身出口 IP 采用纯 HTTPS 加密查询（api.ip.sb / ipwho.is），彻底停用明文 http://ip-api.com
         let encodedIP = lower.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? lower
+
+        // 2. 隐私红线：当 interfaceBSD 非空（解析本机真实宽带 ISP 公网 IP）时，第一次尝试就必须强制绑定物理网卡 + --noproxy * + 绑定 DNS，严禁走默认路由或代理隧道泄露真实 IP！
+        if let bsd = interfaceBSD, !bsd.isEmpty {
+            let isV6 = lower.contains(":")
+            if !isV6 {
+                if let apiA = resolveHostViaBoundUDPDNS("ipwho.is", interfaceBSD: bsd, ipv6: false),
+                   let badge = queryIPWhoIsGeo(
+                       baseArgs: ["-s", "--interface", bsd, "--noproxy", "*", "--resolve", "ipwho.is:443:\(apiA)", "--max-time", "3.5", "-4"],
+                       ip: encodedIP
+                   ) {
+                    await GeoIPMemoryCache.shared.set(lower, badge: badge)
+                    return badge
+                }
+                if let sbA = resolveHostViaBoundUDPDNS("api.ip.sb", interfaceBSD: bsd, ipv6: false),
+                   let badge = queryIPSbGeo(
+                       baseArgs: ["-s", "--interface", bsd, "--noproxy", "*", "--resolve", "api.ip.sb:443:\(sbA)", "--max-time", "3.5", "-4"],
+                       ip: encodedIP
+                   ) {
+                    await GeoIPMemoryCache.shared.set(lower, badge: badge)
+                    return badge
+                }
+            } else {
+                if let apiAAAA = resolveHostViaBoundUDPDNS("ipwho.is", interfaceBSD: bsd, ipv6: true),
+                   let badge = queryIPWhoIsGeo(
+                       baseArgs: ["-s", "--interface", bsd, "--noproxy", "*", "--resolve", "ipwho.is:443:[\(apiAAAA)]", "--max-time", "3.5", "-6"],
+                       ip: encodedIP
+                   ) {
+                    await GeoIPMemoryCache.shared.set(lower, badge: badge)
+                    return badge
+                }
+            }
+            return nil
+        }
+
+        // 3. 仅当 interfaceBSD == nil（解析代理/隧道自身的落地出口 IP）时，通过代理通道查询 HTTPS GeoIP
         var primaryArgs: [String] = ["-s", "--max-time", "3.5"]
         if let proxyArg, !proxyArg.isEmpty {
             primaryArgs += ["-x", proxyArg]
@@ -1412,16 +1884,6 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         if let badge = queryIPSbGeo(baseArgs: primaryArgs, ip: encodedIP)
             ?? queryIPWhoIsGeo(baseArgs: primaryArgs, ip: encodedIP) {
-            await GeoIPMemoryCache.shared.set(lower, badge: badge)
-            return badge
-        }
-
-        if let bsd = interfaceBSD, !bsd.isEmpty,
-           let apiA = resolveIPv4ViaBoundUDPDNS(domain: "ipwho.is", interfaceBSD: bsd),
-           let badge = queryIPWhoIsGeo(
-               baseArgs: ["-s", "--interface", bsd, "--noproxy", "*", "--resolve", "ipwho.is:443:\(apiA)", "--max-time", "3.5"],
-               ip: encodedIP
-           ) {
             await GeoIPMemoryCache.shared.set(lower, badge: badge)
             return badge
         }
@@ -1532,11 +1994,14 @@ final class NetworkDiagnosticsService: ObservableObject {
         guard let dict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
             return nil
         }
+        func bracketedHost(_ raw: String) -> String {
+            (raw.contains(":") && !raw.hasPrefix("[")) ? "[\(raw)]" : raw
+        }
         if (dict[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1,
            let host = dict[kCFNetworkProxiesHTTPSProxy as String] as? String, !host.isEmpty,
            let p = dict[kCFNetworkProxiesHTTPSPort as String] as? Int, p > 0 {
-            if host != "127.0.0.1" && host != "localhost" {
-                return (p, "http://\(host):\(p)")
+            if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+                return (p, "http://\(bracketedHost(host)):\(p)")
             } else if isLocalTCPPortOpen(port: UInt16(clamping: p)) {
                 return (p, "http://127.0.0.1:\(p)")
             }
@@ -1544,8 +2009,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         if (dict[kCFNetworkProxiesHTTPEnable as String] as? Int) == 1,
            let host = dict[kCFNetworkProxiesHTTPProxy as String] as? String, !host.isEmpty,
            let p = dict[kCFNetworkProxiesHTTPPort as String] as? Int, p > 0 {
-            if host != "127.0.0.1" && host != "localhost" {
-                return (p, "http://\(host):\(p)")
+            if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+                return (p, "http://\(bracketedHost(host)):\(p)")
             } else if isLocalTCPPortOpen(port: UInt16(clamping: p)) {
                 return (p, "http://127.0.0.1:\(p)")
             }
@@ -1553,8 +2018,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         if (dict[kCFNetworkProxiesSOCKSEnable as String] as? Int) == 1,
            let host = dict[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty,
            let p = dict[kCFNetworkProxiesSOCKSPort as String] as? Int, p > 0 {
-            if host != "127.0.0.1" && host != "localhost" {
-                return (p, "socks5h://\(host):\(p)")
+            if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+                return (p, "socks5h://\(bracketedHost(host)):\(p)")
             } else if isLocalTCPPortOpen(port: UInt16(clamping: p)) {
                 return (p, "socks5h://127.0.0.1:\(p)")
             }
@@ -1994,9 +2459,9 @@ final class NetworkDiagnosticsService: ObservableObject {
         lines.append("### 1. 网络质量评估")
         lines.append("- **网络评分**: \(h.score)/100 (\(h.overallLevel.rawValue)) — \(h.summaryLabel)")
         lines.append("- **\(h.physicalHop.title)**: \(h.physicalHop.detail)")
-        lines.append("- **\(h.gatewayHop.title)**: \(h.gatewayHop.detail)")
-        lines.append("- **\(h.internetHop.title)**: \(h.internetHop.detail)")
-        lines.append("- **\(h.dnsHop.title)**: \(h.dnsHop.detail)")
+        lines.append("- **\(h.gatewayHop.title)**: \(Fmt.maskIP(h.gatewayHop.detail, masked: masked))")
+        lines.append("- **\(h.internetHop.title)**: \(Fmt.maskIP(h.internetHop.detail, masked: masked))")
+        lines.append("- **\(h.dnsHop.title)**: \(Fmt.maskIP(h.dnsHop.detail, masked: masked))")
         if let ping = diag.latestPingMs {
             let jit = diag.jitterMs != nil ? String(format: "%.1f ms", diag.jitterMs!) : "—"
             lines.append(String(format: "- **实时延迟 / 抖动 / 丢包**: %.1f ms / 抖动 %@ / 丢包 %.0f%%", ping, jit, diag.packetLossPercent))
@@ -2007,12 +2472,27 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         lines.append("")
         lines.append("### 2. 网络接口与出口地址")
-        lines.append("- **当前网络**: \(appState.activeLocation?.name ?? appState.networkSummary.networkTitle) (`\(d.bsdName)` · MTU \(d.mtu))")
+        let rawNetName = appState.activeLocation?.name ?? appState.networkSummary.networkTitle
+        let displayNetName: String = {
+            guard masked else { return rawNetName }
+            var s = Fmt.maskMAC(Fmt.maskIP(rawNetName, masked: true), masked: true)
+            if let ssid = d.wifiDetail?.ssid, !ssid.isEmpty, s.contains(ssid) {
+                s = s.replacingOccurrences(of: ssid, with: Fmt.maskSSID(ssid, masked: true))
+            } else if d.kind == .wifi || appState.networkSummary.isWiFi {
+                s = Fmt.maskSSID(s, masked: true)
+            }
+            return s
+        }()
+        let macPart = d.macAddress.isEmpty ? "" : " · MAC `\(Fmt.maskMAC(d.macAddress, masked: masked))`"
+        lines.append("- **当前网络**: \(displayNetName) (`\(d.bsdName)`\(macPart) · MTU \(d.mtu))")
         if let w = d.wifiDetail, d.kind == .wifi {
-            lines.append("- **Wi‑Fi 连接**: \(w.phyModeText) · 速率 \(w.txRateText) · 频段 \(w.channelText) · \(w.securityText)")
+            let ssidPart = w.ssid.isEmpty ? "" : "SSID `\(Fmt.maskSSID(w.ssid, masked: masked))` · "
+            lines.append("- **Wi‑Fi 连接**: \(ssidPart)\(w.phyModeText) · 速率 \(w.txRateText) · 频段 \(w.channelText) · \(w.securityText)")
         }
-        lines.append("- **本机内网 IP**: `\(Fmt.maskIP(d.ipv4Address, masked: masked))` (掩码 `\(d.subnetMask)` · 网关 `\(Fmt.maskIP(d.routerIP, masked: masked))`)")
-        lines.append("- **DNS 服务器**: `\(d.dnsServers.joined(separator: ", "))`")
+        let routerStr = d.routerIP.isEmpty ? diag.hardwareStatus.gatewayIP : d.routerIP
+        lines.append("- **本机内网 IP**: `\(Fmt.maskIP(d.ipv4Address, masked: masked))` (掩码 `\(d.subnetMask)` · 网关 `\(Fmt.maskIP(routerStr, masked: masked))`)")
+        let maskedDNS = d.dnsServers.isEmpty ? "—" : d.dnsServers.map { Fmt.maskIP($0, masked: masked) }.joined(separator: ", ")
+        lines.append("- **DNS 服务器**: `\(maskedDNS)`")
         lines.append("- **宽带直连公网**: `\(Fmt.maskIP(diag.directPublicIP, masked: masked))` \(diag.directGeoBadge?.displayText ?? "")")
         lines.append("- **代理出口地址**: `\(Fmt.maskIP(diag.proxyPublicIP, masked: masked))` \(diag.proxyGeoBadge?.displayText ?? "")")
 

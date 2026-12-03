@@ -26,6 +26,7 @@ struct NetworkControlPageView: View {
     @State private var proxyPortDraft: String = "7890"
     @State private var pacURLDraft: String = ""
     @State private var bypassDomainsDraft: String = ""
+    @State private var showPACAdvancedSection: Bool = false
     @State private var showBypassEditor: Bool = false
 
     @State private var newLocationName: String = ""
@@ -39,17 +40,22 @@ struct NetworkControlPageView: View {
     @State private var newHostsProfileName: String = ""
     @State private var showUnmanagedHostsPreview: Bool = false
     @State private var showTurnOffWiFiConfirm: Bool = false
+    @State private var pendingDeleteDNSPreset: DNSPreset? = nil
     @State private var pendingDeleteSSIDRuleID: String? = nil
     @State private var pendingDeleteHostsProfileID: String? = nil
 
     init(appState: AppState, initialTab: ControlTab = .all) {
         self.appState = appState
         self._control = ObservedObject(wrappedValue: appState.networkControl)
-        self._selectedTab = State(initialValue: initialTab)
+        self._selectedTab = State(initialValue: appState.requestedNetworkControlTab ?? initialTab)
     }
 
     private func shouldShow(_ tab: ControlTab) -> Bool {
         selectedTab == .all || selectedTab == tab
+    }
+
+    private func maskIPIfNeeded(_ raw: String) -> String {
+        Fmt.maskIP(raw, masked: appState.settings.maskPublicIPs)
     }
 
     var body: some View {
@@ -88,12 +94,22 @@ struct NetworkControlPageView: View {
             }
         }
         .onAppear {
+            if let req = appState.requestedNetworkControlTab {
+                selectedTab = req
+                appState.requestedNetworkControlTab = nil
+            }
             let primaryBSD = appState.diagnostics.detail(for: appState.diagnostics.primaryInterfaceKind).bsdName
             control.refreshAllAsync(preferredBSD: primaryBSD)
             control.refreshSystemSharingAuditAsync()
             syncDraftsFromSnapshot()
             if selectedHostsProfileID.isEmpty, let first = control.hostsProfiles.first {
                 selectedHostsProfileID = first.id
+            }
+        }
+        .onChange(of: appState.requestedNetworkControlTab) { _, req in
+            if let req {
+                selectedTab = req
+                appState.requestedNetworkControlTab = nil
             }
         }
         .onChange(of: control.proxySnapshot) { _, _ in
@@ -107,6 +123,9 @@ struct NetworkControlPageView: View {
         let portVal = p.httpEnabled ? p.httpPort : control.preferredProxyPort
         proxyPortDraft = String(portVal)
         pacURLDraft = p.autoProxyURL
+        if p.autoProxyEnabled && !showPACAdvancedSection {
+            showPACAdvancedSection = true
+        }
         bypassDomainsDraft = p.bypassDomains.joined(separator: ", ")
         ruleProxyPortText = String(control.preferredProxyPort)
     }
@@ -114,7 +133,13 @@ struct NetworkControlPageView: View {
     // MARK: - Top Subbar
 
     private var topFilterSubbar: some View {
-        HStack(spacing: DS.Space.xs) {
+        let svcLabel = control.activeService.map { "\($0.serviceName) (\($0.bsdDevice))" } ?? control.selectedServiceName
+        let normSvcLabel = svcLabel.replacingOccurrences(of: "\u{2011}", with: "-")
+        let isWiFiService = normSvcLabel.localizedCaseInsensitiveContains("wi-fi")
+            || normSvcLabel.localizedCaseInsensitiveContains("wifi")
+            || normSvcLabel.contains("无线")
+
+        return HStack(spacing: DS.Space.xs) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(ControlTab.allCases) { tab in
@@ -124,6 +149,7 @@ struct NetworkControlPageView: View {
                         ) {
                             selectedTab = tab
                         }
+                        .focusEffectDisabled()
                     }
                 }
                 .padding(.vertical, 2)
@@ -137,7 +163,7 @@ struct NetworkControlPageView: View {
                     Button {
                         control.selectService(svc.serviceName)
                     } label: {
-                        let status = svc.ipv4Address.isEmpty ? "未连接" : svc.ipv4Address
+                        let status = svc.ipv4Address.isEmpty ? "未连接" : maskIPIfNeeded(svc.ipv4Address)
                         let title = "\(svc.serviceName) (\(svc.bsdDevice) · \(status))"
                         if svc.serviceName == control.selectedServiceName {
                             Label(title, systemImage: "checkmark")
@@ -148,10 +174,10 @@ struct NetworkControlPageView: View {
                 }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "cable.connector.horizontal")
+                    Image(systemName: isWiFiService ? "wifi" : "cable.connector.horizontal")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(DS.Colors.download)
-                    Text(verbatim: control.activeService.map { "\($0.serviceName) (\($0.bsdDevice))" } ?? control.selectedServiceName)
+                    Text(verbatim: svcLabel)
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
@@ -160,6 +186,8 @@ struct NetworkControlPageView: View {
                 }
             }
             .menuStyle(.borderlessButton)
+            .buttonStyle(.plain)
+            .dsPointingHand()
             .padding(.horizontal, 9)
             .frame(height: 26)
             .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
@@ -183,7 +211,9 @@ struct NetworkControlPageView: View {
                     )
             }
             .buttonStyle(.plain)
+            .dsPointingHand()
             .fixedSize()
+            .accessibilityLabel("刷新系统网络配置状态")
             .dsTooltip("刷新系统网络配置状态", id: "netctrl_refresh", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
@@ -207,6 +237,7 @@ struct NetworkControlPageView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示横幅")
         }
         .padding(DS.Space.sm)
         .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
@@ -271,9 +302,11 @@ struct NetworkControlPageView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("DNS 快速切换与并发测速")
                             .font(DS.Typography.sectionTitle)
+                        let shownRouterDNS = routerDNSList.map { maskIPIfNeeded($0) }.joined(separator: ", ")
+                        let shownActiveDNS = activeDNSList.map { maskIPIfNeeded($0) }.joined(separator: " · ")
                         Text(verbatim: activeDNSList.isEmpty
-                             ? "当前模式：跟随路由器 DHCP（实际生效：\(routerDNSList.isEmpty ? "自动" : routerDNSList.joined(separator: ", "))）"
-                             : "当前手动指定 DNS：\(activeDNSList.joined(separator: " · "))")
+                             ? "当前模式：跟随路由器 DHCP（实际生效：\(routerDNSList.isEmpty ? "自动" : shownRouterDNS)）"
+                             : "当前手动指定 DNS：\(shownActiveDNS)")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -352,7 +385,7 @@ struct NetworkControlPageView: View {
                                     }
                                 }
 
-                                Text(verbatim: preset.serversDisplay)
+                                Text(verbatim: preset.isBuiltIn ? preset.serversDisplay : maskIPIfNeeded(preset.serversDisplay))
                                     .font(DS.Typography.monoCaption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -362,7 +395,7 @@ struct NetworkControlPageView: View {
 
                             if !preset.isBuiltIn {
                                 Button {
-                                    control.removeCustomDNSPreset(id: preset.id)
+                                    pendingDeleteDNSPreset = preset
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.system(size: 11))
@@ -370,6 +403,7 @@ struct NetworkControlPageView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .fixedSize()
+                                .accessibilityLabel("删除自定义 DNS 预设 \(preset.name)")
                             }
 
                             Button(isSelected ? "重新应用" : "切换") {
@@ -431,6 +465,24 @@ struct NetworkControlPageView: View {
                     .dsTooltip("通过管理员权限重启 mDNSResponder 守护进程，彻底解决顽固解析残留", id: "dns_deep_flush")
                 }
             }
+            .confirmationDialog(
+                "确认删除自定义 DNS 预设「\(pendingDeleteDNSPreset?.name ?? "")」？",
+                isPresented: Binding(
+                    get: { pendingDeleteDNSPreset != nil },
+                    set: { if !$0 { pendingDeleteDNSPreset = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("删除预设", role: .destructive) {
+                    if let preset = pendingDeleteDNSPreset {
+                        control.removeCustomDNSPreset(id: preset.id)
+                    }
+                    pendingDeleteDNSPreset = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeleteDNSPreset = nil
+                }
+            }
         }
     }
 
@@ -438,6 +490,22 @@ struct NetworkControlPageView: View {
 
     private var systemProxyControlCard: some View {
         let snap = control.proxySnapshot
+        let activeTUN = appState.diagnostics.activeTunnels.first(where: \.isProxyTunnel)
+        let hasTUNProxy = (activeTUN != nil) || (appState.diagnostics.detectedProxyModeLabel == "TUN")
+
+        let (badgeLevel, badgeText): (InsightLevel, String) = {
+            if snap.anyEnabled {
+                return (.normal, "系统代理已开启 (\(snap.summaryLabel))")
+            }
+            if let tun = activeTUN {
+                return (.normal, "TUN 隧道已接管 (\(tun.bsdName))")
+            }
+            if hasTUNProxy {
+                return (.normal, "TUN 隧道已接管")
+            }
+            return (.notice, "系统代理未启用")
+        }()
+
         return DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.md) {
                 HStack(spacing: DS.Space.sm) {
@@ -447,14 +515,15 @@ struct NetworkControlPageView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("系统代理总控台")
+                            Text("macOS 系统代理总控台")
                                 .font(DS.Typography.sectionTitle)
-                            DSStatusBadge(
-                                level: snap.anyEnabled ? .normal : .notice,
-                                customText: snap.anyEnabled ? "已启用 (\(snap.summaryLabel))" : "当前直连"
+                            DSInfoHint(
+                                text: "此处修改的是 macOS「系统设置 › 网络 › 代理」中的系统级 HTTP/HTTPS/SOCKS5 参数，不会启动或退出 Clash / Surge 等第三方代理软件本身。",
+                                id: "netctrl_hint_sysproxy"
                             )
+                            DSStatusBadge(level: badgeLevel, customText: badgeText)
                         }
-                        Text("统一管理 HTTP / HTTPS / SOCKS5 与 PAC 系统代理，自动检测本地代理端口健康状态")
+                        Text("管理当前网卡的系统级 HTTP / HTTPS / SOCKS5 代理参数（前提是本地代理软件已在对应端口运行）")
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -470,10 +539,11 @@ struct NetworkControlPageView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .dsPointingHand()
                     .fixedSize()
 
                     Toggle(
-                        snap.anyEnabled ? "已开启" : "开启代理",
+                        snap.anyEnabled ? "系统代理已开" : "开启系统代理",
                         isOn: Binding(
                             get: { snap.httpEnabled || snap.httpsEnabled || snap.socksEnabled },
                             set: { newVal in
@@ -484,11 +554,27 @@ struct NetworkControlPageView: View {
                     )
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    .dsPointingHand()
                     .fixedSize()
                 }
 
+                if hasTUNProxy && !snap.anyEnabled {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DS.Colors.statusNormal)
+                        Text(verbatim: "检测到代理工具已开启 TUN 虚拟网卡（\(activeTUN?.bsdName ?? "utun")）在内核层接管流量，当前已处于代理上网状态，无需重复打开「系统代理」开关。")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DS.Colors.statusNormal.opacity(0.09), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                }
+
                 HStack(spacing: DS.Space.sm) {
-                    Text("本地代理地址")
+                    Text("本地代理端口地址")
                         .font(DS.Typography.secondaryMedium)
                         .foregroundStyle(.secondary)
                         .fixedSize()
@@ -503,12 +589,12 @@ struct NetworkControlPageView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize()
 
-                    TextField("7890", text: $proxyPortDraft)
+                    TextField("7897", text: $proxyPortDraft)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                         .frame(width: 74)
 
-                    ForEach([7890, 7897, 6152, 10808], id: \.self) { quickPort in
+                    ForEach([7897, 7890, 6152, 10808], id: \.self) { quickPort in
                         Button {
                             proxyPortDraft = String(quickPort)
                         } label: {
@@ -516,10 +602,11 @@ struct NetworkControlPageView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .dsPointingHand()
                         .fixedSize()
                     }
 
-                    Button("应用代理参数") {
+                    Button("写入系统代理并开启") {
                         guard let port = Int(proxyPortDraft.trimmingCharacters(in: .whitespaces)),
                               (1...65535).contains(port) else {
                             control.showFeedback("代理端口无效，请输入 1 ~ 65535 之间的整数", isError: true)
@@ -529,6 +616,7 @@ struct NetworkControlPageView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .dsPointingHand()
                     .fixedSize()
 
                     Spacer(minLength: 0)
@@ -536,50 +624,99 @@ struct NetworkControlPageView: View {
 
                 Divider().opacity(0.5)
 
-                HStack(spacing: DS.Space.sm) {
-                    Text("PAC 自动脚本")
-                        .font(DS.Typography.secondaryMedium)
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-
-                    TextField("http://127.0.0.1:7890/proxy.pac", text: $pacURLDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-
-                    Button(snap.autoProxyEnabled ? "关闭 PAC" : "启用 PAC") {
-                        control.setPACAutoProxy(enabled: !snap.autoProxyEnabled, url: pacURLDraft)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize()
-
-                    Button(showBypassEditor ? "收起忽略列表" : "编辑忽略域名 (\(snap.bypassDomains.count))") {
-                        showBypassEditor.toggle()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize()
-                }
-
-                if showBypassEditor {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("不走代理的内网网段与域名（逗号或换行分隔）：")
-                            .font(DS.Typography.secondary)
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: DS.Space.xs) {
-                            TextField("127.0.0.1, localhost, *.local, 192.168.0.0/16", text: $bypassDomainsDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .controlSize(.small)
-                            Button("保存忽略列表") {
-                                control.updateBypassDomains(bypassDomainsDraft)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .fixedSize()
+                // 高级折叠区：PAC 自动代理脚本与内网忽略域名（附清晰通俗说明）
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        withAnimation(DS.Motion.panelTransition) {
+                            showPACAdvancedSection.toggle()
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: showPACAdvancedSection ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 12)
+                            Text("高级选项：PAC 自动分流脚本与内网忽略域名")
+                                .font(DS.Typography.secondaryMedium)
+                                .foregroundStyle(.secondary)
+                            if snap.autoProxyEnabled {
+                                Text("PAC 已启用")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(DS.Colors.statusNormal)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(DS.Colors.statusNormal.opacity(0.14), in: Capsule())
+                            }
+                            Spacer()
+                            Text(showPACAdvancedSection ? "收起" : "展开配置")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
-                    .padding(10)
-                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    .buttonStyle(.plain)
+                    .dsPointingHand()
+
+                    if showPACAdvancedSection {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("说明：PAC（代理自动配置脚本）用于公司内网或旧版代理客户端下发 `.pac` 分流规则网址，让浏览器判断哪些域名走代理；使用 Clash / Surge 等自带规则分流的工具时无需配置此项。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            HStack(spacing: DS.Space.sm) {
+                                Text("PAC 脚本网址")
+                                    .font(DS.Typography.secondaryMedium)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+
+                                TextField("示例：http://127.0.0.1:7890/proxy.pac", text: $pacURLDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.small)
+
+                                Button(snap.autoProxyEnabled ? "关闭 PAC" : "启用 PAC") {
+                                    control.setPACAutoProxy(enabled: !snap.autoProxyEnabled, url: pacURLDraft)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .dsPointingHand()
+                                .fixedSize()
+
+                                Button(showBypassEditor ? "收起忽略列表" : "编辑忽略域名 (\(snap.bypassDomains.count))") {
+                                    showBypassEditor.toggle()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .dsPointingHand()
+                                .fixedSize()
+                            }
+
+                            if showBypassEditor {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("不走系统代理的内网网段与本地地址（逗号分隔）：")
+                                        .font(DS.Typography.secondary)
+                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: DS.Space.xs) {
+                                        TextField("127.0.0.1, localhost, *.local, 192.168.0.0/16", text: $bypassDomainsDraft)
+                                            .textFieldStyle(.roundedBorder)
+                                            .controlSize(.small)
+                                        Button("保存忽略列表") {
+                                            control.updateBypassDomains(bypassDomainsDraft)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .dsPointingHand()
+                                        .fixedSize()
+                                    }
+                                }
+                                .padding(10)
+                                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                            }
+                        }
+                        .padding(10)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    }
                 }
             }
         }
@@ -660,7 +797,8 @@ struct NetworkControlPageView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Wi‑Fi 电源、DHCP 续租与 MTU 帧长")
                                 .font(DS.Typography.bodyMedium)
-                            Text(verbatim: "当前网卡 \(svc?.bsdDevice ?? "en0") · IP \(svc?.ipv4Address.isEmpty == false ? svc!.ipv4Address : "未分配") · 当前 MTU \(curMTU)")
+                            let shownSvcIP = svc?.ipv4Address.isEmpty == false ? maskIPIfNeeded(svc!.ipv4Address) : "未分配"
+                            Text(verbatim: "当前网卡 \(svc?.bsdDevice ?? "en0") · IP \(shownSvcIP) · 当前 MTU \(curMTU)")
                                 .font(DS.Typography.secondary)
                                 .foregroundStyle(.secondary)
                         }
@@ -782,7 +920,7 @@ struct NetworkControlPageView: View {
                                     .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
 
                                 if !item.ipv4Address.isEmpty {
-                                    Text(verbatim: item.ipv4Address)
+                                    Text(verbatim: maskIPIfNeeded(item.ipv4Address))
                                         .font(DS.Typography.monoCaption)
                                         .foregroundStyle(DS.Colors.statusNormal)
                                 }
@@ -816,6 +954,26 @@ struct NetworkControlPageView: View {
 
     private var ssidAutomationCard: some View {
         let curSSID = appState.activeLocation?.ssid ?? ""
+        let maskedCurSSID = Fmt.maskSSID(curSSID, masked: appState.settings.maskPublicIPs)
+        let addRuleAction = {
+            let targetSSID = ruleMatchHotspot ? "__HOTSPOT__" : ruleSSIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !targetSSID.isEmpty else {
+                control.showFeedback("请输入要匹配的 Wi‑Fi 名称或勾选手机热点", isError: true)
+                return
+            }
+            let rule = SSIDAutomationRule(
+                id: "ssid_\(targetSSID.lowercased())",
+                matchSSID: targetSSID,
+                isEnabled: true,
+                dnsPresetId: ruleDNSPresetId == "__KEEP__" ? nil : ruleDNSPresetId,
+                proxyAction: ruleProxyAction,
+                localProxyPort: Int(ruleProxyPortText) ?? control.preferredProxyPort
+            )
+            control.upsertSSIDRule(rule)
+            ruleSSIDInput = ""
+            control.showFeedback("已保存场景规则：\(rule.displayTrigger)")
+        }
+
         return DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.md) {
                 HStack {
@@ -833,68 +991,48 @@ struct NetworkControlPageView: View {
                     Spacer()
                 }
 
-                HStack(spacing: DS.Space.xs) {
-                    Toggle("匹配任意手机热点", isOn: $ruleMatchHotspot)
-                        .toggleStyle(.checkbox)
-                        .font(DS.Typography.secondary)
+                if !appState.toolbox.wifiLocationAuthorized {
+                    HStack(spacing: 8) {
+                        Image(systemName: "location.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(DS.Colors.statusNotice)
+                        Text("macOS 需要定位服务权限才能向应用返回真实 Wi‑Fi 名称 (SSID)，否则仅可匹配任意手机热点。")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 6)
+                        Button(appState.toolbox.wifiLocationNotDetermined ? "授权定位权限" : "打开定位设置…") {
+                            appState.toolbox.requestWiFiSSIDAuthorization(autoPromptOnly: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .fixedSize()
+                    }
+                    .padding(8.5)
+                    .background(DS.Colors.statusNotice.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .strokeBorder(DS.Colors.statusNotice.opacity(0.28), lineWidth: 0.8)
+                    )
+                }
 
-                    if !ruleMatchHotspot {
-                        TextField("Wi‑Fi 名称 (SSID)", text: $ruleSSIDInput)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.small)
-                            .frame(width: 145)
-
-                        if !curSSID.isEmpty {
-                            Button("填入当前 (\(curSSID))") {
-                                ruleSSIDInput = curSSID
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .fixedSize()
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: DS.Space.xs) {
+                        ssidTriggerEditorControls(curSSID: curSSID, maskedCurSSID: maskedCurSSID)
+                        ssidActionPickersAndButton(onAdd: addRuleAction)
+                        Spacer(minLength: 0)
                     }
 
-                    Picker("DNS", selection: $ruleDNSPresetId) {
-                        Text("不修改 DNS").tag("__KEEP__")
-                        ForEach(control.allDNSPresets) { p in
-                            Text(p.name).tag(p.id)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: DS.Space.xs) {
+                            ssidTriggerEditorControls(curSSID: curSSID, maskedCurSSID: maskedCurSSID)
+                            Spacer(minLength: 0)
+                        }
+                        HStack(spacing: DS.Space.xs) {
+                            ssidActionPickersAndButton(onAdd: addRuleAction)
+                            Spacer(minLength: 0)
                         }
                     }
-                    .controlSize(.small)
-                    .frame(width: 165)
-
-                    Picker("代理", selection: $ruleProxyAction) {
-                        ForEach(SSIDProxyRuleAction.allCases) { act in
-                            Text(act.rawValue).tag(act)
-                        }
-                    }
-                    .controlSize(.small)
-                    .frame(width: 165)
-
-                    Button("添加规则") {
-                        let targetSSID = ruleMatchHotspot ? "__HOTSPOT__" : ruleSSIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !targetSSID.isEmpty else {
-                            control.showFeedback("请输入要匹配的 Wi‑Fi 名称或勾选手机热点", isError: true)
-                            return
-                        }
-                        let rule = SSIDAutomationRule(
-                            id: "ssid_\(targetSSID.lowercased())",
-                            matchSSID: targetSSID,
-                            isEnabled: true,
-                            dnsPresetId: ruleDNSPresetId == "__KEEP__" ? nil : ruleDNSPresetId,
-                            proxyAction: ruleProxyAction,
-                            localProxyPort: Int(ruleProxyPortText) ?? control.preferredProxyPort
-                        )
-                        control.upsertSSIDRule(rule)
-                        ruleSSIDInput = ""
-                        control.showFeedback("已保存场景规则：\(rule.displayTrigger)")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .fixedSize()
-
-                    Spacer(minLength: 0)
                 }
 
                 if control.ssidRules.isEmpty {
@@ -905,6 +1043,17 @@ struct NetworkControlPageView: View {
                     VStack(spacing: 6) {
                         ForEach(control.ssidRules) { rule in
                             let dnsLabel = rule.dnsPresetId.flatMap { id in control.allDNSPresets.first(where: { $0.id == id })?.name } ?? "保持原 DNS"
+                            let shownTrigger: String = {
+                                guard appState.settings.maskPublicIPs,
+                                      !rule.matchSSID.isEmpty,
+                                      rule.matchSSID != "__HOTSPOT__" else {
+                                    return rule.displayTrigger
+                                }
+                                return rule.displayTrigger.replacingOccurrences(
+                                    of: rule.matchSSID,
+                                    with: Fmt.maskSSID(rule.matchSSID, masked: true)
+                                )
+                            }()
                             HStack(spacing: 10) {
                                 Toggle("", isOn: Binding(
                                     get: { rule.isEnabled },
@@ -918,7 +1067,7 @@ struct NetworkControlPageView: View {
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
 
-                                Text(verbatim: rule.displayTrigger)
+                                Text(verbatim: shownTrigger)
                                     .font(.system(size: 12, weight: .semibold))
 
                                 Text(verbatim: "→ DNS: \(dnsLabel) · 代理: \(rule.proxyAction.rawValue)")
@@ -936,6 +1085,7 @@ struct NetworkControlPageView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("删除自动化场景规则")
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
@@ -963,6 +1113,55 @@ struct NetworkControlPageView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func ssidTriggerEditorControls(curSSID: String, maskedCurSSID: String) -> some View {
+        Toggle("匹配任意手机热点", isOn: $ruleMatchHotspot)
+            .toggleStyle(.checkbox)
+            .font(DS.Typography.secondary)
+            .fixedSize()
+
+        if !ruleMatchHotspot {
+            TextField("Wi‑Fi 名称 (SSID)", text: $ruleSSIDInput)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .frame(width: 145)
+
+            if !curSSID.isEmpty {
+                Button("填入当前 (\(maskedCurSSID))") {
+                    ruleSSIDInput = curSSID
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ssidActionPickersAndButton(onAdd: @escaping () -> Void) -> some View {
+        Picker("DNS", selection: $ruleDNSPresetId) {
+            Text("不修改 DNS").tag("__KEEP__")
+            ForEach(control.allDNSPresets) { p in
+                Text(p.name).tag(p.id)
+            }
+        }
+        .controlSize(.small)
+        .frame(width: 165)
+
+        Picker("代理", selection: $ruleProxyAction) {
+            ForEach(SSIDProxyRuleAction.allCases) { act in
+                Text(act.rawValue).tag(act)
+            }
+        }
+        .controlSize(.small)
+        .frame(width: 165)
+
+        Button("添加规则", action: onAdd)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .fixedSize()
     }
 
     // MARK: - 5. 内置多方案 /etc/hosts 可视化管理器
@@ -1055,6 +1254,7 @@ struct NetworkControlPageView: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .buttonStyle(.plain)
+                                .dsPointingHand()
 
                                 if control.hostsProfiles.count > 1 {
                                     Button {
@@ -1065,6 +1265,8 @@ struct NetworkControlPageView: View {
                                             .foregroundStyle(.tertiary)
                                     }
                                     .buttonStyle(.plain)
+                                    .dsPointingHand()
+                                    .accessibilityLabel("删除 Hosts 方案 \(profile.name)")
                                 }
                             }
                             .padding(.horizontal, 9)
@@ -1090,6 +1292,7 @@ struct NetworkControlPageView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .fixedSize()
+                            .accessibilityLabel("新建 Hosts 方案")
                         }
                     }
                     .frame(width: 196)
@@ -1172,6 +1375,7 @@ struct NetworkControlPageView: View {
 
     private var systemSharingAndFirewallCard: some View {
         let wifiMAC = appState.diagnostics.wifiDetail.macAddress
+        let shownWifiMAC = Fmt.maskMAC(wifiMAC, masked: appState.settings.maskPublicIPs)
         return DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.md) {
                 HStack {
@@ -1188,7 +1392,7 @@ struct NetworkControlPageView: View {
                             )
                         }
                         Text(verbatim: "应用防火墙：\(control.appFirewallEnabled == true ? "已开启保护" : (control.appFirewallEnabled == false ? "未开启（公共 Wi‑Fi 建议开启）" : "检测中"))"
-                             + (wifiMAC.isEmpty ? "" : " · 当前 Wi‑Fi 硬件/私有 MAC：\(wifiMAC)"))
+                             + (wifiMAC.isEmpty ? "" : " · 当前 Wi‑Fi 硬件/私有 MAC：\(shownWifiMAC)"))
                             .font(DS.Typography.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1213,6 +1417,7 @@ struct NetworkControlPageView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .fixedSize()
+                    .accessibilityLabel("刷新系统共享与防火墙状态")
                 }
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
@@ -1235,7 +1440,7 @@ struct NetworkControlPageView: View {
                             VStack(alignment: .trailing, spacing: 5) {
                                 DSStatusBadge(
                                     level: item.isListening ? .notice : .normal,
-                                    customText: item.isListening ? "监听中" : "已关闭"
+                                    customText: item.isListening ? "已开启监听" : "已关闭"
                                 )
                                 if let url = URL(string: item.settingsURLString) {
                                     Button("系统设置") {

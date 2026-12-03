@@ -6,6 +6,7 @@ final class UploadEventDetector: @unchecked Sendable {
         var dbRowId: Int64? = nil
         let locationId: String
         let startTs: Int
+        var lastSampleTs: Int
         var lastAboveTs: Int
         var currentEndTs: Int
         var totalWanUp: UInt64 = 0
@@ -19,11 +20,23 @@ final class UploadEventDetector: @unchecked Sendable {
     }
 
     private var currentBurst: ActiveBurst? = nil
-    /// 允许短暂 4 秒速率波动回落而不切断同一连续上传任务
-    private let graceDipSeconds: Int = 4
+    /// 采样断档上限（> 22s 无中间样本视为休眠/空载断档，严禁将相隔 61s 的两次孤立毛刺拼成持续事件）
+    private let maxSampleGapSeconds: Int = 22
 
     func reset() {
         currentBurst = nil
+    }
+
+    private func appendRateSample(_ rate: Double, to burst: inout ActiveBurst) {
+        burst.rawSampleCounter += 1
+        if burst.rawSampleCounter % burst.sampleStride == 0 {
+            burst.rateSeries.append(rate)
+            if burst.rateSeries.count > 120 {
+                // 等步长抽稀采样点，同时翻倍后续采样步长以保持全序列时间轴比例均匀
+                burst.rateSeries = stride(from: 0, to: burst.rateSeries.count, by: 2).map { burst.rateSeries[$0] }
+                burst.sampleStride = min(64, burst.sampleStride * 2)
+            }
+        }
     }
 
     func processSample(
@@ -36,14 +49,28 @@ final class UploadEventDetector: @unchecked Sendable {
         minDurationSeconds: Int,
         appSlices: [UploadEventAppSlice],
         destSlices: [UploadEventDestSlice],
-        db: Database
+        db: Database,
+        sampleDt: Double = 2.0
     ) -> UploadEventRecord? {
         let nowTs = Int(now.timeIntervalSince1970)
         let thresholdBps = max(10_000, (thresholdMbps * 1_000_000.0) / 8.0)
         let requiredDuration = max(6, minDurationSeconds)
+        let clampedDt = min(max(sampleDt, 1.0), 15.0)
+        let graceDipSeconds = max(6, Int(ceil(clampedDt * 1.6)))
         let isAbove = wanUpRateBps >= thresholdBps
 
-        // 若中途切换了网络环境（如家庭 Wi-Fi 切到手机热点），先将旧网络上的突发事件封口，防止跨网络混账
+        // 1. 若距离上一拍采样间隔超过 22s（如系统休眠或空载静默断档），先封口/丢弃旧片段，杜绝跨空窗误判达标时长
+        if let existing = currentBurst, (nowTs - existing.lastSampleTs) > maxSampleGapSeconds || nowTs < existing.lastSampleTs {
+            if (existing.lastAboveTs - existing.startTs) >= requiredDuration || existing.dbRowId != nil {
+                var closing = existing
+                closing.currentEndTs = max(closing.startTs + 1, closing.lastAboveTs)
+                let finalRec = makeRecord(from: closing, isOngoing: false, overrideId: closing.dbRowId ?? 0)
+                _ = db.upsertUploadEvent(finalRec)
+            }
+            currentBurst = nil
+        }
+
+        // 2. 若中途切换了网络环境（如家庭 Wi-Fi 切到手机热点），先将旧网络上的突发事件封口，防止跨网络混账
         if let existing = currentBurst, existing.locationId != locationId {
             if (existing.lastAboveTs - existing.startTs) >= requiredDuration || existing.dbRowId != nil {
                 var closing = existing
@@ -58,9 +85,11 @@ final class UploadEventDetector: @unchecked Sendable {
             var burst = currentBurst ?? ActiveBurst(
                 locationId: locationId,
                 startTs: nowTs,
+                lastSampleTs: nowTs,
                 lastAboveTs: nowTs,
                 currentEndTs: nowTs
             )
+            burst.lastSampleTs = nowTs
             burst.lastAboveTs = nowTs
             burst.currentEndTs = nowTs
             burst.totalWanUp &+= wanUpDeltaBytes
@@ -95,25 +124,19 @@ final class UploadEventDetector: @unchecked Sendable {
                 }
             }
 
-            burst.rawSampleCounter += 1
-            if burst.rawSampleCounter % burst.sampleStride == 0 {
-                burst.rateSeries.append(wanUpRateBps)
-                if burst.rateSeries.count > 120 {
-                    // 等步长抽稀采样点，同时翻倍后续采样步长以保持全序列时间轴比例均匀
-                    burst.rateSeries = stride(from: 0, to: burst.rateSeries.count, by: 2).map { burst.rateSeries[$0] }
-                    burst.sampleStride = min(64, burst.sampleStride * 2)
-                }
-            }
+            appendRateSample(wanUpRateBps, to: &burst)
 
             // 一旦持续达标满设定秒数（默认 60s），立即写入/更新 SQLite upload_events 表，无需等传输结束即可实时查看
             if (burst.currentEndTs - burst.startTs) >= requiredDuration {
                 let rec = makeRecord(from: burst, isOngoing: true)
                 let rowId = db.upsertUploadEvent(rec)
-                burst.dbRowId = rowId
+                if rowId > 0 {
+                    burst.dbRowId = rowId
+                }
                 currentBurst = burst
-                var out = rec
-                out = UploadEventRecord(
-                    id: rowId,
+                let effectiveId = burst.dbRowId ?? 0
+                return UploadEventRecord(
+                    id: effectiveId,
                     locationId: rec.locationId,
                     startTs: rec.startTs,
                     endTs: rec.endTs,
@@ -125,7 +148,6 @@ final class UploadEventDetector: @unchecked Sendable {
                     rateSeries: rec.rateSeries,
                     isOngoing: true
                 )
-                return out
             } else {
                 currentBurst = burst
                 return nil
@@ -133,11 +155,12 @@ final class UploadEventDetector: @unchecked Sendable {
         } else {
             guard var burst = currentBurst else { return nil }
             if (nowTs - burst.lastAboveTs) <= graceDipSeconds {
+                burst.lastSampleTs = nowTs
                 burst.currentEndTs = nowTs
                 burst.totalWanUp &+= wanUpDeltaBytes
-                burst.rateSeries.append(wanUpRateBps)
+                appendRateSample(wanUpRateBps, to: &burst)
                 currentBurst = burst
-                if let rowId = burst.dbRowId {
+                if let rowId = burst.dbRowId, rowId > 0 {
                     let rec = makeRecord(from: burst, isOngoing: true, overrideId: rowId)
                     _ = db.upsertUploadEvent(rec)
                     return rec
@@ -158,7 +181,7 @@ final class UploadEventDetector: @unchecked Sendable {
 
     func finalizeIfNeeded(db: Database) {
         guard let burst = currentBurst else { return }
-        if let rowId = burst.dbRowId {
+        if let rowId = burst.dbRowId, rowId > 0 {
             let finalRec = makeRecord(from: burst, isOngoing: false, overrideId: rowId)
             _ = db.upsertUploadEvent(finalRec)
         }

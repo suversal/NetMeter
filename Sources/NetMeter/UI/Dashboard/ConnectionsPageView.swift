@@ -28,6 +28,7 @@ struct ConnectionsPageView: View {
 
     @State private var typeFilter: TypeFilter = .all
     @State private var selectedAppProcess: String = "__ALL__"
+    @State private var showRawProxyCoreConns: Bool = false
     @State private var isPaused: Bool = false
     @State private var frozenConnections: [ActiveConnection] = []
 
@@ -57,8 +58,17 @@ struct ConnectionsPageView: View {
     private var filteredConnections: [ActiveConnection] {
         _ = appState.rdnsVersionTick
         let q = appState.sharedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasProxiedClientApps = sourceConnections.contains(where: \.viaProxy)
 
         return sourceConnections.filter { conn in
+            // 当已穿透展示真实经代理应用连接时，默认折叠代理内核自身的底层隧道聚合套接字，避免满屏全显示 Clash
+            if hasProxiedClientApps
+                && !showRawProxyCoreConns
+                && selectedAppProcess == "__ALL__"
+                && ProxyDetector.isProxyCore(conn.process)
+                && !conn.isLAN {
+                return false
+            }
             switch typeFilter {
             case .all: break
             case .wanOnly: if conn.isLAN { return false }
@@ -68,17 +78,20 @@ struct ConnectionsPageView: View {
                 return false
             }
             if !q.isEmpty {
-                let host = ReverseDNSResolver.shared.cachedHostname(
+                let ptrHost = ReverseDNSResolver.shared.cachedHostname(
                     for: conn.remoteAddress,
                     enabled: appState.settings.reverseDNSEnabled
                 )?.lowercased() ?? ""
+                let sniHost = conn.remoteHostname.lowercased()
                 let geoLabel = appState.diagnostics.cachedGeoBadge(for: conn.remoteAddress)?.displayText.lowercased() ?? ""
                 let hit = conn.displayName.lowercased().contains(q)
                     || conn.process.lowercased().contains(q)
                     || conn.remoteAddress.lowercased().contains(q)
                     || conn.remotePort.lowercased().contains(q)
                     || conn.localPort.lowercased().contains(q)
-                    || host.contains(q)
+                    || sniHost.contains(q)
+                    || ptrHost.contains(q)
+                    || conn.proxyChain.lowercased().contains(q)
                     || geoLabel.contains(q)
                 if !hit { return false }
             }
@@ -156,18 +169,30 @@ struct ConnectionsPageView: View {
                 pendingKillPortItem = nil
             }
             Button("正常退出") {
-                _ = ListeningPortsScanner.terminateProcess(pid: target.pid, force: false)
-                pendingKillPortItem = nil
-                schedulePortRescan()
+                terminatePortProcess(target, force: false)
             }
             Button("强制结束", role: .destructive) {
-                _ = ListeningPortsScanner.terminateProcess(pid: target.pid, force: true)
-                pendingKillPortItem = nil
-                schedulePortRescan()
+                terminatePortProcess(target, force: true)
             }
         } message: { target in
             Text("将结束正在监听端口 :\(target.port) 的「\(target.displayName)」（PID \(target.pid)），请确认已保存相关工作。")
         }
+    }
+
+    private func terminatePortProcess(_ target: ListeningPortItem, force: Bool) {
+        let expected = !target.path.isEmpty ? target.path : (!target.rawProcess.isEmpty ? target.rawProcess : nil)
+        let ok = ListeningPortsScanner.terminateProcess(
+            pid: target.pid,
+            force: force,
+            expectedNameOrPath: expected
+        )
+        pendingKillPortItem = nil
+        if ok {
+            appState.showDashboardToast("已\(force ? "强制结束" : "请求退出")「\(target.displayName)」（端口 :\(target.port)）")
+        } else {
+            appState.showDashboardToast("无法结束「\(target.displayName)」：权限不足或进程已变更")
+        }
+        schedulePortRescan()
     }
 
     // MARK: - 顶部统一切换与筛选栏
@@ -220,6 +245,18 @@ struct ConnectionsPageView: View {
                             }
                         }
                     }
+                    if sourceConnections.contains(where: \.viaProxy) {
+                        Divider()
+                        Button {
+                            showRawProxyCoreConns.toggle()
+                        } label: {
+                            if showRawProxyCoreConns {
+                                Label("同时显示代理内核底层连接", systemImage: "checkmark")
+                            } else {
+                                Text("同时显示代理内核底层连接")
+                            }
+                        }
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "app.badge")
@@ -242,6 +279,8 @@ struct ConnectionsPageView: View {
                     )
                 }
                 .menuStyle(.borderlessButton)
+                .buttonStyle(.plain)
+                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
 
                 Text(verbatim: "\(filteredConnectionCount) 条")
@@ -253,11 +292,25 @@ struct ConnectionsPageView: View {
 
                 Spacer(minLength: 4)
 
-                Toggle("域名解析", isOn: $appState.settings.reverseDNSEnabled)
+                HStack(spacing: 3) {
+                    Toggle("域名解析", isOn: Binding(
+                        get: { appState.settings.reverseDNSEnabled },
+                        set: { newVal in
+                            appState.settings.reverseDNSEnabled = newVal
+                            appState.showDashboardToast(newVal ? "已开启域名解析：优先展示真实域名与反向主机名" : "已关闭域名解析：仅展示原始 IP 与端口")
+                        }
+                    ))
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .font(DS.Typography.secondary)
                     .fixedSize()
+                    .dsPointingHand()
+
+                    DSInfoHint(
+                        text: "开启后自动将远端目标解析为真实访问网站域名（支持穿透本地代理）或反向 PTR 主机名；关闭则直接显示原始 IP:端口。",
+                        id: "conn_rdns_hint"
+                    )
+                }
 
                 Button {
                     if !isPaused {
@@ -284,6 +337,7 @@ struct ConnectionsPageView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand()
                 .fixedSize()
             } else {
                 DSSegmentedControl(
@@ -332,6 +386,7 @@ struct ConnectionsPageView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .dsPointingHand(!isScanningPorts)
                 .fixedSize()
                 .disabled(isScanningPorts)
             }
@@ -367,13 +422,29 @@ struct ConnectionsPageView: View {
                             .resizable()
                             .frame(width: 20, height: 20)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: conn.displayName)
-                                .font(DS.Typography.bodyMedium)
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Text(verbatim: conn.displayName)
+                                    .font(DS.Typography.bodyMedium)
+                                    .lineLimit(1)
+                                if conn.viaProxy {
+                                    Text("经代理")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .foregroundStyle(DS.Colors.download)
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 1)
+                                        .background(DS.Colors.download.opacity(0.13), in: Capsule())
+                                        .fixedSize()
+                                }
+                            }
                             if let pid = conn.pid {
                                 Text(verbatim: "PID \(pid)")
                                     .font(DS.Typography.monoCaption)
                                     .monospacedDigit()
+                                    .lineLimit(1)
+                                    .foregroundStyle(.secondary)
+                            } else if !conn.process.isEmpty && conn.process != conn.displayName {
+                                Text(verbatim: conn.process)
+                                    .font(DS.Typography.monoCaption)
                                     .lineLimit(1)
                                     .foregroundStyle(.secondary)
                             }
@@ -399,14 +470,22 @@ struct ConnectionsPageView: View {
                 .width(min: 48, ideal: 56, max: 85)
 
                 TableColumn("本地端口") { conn in
-                    Text(verbatim: conn.localPort.isEmpty || conn.localPort == "*" ? "*" : ":\(conn.localPort)")
+                    let localLabel: String = {
+                        if !conn.localEndpoint.isEmpty && conn.localEndpoint != "*" {
+                            let maskedLocal = Fmt.maskIP(conn.localEndpoint, masked: appState.settings.maskPublicIPs)
+                            return maskedLocal
+                        }
+                        return conn.localPort.isEmpty || conn.localPort == "*" ? "*" : ":\(conn.localPort)"
+                    }()
+                    Text(verbatim: localLabel)
                         .font(DS.Typography.monoSmall)
                         .monospacedDigit()
                         .lineLimit(1)
+                        .truncationMode(.head)
                         .foregroundStyle(.secondary)
                         .frame(minHeight: 38, alignment: .leading)
                 }
-                .width(min: 54, ideal: 60, max: 85)
+                .width(min: 54, ideal: 72, max: 124)
 
                 TableColumn("远端目标 / 归属") { conn in
                     remoteAddressCell(conn)
@@ -553,7 +632,7 @@ struct ConnectionsPageView: View {
                             in: Capsule()
                         )
 
-                        Text(verbatim: item.bindSummary)
+                        Text(verbatim: Fmt.maskIP(item.bindSummary, masked: appState.settings.maskPublicIPs))
                             .font(DS.Typography.monoCaption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -575,6 +654,7 @@ struct ConnectionsPageView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .accessibilityLabel("在浏览器打开端口 \(item.port)")
                             .dsTooltip("在浏览器打开 127.0.0.1:\(item.port)", id: "port_open_\(item.id)")
                         }
 
@@ -582,6 +662,7 @@ struct ConnectionsPageView: View {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString("127.0.0.1:\(item.port)", forType: .string)
                             copiedPortID = item.id
+                            appState.showDashboardToast("已复制 127.0.0.1:\(item.port)")
                             Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                                 if copiedPortID == item.id { copiedPortID = nil }
@@ -594,6 +675,7 @@ struct ConnectionsPageView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .accessibilityLabel("复制本地端口地址 \(item.port)")
                         .dsTooltip("复制 127.0.0.1:\(item.port)", id: "port_copy_\(item.id)")
 
                         if !item.path.isEmpty {
@@ -606,6 +688,7 @@ struct ConnectionsPageView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .accessibilityLabel("在访达中显示 \(item.displayName)")
                             .dsTooltip("在访达中定位程序", id: "port_finder_\(item.id)")
                         }
 
@@ -639,13 +722,24 @@ struct ConnectionsPageView: View {
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
         } else {
-            let endpoint = conn.remotePort.isEmpty ? conn.remoteAddress : "\(conn.remoteAddress):\(conn.remotePort)"
+            let resolveOn = appState.settings.reverseDNSEnabled
+            let maskedRemote = Fmt.maskIP(conn.remoteAddress, masked: appState.settings.maskPublicIPs)
+            let maskedEndpoint = conn.remotePort.isEmpty ? maskedRemote : "\(maskedRemote):\(conn.remotePort)"
             let ptr = ReverseDNSResolver.shared.cachedHostname(
                 for: conn.remoteAddress,
-                enabled: appState.settings.reverseDNSEnabled
+                enabled: resolveOn
             )
-            let norm = DestinationAnalyzer.normalizeDestination(remoteIP: conn.remoteAddress, ptrHost: ptr)
-            let geo = conn.isLAN ? nil : appState.diagnostics.cachedGeoBadge(for: conn.remoteAddress)
+            let rawDomain: String? = {
+                guard resolveOn else { return nil }
+                if !conn.remoteHostname.isEmpty { return conn.remoteHostname }
+                return ptr
+            }()
+            let maskedHost = rawDomain.map { Fmt.maskIP($0, masked: appState.settings.maskPublicIPs) }
+            let norm = DestinationAnalyzer.normalizeDestination(
+                remoteIP: conn.remoteAddress,
+                ptrHost: !conn.remoteHostname.isEmpty ? conn.remoteHostname : ptr
+            )
+            let geo = (conn.isLAN || LANClassifier.isFakeIP(conn.remoteAddress)) ? nil : appState.diagnostics.cachedGeoBadge(for: conn.remoteAddress)
 
             VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 5) {
@@ -659,43 +753,52 @@ struct ConnectionsPageView: View {
                             .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
                     }
 
-                    Text(verbatim: ptr != nil ? "\(ptr!):\(conn.remotePort)" : endpoint)
+                    Text(verbatim: maskedHost != nil ? (conn.remotePort.isEmpty ? maskedHost! : "\(maskedHost!):\(conn.remotePort)") : maskedEndpoint)
                         .font(DS.Typography.monoSmall)
+                        .fontWeight(maskedHost != nil ? .medium : .regular)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .layoutPriority(1)
 
-                    if !conn.isLAN && !norm.serviceName.isEmpty {
+                    if !conn.isLAN && !norm.serviceName.isEmpty && norm.serviceName != "代理网关" {
                         DSServiceBadge(name: norm.serviceName, isProxiedNode: false)
                     }
                 }
-                if ptr != nil {
-                    Text(verbatim: endpoint)
+                if maskedHost != nil {
+                    let subInfo = !conn.proxyChain.isEmpty ? "\(maskedEndpoint) · \(conn.proxyChain)" : maskedEndpoint
+                    Text(verbatim: subInfo)
+                        .font(DS.Typography.monoCaption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if !conn.proxyChain.isEmpty {
+                    Text(verbatim: "节点：\(conn.proxyChain)")
                         .font(DS.Typography.monoCaption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
             .contextMenu {
-                if !conn.isLAN {
+                if !conn.isLAN && !LANClassifier.isFakeIP(conn.remoteAddress) {
                     Button {
                         appState.inspectTargetInIPAudit(conn.remoteAddress)
                     } label: {
-                        Label("在 IP 体检中心深查 \(conn.remoteAddress)", systemImage: "bolt.shield")
+                        Label("在 IP 体检中心深查 \(maskedRemote)", systemImage: "bolt.shield")
                     }
                 }
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(conn.remoteAddress, forType: .string)
+                    appState.showDashboardToast("已复制远端 IP 地址")
                 } label: {
                     Label("复制远端 IP 地址", systemImage: "doc.on.doc")
                 }
-                if let ptr {
+                if let dom = (!conn.remoteHostname.isEmpty ? conn.remoteHostname : ptr) {
                     Button {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(ptr, forType: .string)
+                        NSPasteboard.general.setString(dom, forType: .string)
+                        appState.showDashboardToast("已复制远端域名")
                     } label: {
-                        Label("复制反向域名 (\(ptr))", systemImage: "link")
+                        Label("复制远端域名 (\(dom))", systemImage: "link")
                     }
                 }
             }

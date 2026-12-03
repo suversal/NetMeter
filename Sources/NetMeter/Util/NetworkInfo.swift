@@ -6,14 +6,16 @@ import SystemConfiguration
 struct NetworkSummary: Equatable, Sendable {
     var networkTitle: String      // 如 Wi-Fi SSID / "Wi-Fi" / "以太网" / "未连接"
     var interfaceName: String     // 如 "en0"
-    var localIP: String           // 如 "192.168.1.100"
+    var localIP: String           // 如 "192.168.1.100" 或 IPv6-only 下的全局单播 IPv6
     var isWiFi: Bool
+    var ssid: String = ""
 
     static let placeholder = NetworkSummary(
         networkTitle: "正在检测网络…",
         interfaceName: "en0",
         localIP: "—",
-        isWiFi: false
+        isWiFi: false,
+        ssid: ""
     )
 }
 
@@ -51,7 +53,8 @@ enum NetworkInfoReader {
     }
 
     static func current() -> NetworkSummary {
-        let addrs = activeIPv4Interfaces()
+        let v4Addrs = activeIPv4Interfaces()
+        let addrs = !v4Addrs.isEmpty ? v4Addrs : activeGlobalIPv6Interfaces()
         let hwPorts = hardwarePortMap()
         let primaryIface = primaryPhysicalInterface()
 
@@ -75,9 +78,13 @@ enum NetworkInfoReader {
             || (active.name == "en0" && active.ip.hasPrefix("172.20.10."))
 
         var title = "以太网"
+        var currentSSID = ""
         if isWiFi {
-            if let ssid = CWWiFiClient.shared().interface(withName: active.name)?.ssid(), !ssid.isEmpty {
-                title = ssid
+            let detectedSSID = CWWiFiClient.shared().interface(withName: active.name)?.ssid() ?? ""
+            let fallbackSSID = detectedSSID.isEmpty ? LocationDetector.lookupIPConfigSSID(interfaceName: active.name) : detectedSSID
+            if !fallbackSSID.isEmpty {
+                currentSSID = fallbackSSID
+                title = fallbackSSID
             } else {
                 title = "Wi-Fi"
             }
@@ -91,7 +98,8 @@ enum NetworkInfoReader {
             networkTitle: title,
             interfaceName: active.name,
             localIP: active.ip,
-            isWiFi: isWiFi
+            isWiFi: isWiFi,
+            ssid: currentSSID
         )
     }
 
@@ -120,7 +128,7 @@ enum NetworkInfoReader {
                         NI_NUMERICHOST
                     ) == 0 {
                         let ip = String(cString: hostname)
-                        if !ip.hasPrefix("169.254.") {
+                        if !ip.hasPrefix("169.254.") && !ip.hasPrefix("127.") {
                             seen.insert(name)
                             result.append((name, ip))
                         }
@@ -132,7 +140,46 @@ enum NetworkInfoReader {
         return result
     }
 
-    private static func hardwarePortMap() -> [String: String] {
+    /// 纯 IPv6 网络环境兜底：提取处于活跃状态且持有全局单播 IPv6 地址 (2000::/3，排除 Fake-IPv6) 的物理/蜂窝网卡
+    private static func activeGlobalIPv6Interfaces() -> [(name: String, ip: String)] {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
+        defer { freeifaddrs(first) }
+
+        var result: [(String, String)] = []
+        var seen = Set<String>()
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET6) {
+                let name = String(cString: cur.pointee.ifa_name)
+                if (name.hasPrefix("en") || name.hasPrefix("pdp_ip")), !seen.contains(name) {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(
+                        addr,
+                        socklen_t(addr.pointee.sa_len),
+                        &hostname,
+                        socklen_t(hostname.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    ) == 0 {
+                        let raw = String(cString: hostname)
+                        let clean = String(raw.split(separator: "%", maxSplits: 1).first ?? Substring(raw)).lowercased()
+                        if !LANClassifier.isPrivateV6(clean) && !LANClassifier.isFakeIP(clean, isV6: true) {
+                            seen.insert(name)
+                            result.append((name, clean))
+                        }
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return result
+    }
+
+    static func hardwarePortMap() -> [String: String] {
         guard let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return [:] }
         var map: [String: String] = [:]
         for iface in list {
@@ -141,7 +188,7 @@ enum NetworkInfoReader {
                 if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
                     map[bsd] = "Wi-Fi"
                 } else if let disp = SCNetworkInterfaceGetLocalizedDisplayName(iface) as String? {
-                    map[bsd] = disp
+                    map[bsd] = disp.replacingOccurrences(of: "\u{2011}", with: "-")
                 } else {
                     map[bsd] = type
                 }

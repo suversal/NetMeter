@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 
 struct KnownServiceInfo: Equatable, Sendable {
@@ -61,16 +62,16 @@ enum DestinationAnalyzer {
         "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.hk", "co.uk", "co.jp", "co.kr", "com.tw"
     ]
 
-    /// 将 PTR 主机名或公网 IP 规约为注册根域名（如 p12.icloud.com -> icloud.com）或 /24、/48 网段
+    /// 将 PTR / SNI 主机名或公网 IP 规约为注册根域名（如 p12.icloud.com -> icloud.com）或 /24、/48 网段
     static func normalizeDestination(remoteIP: String, ptrHost: String?) -> (destKey: String, serviceName: String) {
-        if LANClassifier.isFakeIP(remoteIP) {
-            return ("网关透明代理 (Fake-IP)", "代理网关")
-        }
         if let host = ptrHost?.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n")).lowercased(),
            !host.isEmpty, host.contains("."), !isNumericIPv4(host) {
             let regDomain = extractRegistrableDomain(host)
             let svc = matchService(domain: regDomain, fullHost: host, ip: remoteIP)
             return (regDomain, svc)
+        }
+        if LANClassifier.isFakeIP(remoteIP) {
+            return ("网关透明代理 (Fake-IP)", "代理网关")
         }
 
         let ipSvc = matchServiceByIP(remoteIP)
@@ -89,16 +90,37 @@ enum DestinationAnalyzer {
     }
 
     static func aggregateSubnet(_ ip: String) -> String {
-        if ip.contains(":") {
-            let groups = ip.lowercased().split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-            let prefix = groups.prefix(3).filter { !$0.isEmpty }.joined(separator: ":")
-            return prefix.isEmpty ? ip : "\(prefix)::/48"
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(":") {
+            let cleanV6 = trimmed.split(separator: "%", maxSplits: 1).first.map(String.init) ?? trimmed
+            var addr6 = in6_addr()
+            if inet_pton(AF_INET6, cleanV6, &addr6) == 1 {
+                var bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+                // ::ffff:0:0/96 映射地址按嵌入的 IPv4 /24 聚合
+                if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+                    return "\(bytes[12]).\(bytes[13]).\(bytes[14]).0/24"
+                }
+                for i in 6..<16 { bytes[i] = 0 }
+                var masked = in6_addr()
+                withUnsafeMutableBytes(of: &masked) { dst in
+                    for i in 0..<16 { dst[i] = bytes[i] }
+                }
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                inet_ntop(AF_INET6, &masked, &buf, socklen_t(INET6_ADDRSTRLEN))
+                return "\(String(cString: buf).lowercased())/48"
+            }
+            return trimmed
         } else {
-            let octets = ip.split(separator: ".")
+            var addr4 = in_addr()
+            if inet_pton(AF_INET, trimmed, &addr4) == 1 {
+                let bytes = withUnsafeBytes(of: &addr4) { Array($0) }
+                return "\(bytes[0]).\(bytes[1]).\(bytes[2]).0/24"
+            }
+            let octets = trimmed.split(separator: ".")
             if octets.count == 4 {
                 return "\(octets[0]).\(octets[1]).\(octets[2]).0/24"
             }
-            return ip
+            return trimmed
         }
     }
 
@@ -159,8 +181,20 @@ enum DestinationAnalyzer {
         if d == "openai.com" || d == "chatgpt.com" || d == "oaistatic.com" || d == "oaiusercontent.com" {
             return "OpenAI"
         }
-        if d == "anthropic.com" || d == "claude.ai" {
+        if d == "anthropic.com" || d == "claude.ai" || d == "claudeusercontent.com" {
             return "Anthropic"
+        }
+        if d == "cursor.sh" || d == "cursor.com" {
+            return "Cursor AI"
+        }
+        if d == "telegram.org" || d == "t.me" || d == "telesco.pe" || d == "tdesktop.com" {
+            return "Telegram"
+        }
+        if d == "x.com" || d == "twitter.com" || d == "twimg.com" {
+            return "X / Twitter"
+        }
+        if d == "youtube.com" || d == "ytimg.com" || d == "youtu.be" {
+            return "YouTube"
         }
         if d == "github.com" || d == "githubusercontent.com" || d == "githubassets.com" {
             return "GitHub"
@@ -195,8 +229,12 @@ enum DestinationAnalyzer {
             return KnownServiceInfo(name: name, color: DS.Colors.download, symbol: "icloud.fill")
         case "Google Drive", "Google":
             return KnownServiceInfo(name: name, color: DS.Colors.categoryBrowser, symbol: "globe")
-        case "Google AI", "OpenAI", "Anthropic":
+        case "Google AI", "OpenAI", "Anthropic", "Cursor AI":
             return KnownServiceInfo(name: name, color: DS.Colors.categoryAI, symbol: "sparkles")
+        case "Telegram", "X / Twitter":
+            return KnownServiceInfo(name: name, color: DS.Colors.download, symbol: "paperplane.fill")
+        case "YouTube":
+            return KnownServiceInfo(name: name, color: DS.Colors.categoryVideo, symbol: "play.tv.fill")
         case "OneDrive", "Microsoft":
             return KnownServiceInfo(name: name, color: DS.Colors.serviceMicrosoft, symbol: "cloud.fill")
         case "Dropbox":

@@ -35,14 +35,13 @@ struct DestinationsPageView: View {
 
     @State private var groupDimension: GroupDimension = .domain
     @State private var channelFilter: ChannelFilter = .all
-    @State private var customStart: Date = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
-    @State private var customEnd: Date = Date()
     @State private var rows: [DestinationSummaryRow] = []
     @State private var filteredRows: [DestinationSummaryRow] = []
     @State private var aggregatedGroups: [AggregatedGroupRow] = []
     @State private var selectedDestID: DestinationSummaryRow.ID? = nil
     @State private var selectedGroupID: AggregatedGroupRow.ID? = nil
     @State private var showInspector: Bool
+    @State private var userToggledInspector: Bool = false
     @State private var isLoading: Bool = true
     @State private var sortOrder: [KeyPathComparator<DestinationSummaryRow>] = [
         .init(\.wanUp, order: .reverse)
@@ -51,6 +50,11 @@ struct DestinationsPageView: View {
     init(appState: AppState) {
         self.appState = appState
         _showInspector = State(initialValue: appState.dashboardWindowWidth >= 1100)
+    }
+
+    private func displayDestKey(_ rawKey: String) -> String {
+        let clean = DestinationAnalyzer.cleanDisplayKey(rawKey)
+        return Fmt.maskIP(clean, masked: appState.settings.maskPublicIPs)
     }
 
     private var activeRangeTimestamps: (start: Int, end: Int) {
@@ -72,7 +76,9 @@ struct DestinationsPageView: View {
             let cyc = TimeBucket.billingCycleRange(now: now, startDay: appState.settings.billingStartDay)
             return (Int(cyc.start.timeIntervalSince1970), Int(cyc.end.timeIntervalSince1970))
         case .custom:
-            return (TimeBucket.startOfDay(min(customStart, customEnd)), TimeBucket.endOfDay(max(customStart, customEnd)))
+            let s = min(appState.sharedCustomStart, appState.sharedCustomEnd)
+            let e = max(appState.sharedCustomStart, appState.sharedCustomEnd)
+            return (TimeBucket.startOfDay(s), TimeBucket.endOfDay(e))
         }
     }
 
@@ -233,6 +239,8 @@ struct DestinationsPageView: View {
         DSInspectorSplitView(isPresented: $showInspector, inspectorWidth: 236) {
             VStack(spacing: 0) {
                 filterSubbar
+                Divider().opacity(0.45)
+                introGuideBanner
                 if appState.sharedTimeRange == .custom {
                     Divider().opacity(0.5)
                     customDateSubbar
@@ -272,11 +280,25 @@ struct DestinationsPageView: View {
                 .foregroundStyle(DS.Colors.primaryText(colorScheme))
         }
         .onAppear {
-            showInspector = appState.dashboardWindowWidth >= 1100
+            if !userToggledInspector {
+                showInspector = appState.dashboardWindowWidth >= 1100
+            }
+            if let req = appState.requestedDestinationsGroup {
+                groupDimension = req
+                appState.requestedDestinationsGroup = nil
+            }
             reloadDestinations(flushFirst: false)
         }
+        .onChange(of: appState.requestedDestinationsGroup) { _, newReq in
+            if let req = newReq {
+                groupDimension = req
+                appState.requestedDestinationsGroup = nil
+            }
+        }
         .onChange(of: appState.dashboardWindowWidth) { _, newW in
-            showInspector = newW >= 1100
+            if !userToggledInspector {
+                showInspector = newW >= 1100
+            }
         }
         .onChange(of: channelFilter) { _, _ in recomputeVisibleData() }
         .onChange(of: groupDimension) { _, _ in recomputeVisibleData() }
@@ -285,8 +307,8 @@ struct DestinationsPageView: View {
         .onChange(of: appState.geoBadgesVersionTick) { _, _ in recomputeVisibleData() }
         .onChange(of: appState.sharedTimeRange) { _, _ in reloadDestinations(flushFirst: true) }
         .onChange(of: appState.settings.selectedLocationFilterKey) { _, _ in reloadDestinations(flushFirst: false) }
-        .onChange(of: customStart) { _, _ in if appState.sharedTimeRange == .custom { reloadDestinations(flushFirst: false) } }
-        .onChange(of: customEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadDestinations(flushFirst: false) } }
+        .onChange(of: appState.sharedCustomStart) { _, _ in if appState.sharedTimeRange == .custom { reloadDestinations(flushFirst: false) } }
+        .onChange(of: appState.sharedCustomEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadDestinations(flushFirst: false) } }
         .onChange(of: appState.dbFlushGeneration) { _, _ in
             if appState.sharedTimeRange != .yesterday {
                 reloadDestinations(flushFirst: false)
@@ -298,6 +320,7 @@ struct DestinationsPageView: View {
         Table(filteredRows, selection: $selectedDestID, sortOrder: $sortOrder) {
             TableColumn("远端域名 / 网段", value: \.destKey) { row in
                 let cleanKey = DestinationAnalyzer.cleanDisplayKey(row.destKey)
+                let shownKey = displayDestKey(row.destKey)
                 let geo = appState.diagnostics.cachedGeoBadge(for: row.destKey)
                 HStack(spacing: DS.Space.xs) {
                     if let geo, !geo.flag.isEmpty {
@@ -310,7 +333,7 @@ struct DestinationsPageView: View {
                             .foregroundStyle(row.isProxiedNode ? DS.Colors.lan : DS.Colors.download)
                             .frame(width: 18)
                     }
-                    Text(verbatim: cleanKey)
+                    Text(verbatim: shownKey)
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -480,6 +503,7 @@ struct DestinationsPageView: View {
                         ) {
                             channelFilter = f
                         }
+                        .focusEffectDisabled()
                     }
                 }
             }
@@ -487,15 +511,21 @@ struct DestinationsPageView: View {
             Spacer(minLength: 4)
 
             let sumUp = filteredRows.reduce(UInt64(0)) { $0 &+ $1.wanUp }
-            HStack(spacing: 4) {
-                Text("公网↑")
-                    .font(DS.Typography.secondary)
-                    .foregroundStyle(.secondary)
-                DSTableBytesText(bytes: sumUp, color: DS.Colors.upload, fontSize: 11.5, mutedWhenZero: false)
+            let sumDown = filteredRows.reduce(UInt64(0)) { $0 &+ $1.wanDown }
+            HStack(spacing: 8) {
+                HStack(spacing: 3) {
+                    Text("公网↑").font(DS.Typography.secondary).foregroundStyle(.secondary)
+                    DSTableBytesText(bytes: sumUp, color: DS.Colors.upload, fontSize: 11.5, mutedWhenZero: false)
+                }
+                HStack(spacing: 3) {
+                    Text("公网↓").font(DS.Typography.secondary).foregroundStyle(.secondary)
+                    DSTableBytesText(bytes: sumDown, color: DS.Colors.download, fontSize: 11.5, mutedWhenZero: false)
+                }
             }
             .fixedSize(horizontal: true, vertical: false)
 
             Button {
+                userToggledInspector = true
                 showInspector.toggle()
             } label: {
                 Image(systemName: "sidebar.trailing")
@@ -512,26 +542,51 @@ struct DestinationsPageView: View {
                     )
             }
             .buttonStyle(.plain)
+            .dsPointingHand()
             .fixedSize()
+            .accessibilityLabel(showInspector ? "收起去向详情栏" : "展开去向详情栏")
             .dsTooltip(showInspector ? "收起详情栏" : "展开详情栏", id: "dest_inspector_toggle", preferredEdge: .bottom)
         }
         .padding(.horizontal, DS.Space.md)
         .frame(height: 42)
     }
 
+    private var introGuideBanner: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "globe.asia.australia.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(DS.Colors.download)
+            Text("查看本机流量都发往了哪些网站域名、云服务品牌（如 GitHub、Anthropic、iCloud）与国家/地区；点击任意行可在右侧反查发起连接的应用。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(verbatim: "共 \(filteredRows.count) 个目标")
+                .font(DS.Typography.monoCaption)
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+                .fixedSize()
+        }
+        .padding(.horizontal, DS.Space.md)
+        .frame(height: 30)
+        .background(DS.Colors.subtleFill(colorScheme).opacity(0.35))
+    }
+
     private var customDateSubbar: some View {
-        HStack(spacing: DS.Space.sm) {
+        let now = Date()
+        let lowerEnd = min(appState.sharedCustomStart, now)
+        return HStack(spacing: DS.Space.sm) {
             Image(systemName: "calendar.badge.clock")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Text("自定义时段")
                 .font(DS.Typography.secondaryMedium)
                 .foregroundStyle(.secondary)
-            DatePicker("从", selection: $customStart, displayedComponents: .date)
+            DatePicker("从", selection: $appState.sharedCustomStart, in: ...appState.sharedCustomEnd, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
-            DatePicker("至", selection: $customEnd, displayedComponents: .date)
+            DatePicker("至", selection: $appState.sharedCustomEnd, in: lowerEnd...now, displayedComponents: .date)
                 .datePickerStyle(.compact)
                 .font(DS.Typography.secondary)
                 .fixedSize()
@@ -595,7 +650,7 @@ struct DestinationsPageView: View {
                             .font(DS.Typography.sectionTitle)
 
                         ForEach(grp.memberDomains.prefix(12), id: \.self) { dom in
-                            Text(verbatim: DestinationAnalyzer.cleanDisplayKey(dom))
+                            Text(verbatim: displayDestKey(dom))
                                 .font(DS.Typography.monoCaption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -607,6 +662,7 @@ struct DestinationsPageView: View {
             } else if let dest = selectedDestination {
                 let geo = appState.diagnostics.cachedGeoBadge(for: dest.destKey)
                 let cleanDestKey = DestinationAnalyzer.cleanDisplayKey(dest.destKey)
+                let shownDestKey = displayDestKey(dest.destKey)
                 VStack(alignment: .leading, spacing: DS.Space.md) {
                     VStack(alignment: .leading, spacing: DS.Space.xs) {
                         HStack(spacing: DS.Space.xs) {
@@ -617,7 +673,7 @@ struct DestinationsPageView: View {
                                     .font(.system(size: 18))
                                     .foregroundStyle(dest.isProxiedNode ? DS.Colors.lan : DS.Colors.download)
                             }
-                            Text(verbatim: cleanDestKey)
+                            Text(verbatim: shownDestKey)
                                 .font(.system(size: 13.5, weight: .bold, design: .monospaced))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -640,6 +696,7 @@ struct DestinationsPageView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
+                            .dsPointingHand()
                             .fixedSize()
                             .dsTooltip("在 IP 体检中心深查该目标的真伪家宽、BGP 上游线路与黑名单信誉", id: "dest_deep_ip_audit")
                         }
@@ -735,6 +792,7 @@ struct DestinationsPageView: View {
             .background(DS.Colors.cardSurface(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
         }
         .buttonStyle(.plain)
+        .dsPointingHand()
     }
 
     private func reloadDestinations(flushFirst: Bool) {

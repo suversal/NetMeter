@@ -20,45 +20,82 @@ enum CurlIPMode: Sendable {
     case dualStack
 }
 
+private actor AsyncProbeLimiter {
+    private let limit: Int
+    private var active: Int = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int = 8) {
+        self.limit = max(1, limit)
+    }
+
+    func acquire() async {
+        if active < limit {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            active = max(0, active - 1)
+        }
+    }
+}
+
 enum CurlHTTPProbe {
     static let chromeUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    /// 读取 macOS 当前启用的系统 HTTP / SOCKS5 代理（若用户处于系统代理模式而非 TUN 模式，自动附加给 curl）
+    private static func formatProxyHost(_ host: String) -> String {
+        (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
+    }
+
+    /// 读取 macOS 当前启用的系统 HTTP / SOCKS5 代理（若用户处于系统代理模式而非 TUN 模式，自动附加给 curl；自动包裹 IPv6 方括号）
     static func activeSystemProxyArg() -> [String] {
         guard let dict = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return [] }
         if let httpsOn = dict[kCFNetworkProxiesHTTPSEnable as String] as? Int, httpsOn == 1,
            let host = dict[kCFNetworkProxiesHTTPSProxy as String] as? String, !host.isEmpty,
            let port = dict[kCFNetworkProxiesHTTPSPort as String] as? Int, port > 0 {
-            return ["-x", "http://\(host):\(port)"]
+            return ["-x", "http://\(formatProxyHost(host)):\(port)"]
         }
         if let httpOn = dict[kCFNetworkProxiesHTTPEnable as String] as? Int, httpOn == 1,
            let host = dict[kCFNetworkProxiesHTTPProxy as String] as? String, !host.isEmpty,
            let port = dict[kCFNetworkProxiesHTTPPort as String] as? Int, port > 0 {
-            return ["-x", "http://\(host):\(port)"]
+            return ["-x", "http://\(formatProxyHost(host)):\(port)"]
         }
         if let socksOn = dict[kCFNetworkProxiesSOCKSEnable as String] as? Int, socksOn == 1,
            let host = dict[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty,
            let port = dict[kCFNetworkProxiesSOCKSPort as String] as? Int, port > 0 {
-            return ["--socks5-hostname", "\(host):\(port)"]
+            return ["--socks5-hostname", "\(formatProxyHost(host)):\(port)"]
         }
         return []
     }
 
-    private static let concurrencyLimiter = DispatchSemaphore(value: 20)
+    private static let concurrencyLimiter = AsyncProbeLimiter(limit: 12)
 
     static func fetch(
         _ urlStr: String,
-        timeout: TimeInterval = 13.0,
+        timeout: TimeInterval = 16.0,
         mode: CurlIPMode = .v4Only,
         cookie: String? = nil,
+        extraHeaders: [String] = [],
         maxBytes: Int = 180_000
     ) async -> CurlProbeResult? {
-        // 使用受控并发信号量（上限 8 个并发 curl）防止全量体检瞬时派生数十个子进程与 GCD 线程膨胀
-        await withCheckedContinuation { cont in
+        // 使用纯协程挂起限流器（上限 12 个并发 curl），等待期间占用 0 个 GCD 线程，彻底消除线程池饥饿
+        await concurrencyLimiter.acquire()
+        defer {
+            Task { await concurrencyLimiter.release() }
+        }
+        if Task.isCancelled { return nil }
+        return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
-                concurrencyLimiter.wait()
-                defer { concurrencyLimiter.signal() }
-                let res = fetchSync(urlStr, timeout: timeout, mode: mode, cookie: cookie, maxBytes: maxBytes)
+                let res = fetchSync(urlStr, timeout: timeout, mode: mode, cookie: cookie, extraHeaders: extraHeaders, maxBytes: maxBytes)
                 cont.resume(returning: res)
             }
         }
@@ -66,9 +103,10 @@ enum CurlHTTPProbe {
 
     static func fetchSync(
         _ urlStr: String,
-        timeout: TimeInterval = 13.0,
+        timeout: TimeInterval = 16.0,
         mode: CurlIPMode = .v4Only,
         cookie: String? = nil,
+        extraHeaders: [String] = [],
         maxBytes: Int = 180_000
     ) -> CurlProbeResult? {
         let marker = "\n__NM_META_9F3A__\n"
@@ -80,6 +118,9 @@ enum CurlHTTPProbe {
             "-H", "Accept: text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             "-w", "\(marker)%{http_code}\t%{url_effective}\t%{remote_ip}\t%{local_ip}\t%{time_appconnect}\t%{time_connect}\t%{time_starttransfer}\t%{time_total}",
         ]
+        for h in extraHeaders {
+            args.append(contentsOf: ["-H", h])
+        }
         switch mode {
         case .v4Only:
             args.append("-4")
@@ -197,7 +238,7 @@ struct IPBlacklistAuditReport: Equatable, Sendable {
     var summaryText: String = "尚未执行全球 RBL 黑名单与原生性核验"
 }
 
-// MARK: - 2. Multi-Source IP & CDN Edge Waterfall Models (ip.skk.moe / ipcheck.ing)
+// MARK: - 2. Multi-Source IP & CDN Edge Waterfall Models
 
 struct MultiSourceIPItem: Identifiable, Equatable, Sendable {
     let id: String
@@ -308,7 +349,7 @@ struct BufferbloatSpeedReport: Equatable, Sendable {
     }
 }
 
-// MARK: - Native All-in-One Probe Engines
+// MARK: - Native Network Probe Engines
 
 enum IPAllInOneProbesEngine {
     static let defaultMultiSources: [MultiSourceIPItem] = [
@@ -371,6 +412,9 @@ enum IPAllInOneProbesEngine {
         )
 
         let hits = nodes.filter(\.isListed)
+        let verifiedCleanCount = nodes.filter { !$0.isListed && $0.returnCode == "Clean" }.count
+        let unverifiedCount = nodes.filter { !$0.isListed && $0.returnCode != "Clean" }.count
+
         var risk = 8
         if isHosting { risk += 26 }
         if isProxyFlagged { risk += 22 }
@@ -379,27 +423,39 @@ enum IPAllInOneProbesEngine {
         risk = min(100, max(3, risk))
 
         let (label, lvl): (String, InsightLevel) = {
-            if risk <= 20 && hits.isEmpty {
-                return ("极度纯净 (\(risk)/100) · 零黑名单", .normal)
-            } else if risk <= 52 && hits.isEmpty {
-                return ("常规机房/轻度共享 (\(risk)/100) · 零黑名单", .normal)
-            } else if hits.isEmpty {
-                return ("中度风控 (\(risk)/100) · 共享出口痕迹明显", .notice)
-            } else {
+            if !hits.isEmpty {
                 return ("高危拉黑 (\(risk)/100) · 命中 \(hits.count) 个安全黑名单", .anomaly)
+            }
+            if verifiedCleanCount == 0 && !nodes.isEmpty {
+                return ("RBL 待核验 (\(risk)/100) · 公共递归查询受限/超时", .notice)
+            }
+            if unverifiedCount > 0 {
+                return ("部分核验 (\(risk)/100) · \(verifiedCleanCount)/\(nodes.count) 库未拉黑（\(unverifiedCount) 项限流待验）", risk <= 52 ? .notice : .notice)
+            }
+            if risk <= 20 {
+                return ("极度纯净 (\(risk)/100) · 零黑名单", .normal)
+            } else if risk <= 52 {
+                return ("常规机房/轻度共享 (\(risk)/100) · 零黑名单", .normal)
+            } else {
+                return ("中度风控 (\(risk)/100) · 共享出口痕迹明显", .notice)
             }
         }()
 
         let summary: String = {
-            if hits.isEmpty {
-                let natDesc = nativeness.isEvaluated
-                    ? (nativeness.isNativeIP ? "WHOIS 注册地与落地一致（原生 IP）" : "WHOIS 注册在 \(nativeness.whoisCountryCode) 而落地在 \(geoCountryCode)（BGP 广播 IP）")
-                    : "已完成 6 大反滥用组织实时核验"
-                return "当前出口未出现在 Spamhaus / SpamCop / Barracuda / SORBS / DroneBL / Tor 黑名单库中；\(natDesc)。"
-            } else {
+            let natDesc = nativeness.isEvaluated
+                ? (nativeness.isNativeIP ? "WHOIS 注册地与落地一致（原生 IP）" : "WHOIS 注册在 \(nativeness.whoisCountryCode) 而落地在 \(geoCountryCode)（BGP 广播 IP）")
+                : "已完成原生性核验"
+            if !hits.isEmpty {
                 let names = hits.map(\.provider).joined(separator: "、")
                 return "当前出口 IP 被 \(names) 标记为垃圾邮件/扫描或恶意代理源，极易遭遇 Cloudflare 五秒盾验证码或服务封号，建议切换节点。"
             }
+            if verifiedCleanCount == 0 && !nodes.isEmpty {
+                return "公共 DNS 对 RBL 查询返回限流码 (127.255.255.*) 或超时，暂无法确认全部黑名单状态；\(natDesc)。"
+            }
+            if unverifiedCount > 0 {
+                return "已完成 \(verifiedCleanCount)/\(nodes.count) 个反滥用库核验未见拉黑（另有 \(unverifiedCount) 个库对公共 DNS 限流待复核）；\(natDesc)。"
+            }
+            return "当前出口未出现在 Spamhaus / SpamCop / Barracuda / SORBS / DroneBL / Tor 黑名单库中；\(natDesc)。"
         }()
 
         return IPBlacklistAuditReport(
@@ -440,6 +496,13 @@ enum IPAllInOneProbesEngine {
         return ("", "")
     }
 
+    private enum DNSBLZoneProbeOutcome: Sendable {
+        case listed(String)
+        case clean
+        case rateLimited(String)
+        case unverified
+    }
+
     private static func checkDNSBLZones(ipv4: String) async -> [DNSBLNodeItem] {
         let octets = ipv4.split(separator: ".")
         guard octets.count == 4 else { return [] }
@@ -459,24 +522,36 @@ enum IPAllInOneProbesEngine {
             for (idx, z) in zones.enumerated() {
                 group.addTask {
                     let qname = "\(reversedIP).\(z.zone)"
-                    let resolved = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                    var outcome = await withCheckedContinuation { (cont: CheckedContinuation<DNSBLZoneProbeOutcome, Never>) in
                         DispatchQueue.global(qos: .utility).async {
-                            cont.resume(returning: resolveIPv4A(hostname: qname))
+                            cont.resume(returning: queryRawUDPDNSBL(qname: qname))
                         }
                     }
-                    // 注意：127.255.255.x 代表上游公共 DNS 被限流拒绝查询，并非命中黑名单；真实命中码为 127.0.0.x / 127.0.1.x
-                    let isRealHit: Bool = {
-                        guard let code = resolved, code.hasPrefix("127.") else { return false }
-                        if code.hasPrefix("127.255.") { return false }
-                        return true
-                    }()
-                    let item = DNSBLNodeItem(
-                        provider: z.provider,
-                        zone: z.zone,
-                        category: z.category,
-                        isListed: isRealHit,
-                        returnCode: isRealHit ? (resolved ?? "") : "Clean"
-                    )
+                    // 当代理 TUN 劫持本机 UDP 53 返回 Fake-IP 导致 Unverified，或单一解析器限流时，自动经加密 DoH JSON 接口复核真实权威 RBL 记录
+                    if case .unverified = outcome {
+                        if let dohOutcome = await queryDoHDNSBLFallback(qname: qname) {
+                            outcome = dohOutcome
+                        }
+                    } else if case .rateLimited = outcome {
+                        if let dohOutcome = await queryDoHDNSBLFallback(qname: qname),
+                           case .clean = dohOutcome {
+                            outcome = dohOutcome
+                        } else if let dohOutcome = await queryDoHDNSBLFallback(qname: qname),
+                                  case .listed = dohOutcome {
+                            outcome = dohOutcome
+                        }
+                    }
+                    let item: DNSBLNodeItem
+                    switch outcome {
+                    case .listed(let code):
+                        item = DNSBLNodeItem(provider: z.provider, zone: z.zone, category: z.category, isListed: true, returnCode: code)
+                    case .clean:
+                        item = DNSBLNodeItem(provider: z.provider, zone: z.zone, category: z.category, isListed: false, returnCode: "Clean")
+                    case .rateLimited:
+                        item = DNSBLNodeItem(provider: z.provider, zone: z.zone, category: z.category, isListed: false, returnCode: "RateLimited")
+                    case .unverified:
+                        item = DNSBLNodeItem(provider: z.provider, zone: z.zone, category: z.category, isListed: false, returnCode: "Unverified")
+                    }
                     return (idx, item)
                 }
             }
@@ -488,22 +563,194 @@ enum IPAllInOneProbesEngine {
         return results
     }
 
-    private static func resolveIPv4A(hostname: String) -> String? {
-        var hints = addrinfo()
-        hints.ai_family = AF_INET
-        hints.ai_socktype = SOCK_STREAM
-        var res: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(hostname, nil, &hints, &res) == 0, let first = res else {
-            return nil
+    /// 直接向 1.1.1.1 / 8.8.8.8 / 223.5.5.5 发送原生 UDP DNS A 记录查询，100% 绕过本机 getaddrinfo 的 Fake-IP (198.18.0.0/15) 假阳性污染，并精确区分 NXDOMAIN 干净、127.0.x 命中与 127.255.255.x 限流
+    private static func queryRawUDPDNSBL(qname: String) -> DNSBLZoneProbeOutcome {
+        let labels = qname.split(separator: ".").map(String.init)
+        guard !labels.isEmpty, labels.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 63 }) else {
+            return .unverified
         }
-        defer { freeaddrinfo(first) }
-        var addr = first.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
-        return String(cString: buf)
+
+        var sawRateLimited: String? = nil
+        for resolver in ["1.1.1.1", "8.8.8.8", "223.5.5.5"] {
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+
+            var tv = timeval(tv_sec: 1, tv_usec: 350_000)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            let txHi = UInt8.random(in: 1...254)
+            let txLo = UInt8.random(in: 1...254)
+            var pkt: [UInt8] = [
+                txHi, txLo,
+                0x01, 0x00,
+                0x00, 0x01,
+                0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00,
+            ]
+            for l in labels {
+                pkt.append(UInt8(l.utf8.count))
+                pkt.append(contentsOf: l.utf8)
+            }
+            pkt.append(0x00)
+            pkt.append(contentsOf: [0x00, 0x01, 0x00, 0x01]) // QTYPE=A, QCLASS=IN
+
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = UInt16(53).bigEndian
+            guard inet_pton(AF_INET, resolver, &dst.sin_addr) == 1 else { continue }
+
+            let sent = pkt.withUnsafeBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return withUnsafePointer(to: &dst) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        sendto(fd, base, pkt.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+            guard sent == pkt.count else { continue }
+
+            var resp = [UInt8](repeating: 0, count: 512)
+            let n = recv(fd, &resp, resp.count, 0)
+            guard n >= 12, resp[0] == txHi, resp[1] == txLo, (resp[2] & 0x80) != 0 else {
+                continue
+            }
+
+            let rcode = resp[3] & 0x0F
+            // NXDOMAIN (3) 代表该 IP 不在黑名单区域中（真实干净）
+            if rcode == 3 {
+                return .clean
+            }
+            if rcode != 0 {
+                continue
+            }
+
+            let qdCount = (Int(resp[4]) << 8) | Int(resp[5])
+            let anCount = (Int(resp[6]) << 8) | Int(resp[7])
+            if anCount == 0 {
+                return .clean
+            }
+
+            var off = 12
+            var okQ = true
+            for _ in 0..<qdCount {
+                guard let next = skipDNSBLName(resp, limit: n, from: off), next + 4 <= n else {
+                    okQ = false
+                    break
+                }
+                off = next + 4
+            }
+            guard okQ else { continue }
+
+            var sawFakeIP = false
+            for _ in 0..<anCount {
+                guard let nameEnd = skipDNSBLName(resp, limit: n, from: off), nameEnd + 10 <= n else { break }
+                let rtype = (UInt16(resp[nameEnd]) << 8) | UInt16(resp[nameEnd + 1])
+                let rdlen = (Int(resp[nameEnd + 8]) << 8) | Int(resp[nameEnd + 9])
+                let rdataStart = nameEnd + 10
+                guard rdataStart + rdlen <= n else { break }
+
+                if rtype == 1 && rdlen == 4 {
+                    let ans = "\(resp[rdataStart]).\(resp[rdataStart + 1]).\(resp[rdataStart + 2]).\(resp[rdataStart + 3])"
+                    // 严厉剔除代理透明劫持返回的 Fake-IP (198.18.0.0/15)
+                    if LANClassifier.isFakeIP(ans, isV6: false) || ans.hasPrefix("198.19.") {
+                        sawFakeIP = true
+                        break
+                    }
+                    // 127.255.255.x 代表 RBL 对公共递归 DNS 限流，尝试下一个解析器而非误报干净或拉黑
+                    if ans.hasPrefix("127.255.") {
+                        sawRateLimited = ans
+                        break
+                    }
+                    if ans.hasPrefix("127.") {
+                        return .listed(ans)
+                    }
+                }
+                off = rdataStart + rdlen
+            }
+            if sawFakeIP {
+                continue
+            }
+        }
+
+        if let rl = sawRateLimited {
+            return .rateLimited(rl)
+        }
+        return .unverified
     }
 
-    // MARK: 2. Multi-Source IP & CDN Edge Waterfall (ip.skk.moe)
+    private static func queryDoHDNSBLFallback(qname: String) async -> DNSBLZoneProbeOutcome? {
+        let encoded = qname.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? qname
+        let endpoints = [
+            "https://cloudflare-dns.com/dns-query?name=\(encoded)&type=A",
+            "https://dns.google/resolve?name=\(encoded)&type=A",
+        ]
+        var sawRateLimited: String? = nil
+        for ep in endpoints {
+            guard let res = await CurlHTTPProbe.fetch(
+                ep,
+                timeout: 9.0,
+                mode: .v4Only,
+                extraHeaders: ["Accept: application/dns-json"],
+                maxBytes: 8192
+            ),
+            res.statusCode == 200,
+            let json = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any],
+            let status = json["Status"] as? Int else {
+                continue
+            }
+            if status == 3 {
+                return .clean
+            }
+            guard status == 0 else { continue }
+            guard let answers = json["Answer"] as? [[String: Any]], !answers.isEmpty else {
+                return .clean
+            }
+            var hasRateLimitInThisResp = false
+            for ans in answers {
+                let rtype = (ans["type"] as? Int) ?? 0
+                guard rtype == 1, let dataStr = (ans["data"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                    continue
+                }
+                if LANClassifier.isFakeIP(dataStr, isV6: false) { continue }
+                if dataStr.hasPrefix("127.255.") {
+                    sawRateLimited = dataStr
+                    hasRateLimitInThisResp = true
+                    break
+                }
+                if dataStr.hasPrefix("127.") {
+                    return .listed(dataStr)
+                }
+            }
+            if !hasRateLimitInThisResp {
+                return .clean
+            }
+        }
+        if let rl = sawRateLimited {
+            return .rateLimited(rl)
+        }
+        return nil
+    }
+
+    private static func skipDNSBLName(_ buf: [UInt8], limit: Int, from start: Int) -> Int? {
+        var pos = start
+        var steps = 0
+        while pos < limit && steps < 64 {
+            let len = Int(buf[pos])
+            if len == 0 { return pos + 1 }
+            if (len & 0xC0) == 0xC0 {
+                return (pos + 1 < limit) ? (pos + 2) : nil
+            }
+            pos += 1 + len
+            steps += 1
+        }
+        return nil
+    }
+
+    // MARK: 2. Multi-Source IP & CDN Edge Waterfall
 
     static func probeSingleMultiSource(_ base: MultiSourceIPItem) async -> MultiSourceIPItem {
         var item = base
@@ -629,7 +876,7 @@ enum IPAllInOneProbesEngine {
 
         switch base.id {
         case "ul_netflix":
-            // 对标 RegionRestrictionCheck：并发检测第三方版权剧 (70143836 绝命毒师) 与 Netflix 自制剧 (80018499)
+            // 并发检测第三方版权剧 (70143836 绝命毒师) 与 Netflix 自制剧 (80018499)
             // 注意：Netflix SSR 页面达 1.97MB 且底部字典自带多语言错误翻译词条，因此使用 UTF8.self 解码前 32KB <head> 校验真实状态码与 <title>
             async let nonOrig = CurlHTTPProbe.fetch("https://www.netflix.com/title/70143836", timeout: 16.0, mode: .v4Only, maxBytes: 32_768)
             async let orig = CurlHTTPProbe.fetch("https://www.netflix.com/title/80018499", timeout: 16.0, mode: .v4Only, maxBytes: 32_768)
@@ -644,6 +891,10 @@ enum IPAllInOneProbesEngine {
 
             let isPlayablePage: (CurlProbeResult?) -> Bool = { res in
                 guard let res, res.statusCode == 200 else { return false }
+                let effPath = res.effectiveURL?.path.lowercased() ?? ""
+                if effPath.contains("/login") || effPath.contains("notavailable") || effPath.contains("/error") {
+                    return false
+                }
                 let headHTML = String(decoding: res.data.prefix(8192), as: UTF8.self)
                 if headHTML.contains("NSES-404") || headHTML.contains("Not Available</title>") || headHTML.contains("Page Not Found") {
                     return false
@@ -657,8 +908,10 @@ enum IPAllInOneProbesEngine {
 
             if isPlayablePage(rNon) {
                 item.state = .unlocked
-                item.regionCode = region.isEmpty ? "US" : region
-                item.detailNote = "支持非自制第三方版权片库与自制剧 (\(flag(item.regionCode)) \(item.regionCode))"
+                item.regionCode = region.isEmpty ? "Available" : region
+                item.detailNote = region.isEmpty
+                    ? "支持非自制第三方版权片库与自制剧"
+                    : "支持非自制第三方版权片库与自制剧 (\(flag(region)) \(region))"
             } else if isPlayablePage(rOrig) {
                 item.state = .partial
                 item.regionCode = region
@@ -752,10 +1005,14 @@ enum IPAllInOneProbesEngine {
                 item.state = .restricted
                 item.regionCode = reg
                 item.detailNote = "当前落地 (\(reg)) 处于 TikTok 停服或锁区范围"
-            } else if (200...399).contains(res.statusCode) {
+            } else if (200...399).contains(res.statusCode) && !reg.isEmpty {
                 item.state = .unlocked
-                item.regionCode = reg.isEmpty ? "Available" : reg
-                item.detailNote = reg.isEmpty ? "网页与推荐流正常访问" : "区域正常解锁 (\(flag(reg)) \(reg))"
+                item.regionCode = reg
+                item.detailNote = "区域正常解锁 (\(flag(reg)) \(reg))"
+            } else if (200...399).contains(res.statusCode) {
+                item.state = .partial
+                item.regionCode = "待确认"
+                item.detailNote = "页面可达但未返回有效区域代码（可能命中风控墙）"
             } else {
                 item.state = .blocked
                 item.detailNote = "HTTP \(res.statusCode)"
@@ -763,20 +1020,44 @@ enum IPAllInOneProbesEngine {
             return item
 
         case "ul_spotify":
-            // 直接探测 open.spotify.com 避免 www.spotify.com 跨域名 301 触发两次冷启动 DNS 解析耗时翻倍
-            guard let res = await CurlHTTPProbe.fetch("https://open.spotify.com/robots.txt", timeout: 14.0, mode: .v4Only, maxBytes: 8192) else {
+            async let mastheadTask = CurlHTTPProbe.fetch("https://www.spotify.com/api/masthead/v1/masthead?market=us", timeout: 12.0, mode: .v4Only, maxBytes: 16_384)
+            async let homeTask = CurlHTTPProbe.fetch("https://www.spotify.com/", timeout: 14.0, mode: .v4Only, maxBytes: 32_768)
+            let (apiRes, pageRes) = await (mastheadTask, homeTask)
+
+            guard let primary = pageRes ?? apiRes else {
                 item.state = .failed
                 item.detailNote = "连接超时"
                 return item
             }
-            item.latencyMs = res.handshakeMs
-            if (200...399).contains(res.statusCode) {
+            item.latencyMs = primary.handshakeMs
+
+            let finalURL = pageRes?.effectiveURL?.absoluteString.lowercased() ?? ""
+            let bodyLower = pageRes.map { String(decoding: $0.data.prefix(24_000), as: UTF8.self).lowercased() } ?? ""
+            let pathMarket = extractSpotifyMarketRegion(pageRes?.effectiveURL)
+
+            if finalURL.contains("why-not-available")
+                || finalURL.contains("unavailable")
+                || bodyLower.contains("spotify is currently not available in your country")
+                || bodyLower.contains("目前未在你所在的国家")
+                || ["CN", "RU", "BY", "IR", "KP", "CU", "SY"].contains(pathMarket) {
+                item.state = .restricted
+                item.regionCode = pathMarket
+                item.detailNote = "当前出口地区未开通 Spotify 流媒体服务"
+            } else if pageRes?.statusCode == 403 || pageRes?.statusCode == 451 || apiRes?.statusCode == 403 || apiRes?.statusCode == 451 {
+                item.state = .blocked
+                item.detailNote = "当前出口被 Spotify 安全策略拦截 (HTTP \(pageRes?.statusCode ?? apiRes?.statusCode ?? 403))"
+            } else if !pathMarket.isEmpty && (200...399).contains(pageRes?.statusCode ?? 0) {
+                item.state = .unlocked
+                item.regionCode = pathMarket
+                item.detailNote = "Spotify 流媒体服务区完整解锁 (\(flag(pathMarket)) \(pathMarket))"
+            } else if let apiRes, apiRes.statusCode == 200,
+                      String(decoding: apiRes.data.prefix(2048), as: UTF8.self).contains("{") {
                 item.state = .unlocked
                 item.regionCode = "Available"
-                item.detailNote = "Spotify 流媒体服务区完整解锁"
+                item.detailNote = "Spotify 服务接口正常解锁"
             } else {
                 item.state = .restricted
-                item.detailNote = "当前区域受限 (HTTP \(res.statusCode))"
+                item.detailNote = "当前区域受限 (HTTP \(primary.statusCode))"
             }
             return item
 
@@ -802,9 +1083,9 @@ enum IPAllInOneProbesEngine {
             return item
 
         case "ul_chatgpt":
-            async let webTrace = CurlHTTPProbe.fetch("https://chatgpt.com/cdn-cgi/trace", timeout: 14.0, mode: .v4Only, maxBytes: 4096)
-            async let iosRoot = CurlHTTPProbe.fetch("https://ios.chat.openai.com/", timeout: 14.0, mode: .v4Only, maxBytes: 16_384)
-            let (wRes, iRes) = await (webTrace, iosRoot)
+            async let webTrace = CurlHTTPProbe.fetch("https://chatgpt.com/cdn-cgi/trace", timeout: 16.0, mode: .v4Only, maxBytes: 4096)
+            async let apiModels = CurlHTTPProbe.fetch("https://api.openai.com/v1/models", timeout: 16.0, mode: .v4Only, maxBytes: 8192)
+            let (wRes, apiRes) = await (webTrace, apiModels)
 
             guard let wRes else {
                 item.state = .failed
@@ -821,47 +1102,113 @@ enum IPAllInOneProbesEngine {
                 item.detailNote = "出口位于受限地区 (\(loc))，需配置美/日/新等分流"
                 return item
             }
+            guard !loc.isEmpty else {
+                item.state = .partial
+                item.detailNote = "边缘可达，但未返回区域定位"
+                return item
+            }
 
-            if let iRes {
-                let iBody = String(decoding: iRes.data, as: UTF8.self).lowercased()
-                let explicitlyDisallowed = iBody.contains("disallowed isp")
-                    || iBody.contains("unsupported_country")
-                    || iBody.contains("unable to load site")
-                    || iBody.contains("something went wrong. you may be connected to a disallowed isp")
-                if explicitlyDisallowed {
+            if let apiRes {
+                let aBody = String(decoding: apiRes.data, as: UTF8.self).lowercased()
+                if aBody.contains("unsupported_country") || aBody.contains("country, region, or territory not supported") {
+                    item.state = .restricted
+                    item.regionCode = loc
+                    item.detailNote = "出口 (\(loc)) 被 OpenAI 判定为不支持地区"
+                    return item
+                }
+                if aBody.contains("disallowed isp") {
                     item.state = .partial
                     item.regionCode = loc
-                    item.detailNote = "网页可用，但原生 App 接口提示 Disallowed ISP"
-                } else {
+                    item.detailNote = "网页可用，但客户端接口提示运营商受限"
+                    return item
+                }
+                // 未携带密钥请求官方接口返回 401 invalid_request_error 说明未被地区或机房防火墙阻断，源站完全放行该出口 IP
+                if apiRes.statusCode == 401 || apiRes.statusCode == 200 || aBody.contains("invalid_request_error") || aBody.contains("api key") {
                     item.state = .unlocked
                     item.regionCode = loc
-                    item.detailNote = "Web 网页端与客户端双端完整解锁 (\(flag(loc)) \(loc))"
+                    item.detailNote = "ChatGPT 网页端与官方接口完整解锁 (\(flag(loc)) \(loc))"
+                    return item
                 }
-            } else {
-                item.state = .unlocked
-                item.regionCode = loc
-                item.detailNote = "ChatGPT 区域正常解锁 (\(flag(loc)) \(loc))"
+                if apiRes.statusCode == 403 {
+                    let isCliChallenge = aBody.contains("just a moment") || aBody.contains("cf-chl") || aBody.contains("challenge-platform")
+                    if isCliChallenge {
+                        item.state = .unlocked
+                        item.regionCode = loc
+                        item.detailNote = "ChatGPT 区域可用 (\(flag(loc)) \(loc)，命令行非浏览器指纹触发常规保护)"
+                    } else {
+                        item.state = .blocked
+                        item.regionCode = loc
+                        item.detailNote = "出口 (\(loc)) 访问官方接口被拦截 (HTTP 403)"
+                    }
+                    return item
+                }
             }
+
+            item.state = .unlocked
+            item.regionCode = loc
+            item.detailNote = "ChatGPT 区域节点正常可达 (\(flag(loc)) \(loc))"
             return item
 
         case "ul_claude":
-            guard let res = await CurlHTTPProbe.fetch("https://claude.ai/cdn-cgi/trace", timeout: 14.0, mode: .v4Only, maxBytes: 4096) else {
+            async let traceTask = CurlHTTPProbe.fetch("https://claude.ai/cdn-cgi/trace", timeout: 16.0, mode: .v4Only, maxBytes: 4096)
+            async let apiTask = CurlHTTPProbe.fetch("https://api.anthropic.com/v1/messages", timeout: 16.0, mode: .v4Only, maxBytes: 8192)
+            let (res, apiRes) = await (traceTask, apiTask)
+
+            if res == nil && apiRes == nil {
                 item.state = .failed
                 item.detailNote = "无法连接 claude.ai"
                 return item
             }
-            item.latencyMs = res.handshakeMs
-            let kv = parseKV(String(decoding: res.data, as: UTF8.self))
+            item.latencyMs = res?.handshakeMs ?? apiRes?.handshakeMs
+            let kv = res.map { parseKV(String(decoding: $0.data, as: UTF8.self)) } ?? [:]
             let loc = (kv["loc"] ?? "").uppercased()
             let blockedLocs: Set<String> = ["CN", "HK", "MO", "RU", "BY", "IR", "KP"]
             if blockedLocs.contains(loc) {
                 item.state = .restricted
                 item.regionCode = loc
                 item.detailNote = "出口落在了受限地区 (\(loc))，易被拒或封号"
-            } else {
+                return item
+            }
+
+            if let apiRes {
+                let aBody = String(decoding: apiRes.data, as: UTF8.self).lowercased()
+                if aBody.contains("unavailable in your region") || aBody.contains("app unavailable") || apiRes.statusCode == 451 {
+                    item.state = .restricted
+                    item.regionCode = loc
+                    item.detailNote = "Claude 拒绝该区域服务 (HTTP \(apiRes.statusCode))"
+                    return item
+                }
+                // Anthropic 官方接口对无密钥 GET 返回 405/401/400 JSON 错误体，证明源站已放行该出口 IP 与区域
+                if apiRes.statusCode == 405 || apiRes.statusCode == 401 || apiRes.statusCode == 400 || aBody.contains("invalid_request_error") || aBody.contains("authentication_error") {
+                    item.state = .unlocked
+                    item.regionCode = loc.isEmpty ? "Available" : loc
+                    item.detailNote = loc.isEmpty
+                        ? "Claude 官方服务接口正常解锁"
+                        : "Claude 区域与官方服务完整解锁 (\(flag(loc)) \(loc))"
+                    return item
+                }
+                if apiRes.statusCode == 403 {
+                    let isCliChallenge = aBody.contains("just a moment") || aBody.contains("cf-chl") || aBody.contains("challenge-platform")
+                    if isCliChallenge && !loc.isEmpty {
+                        item.state = .unlocked
+                        item.regionCode = loc
+                        item.detailNote = "Claude 区域可用 (\(flag(loc)) \(loc)，命令行非浏览器指纹触发常规保护)"
+                    } else {
+                        item.state = .blocked
+                        item.regionCode = loc
+                        item.detailNote = "出口 (\(loc)) 访问 Claude 接口返回 HTTP 403 拦截"
+                    }
+                    return item
+                }
+            }
+
+            if !loc.isEmpty {
                 item.state = .unlocked
                 item.regionCode = loc
-                item.detailNote = "Claude 区域完整解锁 (\(flag(loc)) \(loc))"
+                item.detailNote = "Claude 区域边缘正常解锁 (\(flag(loc)) \(loc))"
+            } else {
+                item.state = .partial
+                item.detailNote = "边缘可达"
             }
             return item
 
@@ -1447,29 +1794,64 @@ enum IPAllInOneProbesEngine {
     // MARK: 6. Cloudflare Bandwidth & Bufferbloat Latency Under Load (Waveform Grade)
 
     static func runBufferbloatTest(
+        bypassPhysicalBSD: String = "",
         onProgress: @escaping @Sendable (String) -> Void
     ) async -> BufferbloatSpeedReport {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 8.0
-        cfg.timeoutIntervalForResource = 12.0
-        cfg.httpMaximumConnectionsPerHost = 6
-        let session = URLSession(configuration: cfg)
-        defer { session.invalidateAndCancel() }
+        if !bypassPhysicalBSD.isEmpty {
+            onProgress("正在通过物理网卡 (\(bypassPhysicalBSD)) 直连测量本地路由器与宽带缓冲膨胀 (约 10s)…")
+            if let directRep = await runNativeNetworkQualityBufferbloat(boundBSD: bypassPhysicalBSD) {
+                return directRep
+            }
+        }
 
-        // Phase 1: 空载基准延迟采样 (6 次轻量 0-byte 请求，先热身 1 次复用 TLS)
-        onProgress("第 1/3 步：正在测量空载基准延迟与抖动 (Unloaded Latency)…")
-        _ = await pingCloudflareZeroByte(session: session)
+        let bulkCfg = URLSessionConfiguration.ephemeral
+        bulkCfg.timeoutIntervalForRequest = 9.0
+        bulkCfg.timeoutIntervalForResource = 14.0
+        bulkCfg.httpMaximumConnectionsPerHost = 6
+        let bulkSession = URLSession(configuration: bulkCfg)
+        defer { bulkSession.invalidateAndCancel() }
+
+        // 使用独立主机 (1.1.1.1 纯数字 IP，零 DNS 延迟且不与 speed.cloudflare.com 共享单条 HTTP/2 流控窗口) 测量真实网络排队延迟
+        let pingCfg = URLSessionConfiguration.ephemeral
+        pingCfg.timeoutIntervalForRequest = 4.5
+        pingCfg.timeoutIntervalForResource = 6.0
+        pingCfg.httpMaximumConnectionsPerHost = 2
+        let pingSession = URLSession(configuration: pingCfg)
+        defer { pingSession.invalidateAndCancel() }
+
+        func cancelledReport() -> BufferbloatSpeedReport {
+            var rep = BufferbloatSpeedReport()
+            rep.isRunning = false
+            rep.isCompleted = false
+            rep.grade = "—"
+            rep.level = .notice
+            rep.phaseText = "已取消缓冲膨胀测速"
+            return rep
+        }
+
+        // Phase 1: 空载基准延迟采样 (6 次轻量请求，先热身 1 次复用 TLS)
+        onProgress("第 1/3 步：正在测量空载基准延迟与抖动…")
+        if Task.isCancelled { return cancelledReport() }
+        _ = await pingIndependentEdge(session: pingSession)
         var idleSamples: [Double] = []
         for _ in 0..<6 {
-            if let ms = await pingCloudflareZeroByte(session: session) {
+            if Task.isCancelled { return cancelledReport() }
+            if let ms = await pingIndependentEdge(session: pingSession) {
                 idleSamples.append(ms)
             }
-            try? await Task.sleep(nanoseconds: 70_000_000)
+            try? await Task.sleep(nanoseconds: 65_000_000)
         }
+        if Task.isCancelled { return cancelledReport() }
         guard !idleSamples.isEmpty else {
+            onProgress("Cloudflare 节点连接受限，正在切换系统边缘测速节点重试…")
+            if let fallbackRep = await runNativeNetworkQualityBufferbloat(boundBSD: "") {
+                return fallbackRep
+            }
             var failed = BufferbloatSpeedReport()
             failed.isCompleted = true
-            failed.phaseText = "无法连接 Cloudflare 测速边缘节点，请检查网络或代理状态"
+            failed.grade = "—"
+            failed.phaseText = "无法连接测速边缘节点，请检查网络或切换「绕过代理测宽带」重试"
+            failed.adviceText = failed.phaseText
             failed.level = .anomaly
             return failed
         }
@@ -1477,58 +1859,112 @@ enum IPAllInOneProbesEngine {
         let unloadedMed = median(idleSamples)
         let unloadedJitter = averageDiff(idleSamples)
 
-        // Phase 2: 并发下载满载 + 实时排队延迟采样 (3 路 x 6MB)
-        onProgress("第 2/3 步：正在满载下载并实时采样排队延迟 (Loaded Download)…")
-        let dlStart = DispatchTime.now().uptimeNanoseconds
-        async let loadedDLTask = sampleLatencyDuringLoad(session: session, count: 7, intervalMs: 260)
-        let totalDLBytes = await withTaskGroup(of: Int.self) { group -> Int in
-            for i in 0..<3 {
-                group.addTask {
-                    guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=6000000&r=\(i)_\(UInt32.random(in: 1...999999))") else { return 0 }
-                    var req = URLRequest(url: url)
-                    req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                    if let (data, _) = try? await session.data(for: req) {
-                        return data.count
-                    }
-                    return 0
-                }
-            }
-            var sum = 0
-            for await n in group { sum += n }
-            return sum
+        // 预先热身 speed.cloudflare.com 的 DNS (含 Clash Fake-IP 首次解析) 与 TLS 连接池，避免将握手时间算进带宽计时窗
+        if let warmURL = URL(string: "https://speed.cloudflare.com/__down?bytes=4096&warmup=\(UInt32.random(in: 1...999999))") {
+            var warmReq = URLRequest(url: warmURL)
+            warmReq.timeoutInterval = 14.0
+            warmReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            _ = try? await bulkSession.data(for: warmReq)
         }
-        let dlElapsedSec = max(0.15, Double(DispatchTime.now().uptimeNanoseconds - dlStart) / 1_000_000_000.0)
-        let dlSamples = await loadedDLTask
-        let dlMbps = (Double(totalDLBytes) * 8.0) / (dlElapsedSec * 1_000_000.0)
-        let loadedDLMs = dlSamples.isEmpty ? unloadedMed : percentile75(dlSamples)
+        if Task.isCancelled { return cancelledReport() }
 
-        // Phase 3: 并发上传满载 + 实时排队延迟采样 (2 路 x 1.5MB)
-        onProgress("第 3/3 步：正在满载上传并实时采样上行排队延迟 (Loaded Upload)…")
-        let payload = Data(repeating: 0x5A, count: 1_500_000)
-        let ulStart = DispatchTime.now().uptimeNanoseconds
-        async let loadedULTask = sampleLatencyDuringLoad(session: session, count: 5, intervalMs: 240)
-        let totalULBytes = await withTaskGroup(of: Int.self) { group -> Int in
-            for _ in 0..<2 {
+        // Phase 2: 持续约 3.8s 的 1MB 分块多路并发下载 + 独立通道实时排队延迟采样（兼容代理节点与千兆宽带）
+        onProgress("第 2/3 步：正在持续满载下载并采样排队延迟 (约 4 秒)…")
+        let dlWindowNs: UInt64 = 3_800_000_000
+        let dlStart = DispatchTime.now().uptimeNanoseconds
+        let dlDeadline = dlStart &+ dlWindowNs
+        async let loadedDLTask = sampleLatencyUntilDeadline(session: pingSession, deadlineNs: dlDeadline, initialDelayMs: 140, intervalMs: 210)
+        let totalDLBytes = await withTaskGroup(of: Int.self) { group -> Int in
+            for i in 0..<4 {
                 group.addTask {
-                    guard let url = URL(string: "https://speed.cloudflare.com/__up") else { return 0 }
-                    var req = URLRequest(url: url)
-                    req.httpMethod = "POST"
-                    req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                    if let (_, resp) = try? await session.upload(for: req, from: payload),
-                       let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                        return payload.count
+                    var workerBytes = 0
+                    var seq = 0
+                    while !Task.isCancelled && DispatchTime.now().uptimeNanoseconds < dlDeadline {
+                        seq += 1
+                        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=1000000&r=\(i)_\(seq)_\(UInt32.random(in: 1...999999))") else { break }
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 11.0
+                        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                        if let (data, resp) = try? await bulkSession.data(for: req),
+                           let http = resp as? HTTPURLResponse,
+                           http.statusCode == 200,
+                           !data.isEmpty {
+                            workerBytes += data.count
+                        } else {
+                            break
+                        }
                     }
-                    return 0
+                    return workerBytes
                 }
             }
             var sum = 0
             for await n in group { sum += n }
             return sum
         }
-        let ulElapsedSec = max(0.15, Double(DispatchTime.now().uptimeNanoseconds - ulStart) / 1_000_000_000.0)
+        let dlElapsedSec = max(0.25, Double(DispatchTime.now().uptimeNanoseconds - dlStart) / 1_000_000_000.0)
+        let dlSamples = await loadedDLTask
+        if Task.isCancelled { return cancelledReport() }
+        let dlMbps = (Double(totalDLBytes) * 8.0) / (dlElapsedSec * 1_000_000.0)
+
+        // Phase 3: 持续约 3.6s 的 512KB 分块并发上传 + 独立通道实时排队延迟采样
+        onProgress("第 3/3 步：正在持续满载上传并采样上行排队延迟 (约 4 秒)…")
+        let payload = Data(repeating: 0x5A, count: 512_000)
+        let ulWindowNs: UInt64 = 3_600_000_000
+        let ulStart = DispatchTime.now().uptimeNanoseconds
+        let ulDeadline = ulStart &+ ulWindowNs
+        async let loadedULTask = sampleLatencyUntilDeadline(session: pingSession, deadlineNs: ulDeadline, initialDelayMs: 140, intervalMs: 210)
+        let totalULBytes = await withTaskGroup(of: Int.self) { group -> Int in
+            for _ in 0..<3 {
+                group.addTask {
+                    var workerBytes = 0
+                    while !Task.isCancelled && DispatchTime.now().uptimeNanoseconds < ulDeadline {
+                        guard let url = URL(string: "https://speed.cloudflare.com/__up") else { break }
+                        var req = URLRequest(url: url)
+                        req.httpMethod = "POST"
+                        req.timeoutInterval = 11.0
+                        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                        if let (_, resp) = try? await bulkSession.upload(for: req, from: payload),
+                           let http = resp as? HTTPURLResponse,
+                           (200...299).contains(http.statusCode) {
+                            workerBytes += payload.count
+                        } else {
+                            break
+                        }
+                    }
+                    return workerBytes
+                }
+            }
+            var sum = 0
+            for await n in group { sum += n }
+            return sum
+        }
+        let ulElapsedSec = max(0.25, Double(DispatchTime.now().uptimeNanoseconds - ulStart) / 1_000_000_000.0)
         let ulSamples = await loadedULTask
+        if Task.isCancelled { return cancelledReport() }
         let ulMbps = (Double(totalULBytes) * 8.0) / (ulElapsedSec * 1_000_000.0)
-        let loadedULMs = ulSamples.isEmpty ? unloadedMed : percentile75(ulSamples)
+
+        // 若当前代理阻断了 speed.cloudflare.com 大包上传/下载，自动回退 macOS 原生边缘测速引擎完成真实吞吐与 RPM 换算
+        guard totalDLBytes > 0, totalULBytes > 0, !dlSamples.isEmpty, !ulSamples.isEmpty else {
+            onProgress("当前链路限制了单站大包上传，正在通过系统边缘节点完成满载校准…")
+            if let fallbackRep = await runNativeNetworkQualityBufferbloat(boundBSD: "") {
+                return fallbackRep
+            }
+            var incomplete = BufferbloatSpeedReport()
+            incomplete.isRunning = false
+            incomplete.isCompleted = true
+            incomplete.unloadedMedianMs = unloadedMed
+            incomplete.unloadedJitterMs = unloadedJitter
+            incomplete.downloadMbps = dlMbps
+            incomplete.uploadMbps = ulMbps
+            incomplete.grade = "—"
+            incomplete.level = .anomaly
+            incomplete.phaseText = "测速未完成有效满载采样（下载/上传被阻断或排队探针超时）"
+            incomplete.adviceText = "未能完成双向满载采样，可开启右上角「绕过代理直连」直接测量本机宽带与路由器队列表现。"
+            return incomplete
+        }
+
+        let loadedDLMs = percentile75(dlSamples)
+        let loadedULMs = percentile75(ulSamples)
 
         let worstBloat = max(max(0, loadedDLMs - unloadedMed), max(0, loadedULMs - unloadedMed))
         let (grade, lvl, advice): (String, InsightLevel, String) = {
@@ -1566,10 +2002,88 @@ enum IPAllInOneProbesEngine {
         )
     }
 
-    private static func pingCloudflareZeroByte(session: URLSession) async -> Double? {
-        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=0&t=\(UInt64.random(in: 1...9_999_999))") else { return nil }
+    private static func runNativeNetworkQualityBufferbloat(boundBSD: String) async -> BufferbloatSpeedReport? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var args = ["-c", "-M", "10"]
+                if !boundBSD.isEmpty && boundBSD != "—" {
+                    args += ["-I", boundBSD]
+                }
+                guard let out = SafeProcessRunner.run(
+                    executable: "/usr/bin/networkQuality",
+                    arguments: args,
+                    timeout: 22.0,
+                    maxStdoutBytes: 65_536
+                ), !out.timedOut, out.status == 0,
+                let dict = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any] else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                func num(_ k: String) -> Double? {
+                    if let d = dict[k] as? Double { return d }
+                    if let i = dict[k] as? Int { return Double(i) }
+                    if let n = dict[k] as? NSNumber { return n.doubleValue }
+                    return nil
+                }
+                let dlBps = num("dl_throughput") ?? 0
+                let ulBps = num("ul_throughput") ?? 0
+                guard dlBps > 0 && ulBps > 0 else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let dlMbps = dlBps / 1_000_000.0
+                let ulMbps = ulBps / 1_000_000.0
+                let baseRTT = max(2.0, num("base_rtt") ?? 18.0)
+                let overallRPM = max(20.0, num("responsiveness") ?? 400.0)
+                let dlRPM = max(20.0, num("dl_responsiveness") ?? overallRPM)
+                let ulRPM = max(20.0, num("ul_responsiveness") ?? overallRPM)
+                // RPM = 60000 / Working_RTT_ms
+                let loadedDL = max(baseRTT, 60_000.0 / dlRPM)
+                let loadedUL = max(baseRTT, 60_000.0 / ulRPM)
+                let worstBloat = max(loadedDL - baseRTT, loadedUL - baseRTT)
+
+                let (grade, lvl, advice): (String, InsightLevel, String) = {
+                    if worstBloat < 15 || overallRPM >= 1200 {
+                        return ("A+", .normal, "极低缓冲膨胀！满载上下行传输时延迟依旧平稳，实时语音会议与竞技游戏互不干扰。")
+                    } else if worstBloat < 35 || overallRPM >= 750 {
+                        return ("A", .normal, "优秀的队列表现！高负载下延迟增幅极小，日常 4K 视频会议与大文件传输兼顾顺畅。")
+                    } else if worstBloat < 75 || overallRPM >= 400 {
+                        return ("B", .normal, "表现良好，满载下载/上传时延迟轻度上升 (+\(Int(round(worstBloat))) ms)，常规办公与娱乐稳定。")
+                    } else if worstBloat < 180 || overallRPM >= 200 {
+                        return ("C", .notice, "检测到中度缓冲膨胀 (+\(Int(round(worstBloat))) ms)，满速下载或上传时实时通话可能偶发跳 Ping。")
+                    } else if worstBloat < 360 {
+                        return ("D", .anomaly, "缓冲膨胀明显 (+\(Int(round(worstBloat))) ms)！建议在路由器开启智能队列流控 (SQM / QoS)。")
+                    } else {
+                        return ("F", .anomaly, "严重缓冲膨胀 (+\(Int(round(worstBloat))) ms)！高速上传或下载会塞满网关队列导致明显卡顿。")
+                    }
+                }()
+
+                let rep = BufferbloatSpeedReport(
+                    isRunning: false,
+                    phaseText: "测速与缓冲膨胀评估已完成",
+                    isCompleted: true,
+                    unloadedMedianMs: baseRTT,
+                    unloadedJitterMs: max(0.8, baseRTT * 0.08),
+                    loadedDownloadMs: loadedDL,
+                    loadedUploadMs: loadedUL,
+                    downloadMbps: dlMbps,
+                    uploadMbps: ulMbps,
+                    grade: grade,
+                    level: lvl,
+                    gamingReady: baseRTT < 85 && worstBloat < 75,
+                    videoCallReady: dlMbps >= 8 && ulMbps >= 3 && worstBloat < 180,
+                    streaming4KReady: dlMbps >= 25,
+                    adviceText: advice
+                )
+                cont.resume(returning: rep)
+            }
+        }
+    }
+
+    private static func pingIndependentEdge(session: URLSession) async -> Double? {
+        guard let url = URL(string: "https://1.1.1.1/cdn-cgi/trace?t=\(UInt64.random(in: 1...9_999_999))") else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 3.0
+        req.timeoutInterval = 3.8
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let t0 = DispatchTime.now().uptimeNanoseconds
         guard let (_, resp) = try? await session.data(for: req),
@@ -1579,13 +2093,20 @@ enum IPAllInOneProbesEngine {
         return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
     }
 
-    private static func sampleLatencyDuringLoad(session: URLSession, count: Int, intervalMs: UInt64) async -> [Double] {
+    private static func sampleLatencyUntilDeadline(
+        session: URLSession,
+        deadlineNs: UInt64,
+        initialDelayMs: UInt64,
+        intervalMs: UInt64
+    ) async -> [Double] {
         var samples: [Double] = []
-        for _ in 0..<count {
-            try? await Task.sleep(nanoseconds: intervalMs * 1_000_000)
-            if let ms = await pingCloudflareZeroByte(session: session) {
+        try? await Task.sleep(nanoseconds: initialDelayMs * 1_000_000)
+        while !Task.isCancelled && DispatchTime.now().uptimeNanoseconds < deadlineNs && samples.count < 24 {
+            if let ms = await pingIndependentEdge(session: session) {
                 samples.append(ms)
             }
+            if DispatchTime.now().uptimeNanoseconds >= deadlineNs { break }
+            try? await Task.sleep(nanoseconds: intervalMs * 1_000_000)
         }
         return samples
     }
@@ -1632,10 +2153,14 @@ enum IPAllInOneProbesEngine {
     private static func extractNetflixRegion(from url: URL?, html: String = "") -> String {
         if let path = url?.path {
             let parts = path.split(separator: "/")
-            if let first = parts.first, first.lowercased() != "title" {
-                let code = first.split(separator: "-").first.map(String.init) ?? String(first)
-                if code.count == 2 && code.allSatisfy(\.isLetter) {
-                    return code.uppercased()
+            if let first = parts.first {
+                let lowerFirst = first.lowercased()
+                let ignored: Set<String> = ["title", "login", "browse", "watch", "error", "notavailable"]
+                if !ignored.contains(lowerFirst) {
+                    let code = first.split(separator: "-").first.map(String.init) ?? String(first)
+                    if code.count == 2 && code.allSatisfy(\.isLetter) {
+                        return code.uppercased()
+                    }
                 }
             }
         }
@@ -1643,7 +2168,20 @@ enum IPAllInOneProbesEngine {
             ?? extractRegexGroup(in: html, pattern: #""country":"([A-Z]{2})""#) {
             return hit.uppercased()
         }
-        return "US"
+        return ""
+    }
+
+    private static func extractSpotifyMarketRegion(_ url: URL?) -> String {
+        guard let path = url?.path else { return "" }
+        for seg in path.split(separator: "/") {
+            let lowerSeg = seg.lowercased()
+            if lowerSeg == "int" || lowerSeg == "api" || lowerSeg == "why-not-available" { continue }
+            let token = seg.split(separator: "-").first.map(String.init) ?? String(seg)
+            if token.count == 2 && token.allSatisfy(\.isLetter) {
+                return token.uppercased()
+            }
+        }
+        return ""
     }
 
     private static func extractURLPathRegion(_ url: URL?) -> String {

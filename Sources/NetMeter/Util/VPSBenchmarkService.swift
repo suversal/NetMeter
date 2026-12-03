@@ -66,10 +66,18 @@ struct VPSBenchmarkReport: Equatable, Sendable {
 final class VPSBenchmarkService: ObservableObject {
     @Published var report: VPSBenchmarkReport = VPSBenchmarkReport()
     private var activeTask: Task<Void, Never>? = nil
+    private var activeRouteTask: Task<(hops: [VPSBackboneHop], summary: String, hasPremium: Bool), Never>? = nil
+    private var activeIntelTask: Task<(ExitIPProfile?, IPBlacklistAuditReport, ExitDeepIntelligenceReport), Never>? = nil
+    private var runGeneration: UInt64 = 0
 
     func cancelBenchmark() {
+        runGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
+        activeRouteTask?.cancel()
+        activeRouteTask = nil
+        activeIntelTask?.cancel()
+        activeIntelTask = nil
         if report.isRunning {
             report.isRunning = false
             report.statusPhaseText = "已取消压测"
@@ -80,7 +88,13 @@ final class VPSBenchmarkService: ObservableObject {
         let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        runGeneration &+= 1
+        let gen = runGeneration
         activeTask?.cancel()
+        activeRouteTask?.cancel()
+        activeRouteTask = nil
+        activeIntelTask?.cancel()
+        activeIntelTask = nil
 
         let physBSD = Self.resolveActivePhysicalInterfaceBSD(preferred: preferredPhysicalBSD)
         var initial = VPSBenchmarkReport()
@@ -88,29 +102,36 @@ final class VPSBenchmarkService: ObservableObject {
         initial.tcpPort = tcpPort == 0 ? 443 : tcpPort
         initial.boundInterfaceBSD = physBSD
         initial.isRunning = true
-        initial.statusPhaseText = "正在解析目标 IP 并绑定物理网卡 \(physBSD) 直连绕过本地代理…"
+        initial.statusPhaseText = "正在通过物理网卡 \(physBSD) 直连 DNS 解析目标地址并绕过本地代理…"
         report = initial
 
         activeTask = Task { [weak self] in
             guard let self else { return }
-            guard let ip = await IPDeepIntelligenceEngine.resolveInputToIP(trimmed), ip.contains(".") else {
+            let resolved = await Task.detached(priority: .userInitiated) {
+                NetworkDiagnosticsService.resolveHostViaBoundUDPDNS(trimmed, interfaceBSD: physBSD, ipv6: false)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            guard let ip = resolved, ip.contains("."), !LANClassifier.isFakeIP(ip, isV6: false) else {
                 await MainActor.run {
+                    guard self.runGeneration == gen else { return }
                     self.report.isRunning = false
-                    self.report.errorMessage = "无法将「\(trimmed)」解析为合法 IPv4 地址，请输入候选 VPS 的 IPv4 测试地址。"
+                    self.report.errorMessage = "无法将「\(trimmed)」解析为合法非 Fake-IP 的公网 IPv4 地址，请检查输入域名或候选 VPS IPv4 测试地址。"
                 }
                 return
             }
 
             await MainActor.run {
+                guard self.runGeneration == gen else { return }
                 self.report.resolvedIP = ip
                 self.report.statusPhaseText = "并发执行：① 物理网卡去程骨干路由追踪 · ② IP 血统黑名单核查 · ③ 20 轮 ICMP+TCP 真握手压测…"
             }
 
-            // 后台并发启动：① 去程路由追踪 + ② IP 纯净度/BGP 深查
-            let routeTask = Task.detached(priority: .userInitiated) {
+            // 后台并发启动：① 去程路由追踪 + ② IP 纯净度/BGP 深查（保存句柄确保取消时一并终止）
+            let rTask = Task.detached(priority: .userInitiated) {
                 Self.traceDirectBackboneHopsSync(ip: ip, interfaceBSD: physBSD)
             }
-            let intelTask = Task.detached(priority: .userInitiated) { () -> (ExitIPProfile?, IPBlacklistAuditReport, ExitDeepIntelligenceReport) in
+            let iTask = Task.detached(priority: .userInitiated) { () -> (ExitIPProfile?, IPBlacklistAuditReport, ExitDeepIntelligenceReport) in
                 let prof = await IPPrivacyAuditService.fetchResilientIPProfileAsync(for: ip, fallbackBili: nil)
                 async let bl = IPAllInOneProbesEngine.evaluateBlacklistAndNativeness(
                     targetIP: ip,
@@ -125,6 +146,15 @@ final class VPSBenchmarkService: ObservableObject {
                 )
                 return await (prof, bl, deep)
             }
+            await MainActor.run {
+                guard self.runGeneration == gen else {
+                    rTask.cancel()
+                    iTask.cancel()
+                    return
+                }
+                self.activeRouteTask = rTask
+                self.activeIntelTask = iTask
+            }
 
             // 主循环：连续 20 轮高频物理网卡直连 ICMP + TCP 三次握手对比采样（每轮约 450ms，实时刷新心电图）
             let rounds = 20
@@ -132,7 +162,11 @@ final class VPSBenchmarkService: ObservableObject {
             collected.reserveCapacity(rounds)
 
             for i in 1...rounds {
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    rTask.cancel()
+                    iTask.cancel()
+                    return
+                }
                 let port = initial.tcpPort
                 let sample = await Task.detached(priority: .userInitiated) {
                     let icmp = Self.directBoundPingSync(ip: ip, interfaceBSD: physBSD, timeoutMs: 1100)
@@ -140,10 +174,15 @@ final class VPSBenchmarkService: ObservableObject {
                     return VPSStressSample(id: i, icmpMs: icmp, tcpMs: tcp.rttMs, tcpRefusedAlive: tcp.refusedAlive)
                 }.value
 
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    rTask.cancel()
+                    iTask.cancel()
+                    return
+                }
                 collected.append(sample)
                 let snapSamples = collected
                 await MainActor.run {
+                    guard self.runGeneration == gen else { return }
                     self.report.samples = snapSamples
                     self.report.completedRounds = i
                     self.report.statusPhaseText = "正在通过物理网卡 \(physBSD) 直连压测 (\(i)/\(rounds)) — 实时对比 ICMP 与 TCP:\(port) 握手表现…"
@@ -154,11 +193,14 @@ final class VPSBenchmarkService: ObservableObject {
                 }
             }
 
-            let traceRes = await routeTask.value
-            let (prof, blRep, deepRep) = await intelTask.value
+            let traceRes = await rTask.value
+            let (prof, blRep, deepRep) = await iTask.value
             if Task.isCancelled { return }
 
             await MainActor.run {
+                guard self.runGeneration == gen else { return }
+                self.activeRouteTask = nil
+                self.activeIntelTask = nil
                 self.report.backboneHops = traceRes.hops
                 self.report.detectedRouteSummary = traceRes.summary
                 self.report.hasPremiumBackbone = traceRes.hasPremium
@@ -453,8 +495,8 @@ final class VPSBenchmarkService: ObservableObject {
 
             let hopIP = parts[1]
             if hopIP == "*" { continue }
-            // 跳过家庭局域网第 1 跳网关私网地址避免泄露内网或制造噪音
-            if hopNum == 1 && (hopIP.hasPrefix("192.168.") || hopIP.hasPrefix("10.") || hopIP.hasPrefix("172.")) {
+            // 跳过家庭局域网第 1 跳网关私网地址避免泄露内网或制造噪音（使用精确 RFC1918 二进制掩码，避免误吃 172.32~172.255 公网跳点）
+            if hopNum == 1 && LANClassifier.isPrivateV4(hopIP) {
                 continue
             }
 
