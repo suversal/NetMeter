@@ -792,11 +792,6 @@ private struct SidebarRowButton: View {
                 isHovered = hovering
             }
         }
-        .dsTooltip(
-            section.shortcutKey.map { "\(section.rawValue) (⌘\(String($0).uppercased()))" } ?? section.rawValue,
-            id: "sidebar_row_\(section.id)",
-            preferredEdge: .bottom
-        )
         .accessibilityLabel(count > 0 ? "\(section.rawValue)，\(count) 项" : section.rawValue)
     }
 }

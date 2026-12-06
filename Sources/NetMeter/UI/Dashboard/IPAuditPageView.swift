@@ -717,7 +717,7 @@ struct IPAuditPageView: View {
                         Text("全球 RBL 黑名单与欺诈风控核查")
                             .font(.system(size: 12, weight: .semibold))
                         DSInfoHint(
-                            text: "RBL/DNSBL 是全球反垃圾邮件与反爬虫联盟共享黑名单。一旦命中，会导致 Cloudflare 频繁跳五秒盾验证码、AI 账号风控或发信被拒。",
+                            text: "欺诈风险分（0~100，越低越安全）：基础分 8，机房网段 +26、代理标记 +22、非原生广播 +14、每命中 1 个黑名单 +20。RBL/DNSBL 是全球反垃圾邮件与反爬虫共享黑名单，命中会导致 Cloudflare 频繁弹窗或 AI 账号风控。",
                             id: "ipaudit_hint_dnsbl"
                         )
                         DSStatusBadge(

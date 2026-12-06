@@ -1,39 +1,107 @@
 # NetMeter
 
-**NetMeter** 是一款面向 macOS 的原生菜单栏网络流量监控与家庭宽带上行流量对账工具，深度融合 **iStat Menus 风格实时网络频谱监控**与**运营商上行账单核对**能力。采用纯系统原生技术栈（SwiftUI + Swift Charts + AppKit + SQLite3）构建，**零第三方依赖**，无需完整 Xcode，仅凭 macOS Command Line Tools 即可一键编译打包。
+<p align="center">
+  <strong>macOS 原生全能网络工具箱 · 实时频谱监控 · 三口径流量对账 · AI 防泄露护航 · IP/VPS 体检 · 7 层排障中心</strong>
+</p>
 
-当宽带运营商提示「上行流量异常偏高」时，NetMeter 能够严格区分**公网流量**、**局域网流量（如 SMB 文件共享 / 屏幕共享）**与**未归类协议开销**，精确追踪到具体应用、无人值守时段与远端去向，并一键生成正式的 A4 PDF 对账报告。
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/macOS-14.0%2B-0A84FF?style=flat-square&logo=apple&logoColor=white" />
+  <img alt="Language" src="https://img.shields.io/badge/Swift-5-F05138?style=flat-square&logo=swift&logoColor=white" />
+  <img alt="Dependencies" src="https://img.shields.io/badge/Dependencies-Zero%203rd%20Party-34C759?style=flat-square" />
+  <img alt="Storage" src="https://img.shields.io/badge/Storage-SQLite3%20WAL-5E5CE6?style=flat-square" />
+</p>
+
+**NetMeter** 是一款完全基于 macOS 原生技术栈（SwiftUI + Swift Charts + AppKit + SQLite3）打造的**全能网络监控与诊断工具箱**。**零第三方依赖**，无需安装完整 Xcode，仅凭 macOS Command Line Tools 即可一键编译打包。
+
+它把 **iStat Menus 级实时频谱监控**、**宽带公网/局域网三口径对账**、**AI 账号防封护航**、**双出口 IP 纯净度与 VPS 直连验机**、**DNS/代理控制中心** 以及 **7 层网络协议栈排障工具箱** 整合进一个轻量原生应用之中。
 
 ---
 
-## 核心特性
+## 界面预览
 
-- **iStat 风格菜单栏与双页签精修 Popover（`0.0 pt` 零抖动）**
-  - **四种菜单栏模式**：支持「微缩镜像频谱 + 双行速率」、双行实时速率、仅公网上传速率、纯图标，支持全局切换 `MB/s, KB/s` 与 `Mbps, Kbps` 带宽单位，超阈值自动变红告警。
-  - **居中镜像频谱图 & 平滑面积曲线**：60 秒全宽铺满式上下镜像频谱柱状图（上半轴上传、下半轴下载，带十字准星与边界钳制浮动气泡）与平滑面积图一键切换，底部实时展示窗口内峰值上传 / 峰值下载速率。
-  - **两套高对比主题配色**：内置「经典橙蓝」与「iStat 霓虹粉蓝（`#FF4F9A` / `#2E8BFF`）」，菜单栏微缩频谱、图表与全界面实时联动。
-  - **悬停即刻预览诊断全文 & 零延迟自定义提示胶囊**：顶部诊断摘要条悬停即时浮出完整多维诊断详情；全界面图标按钮采用 `~38ms` 即时响应且跨按钮无缝跟随的自定义浮动提示胶囊。
-  - **「网络与实时 / 流量对账」等高双页签**：
-    - **网络与实时**：多网卡链路状态（Wi‑Fi SSID / RSSI / 协商速率 + 以太网链路速率）；**绕过 Clash TUN（`IP_BOUND_IF` 原生绑定物理网卡 + UDP 直连 DNS）的真实宽带双栈公网 IP** + 代理/TUN 双栈出口 IP + 国旗 Emoji 与运营商/国家标签 + 一键复制与小眼睛隐私打码；点击展开本机全部物理网卡 IPv4 / 公网 IPv6 / 内网 ULA 明细卡；仅在弹窗打开期间运行的实时 `PING` 延迟监测（弹窗关闭后台 `0%` 额外开销）；支持切换「实时网速 / 今日公网」的双列进程排行。
-    - **流量对账**：今日公网↑/↓对比卡片、局域网与未归类说明、计费周期进度条，以及支持切换 **「↑ 上传 / ↓ 下载」的今日公网 Top 5 应用排行**（含经代理归因）。
-- **严谨的三口径流量核算**
-  - **公网（WAN）**：基于套接字连接级增量的真实外网传输，按应用与进程可追溯。
-  - **局域网（LAN）**：自动识别 RFC1918 私网、链路本地、同链路全局单播 IPv6、组播及用户自定义 CIDR 网段（如 NAS / SMB 传输），绝不混入公网口径。
-  - **未归类开销**：`物理网卡总量 − 公网 − 局域网`（含 App 未运行期间基于 `kern.boottime` 与 64 位网卡基线续算的差额、内网高速传输回传的纯 TCP ACK 帧与协议头开销），账目清晰闭合。
-  - **代理穿透归因**：识别 Clash / mihomo / sing-box 等本机代理进程，将经代理转发的应用实时速率与累计流量展示为真实客户端明细，且不重复计入全局公网总量。
-- **全功能 12 模块主面板（Dashboard）**
-  1. **概览**：三级（正常 / 留意 / 异常）上行诊断结论、近 7 日均值对比、月度配额进度环、无人值守上传卡片、1/5/10 分钟实时趋势大图（支持镜像频谱 / 面积曲线切换）、今日 24h 分时柱状图与上传构成环形图。
-  2. **实时连接**：实时刷新活跃套接字、本地端口、受控并发异步反向 DNS 域名缓存、公网/局域网过滤与速率排行。
-  3. **应用**：按应用分类筛选、同名与 Bundle ID 智能归并、空闲期上传单列、右侧可收起详情检查器（分时趋势 + 活跃连接 + 快捷定位/退出进程）。
-  4. **去向**：聚合远端注册域名与 `/24`・`/48` 网段，内置常见云盘、AI、音视频与开发服务识别标签。
-  5. **事件**：自动捕获持续高带宽公网上传突发事件，记录起止时间、峰值速率、主力应用与去向曲线。
-  6. **历史**：按日 / 按月公网流量趋势、最近 4 周 `7×24` 公网上传热力图（快速定位凌晨定时备份规律）。
-  7. **AI 护航**：实时监测 Claude Desktop / Claude Code CLI / ChatGPT / Codex / Cursor / Windsurf / Aider 等 AI 进程外联路径，内置 6 维防封指纹雷达、网关流式首包（TTFB）探针、`~/.claude/settings.json` 安全代理绑定与回滚、本地大模型端口暴露扫描、5 款代理客户端防封规则片段生成，以及经 `proc_pidpath` 强校验的防漏盾（默认仅系统通知，可选 SIGSTOP 温和冻结保护上下文）。
-  8. **IP 体检 / VPS 验机**：零真实宽带 IP 侧漏的物理直连 vs 代理出口双轨隐私审计、原生 UDP DNSBL 黑名单纯净度核验、流媒体与 AI 区域解锁检测、国内外真实分流矩阵、WebRTC/DNS 防泄漏检测、持续负载 Bufferbloat 缓冲膨胀评级、Cloudflare/内建引擎带宽测速，以及三网去程/回程骨干路由（CN2 GIA / 9929 / CMIN2）VPS 验机。
-  9. **网络控制**：零子进程原生读取系统网络服务，支持一键切换公共/自定义 DNS 与延迟测速、系统代理统一开关与死代理断网急救、按 Wi‑Fi SSID / 手机热点场景自动化切换、多方案 `/etc/hosts` 原子安全托管，以及本机系统共享端口（AirPlay / SSH / SMB / VNC / CUPS）与防火墙审计。
-  10. **工具箱 / 7 层排障医生**：内置逐层定位物理射频、DHCP/ARP 冲突、网关延迟、Captive Portal 门户劫持、198.18 残留 DNS 死锁、死代理/TUN 假死与 MTU 黑洞的 **7 层智能排障医生**；同时提供可视化 MTR 路由追踪、多源 DNS 污染对比、HTTP/TLS 握手瀑布流与证书检查、TCP 端口扫描与免 root 用户态本地端口转发（`>= 1024`）、路由表决策查询、Wi‑Fi 信道拥堵分析、Bonjour 服务发现、RDAP/WHOIS 查询、CIDR 子网计算器及局域网设备扫描与远程唤醒（WoL）。
-  11. **报告**：一键生成正式双页 A4 排版 PDF 对账报告，支持导出按日 / 按应用 CSV 与 JSON（全面遵循 IP / MAC / SSID 隐私打码开关）。
-  12. **设置**：内置菜单栏与弹窗实时样式预览条；基于网关 MAC 稳定指纹自动区分「家里 / 公司 / 热点」独立统计；支持同源安全校验的 UPnP IGD 路由器 WAN 口核对、登录自启管理、全局快捷键（默认 `⌥⌘N`）与 `⌘K` 全局命令面板。
+### 菜单栏微缩频谱与实时监控弹窗
+> 60 秒居中镜像频谱 / 平滑曲线一键切换；绕过 Clash TUN 直采真实宽带双栈公网 IP 与代理出口；网关实时 `PING` 波动条与活跃进程速率排行。
+
+<p align="center">
+  <img src="docs/screenshots/popover.png" width="360" alt="菜单栏弹窗预览" />
+</p>
+
+### 12 模块全功能主面板
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <strong>概览 · 实时趋势与三口径流量对账</strong><br />
+      <img src="docs/screenshots/overview.png" alt="概览页面" />
+    </td>
+    <td width="50%" align="center">
+      <strong>AI 护航 · 进程外联链路与防泄露审计</strong><br />
+      <img src="docs/screenshots/ai-guard.png" alt="AI 护航页面" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <strong>IP 体检 · 双出口画像与 VPS 买前直连验机</strong><br />
+      <img src="docs/screenshots/ip-audit.png" alt="IP 体检页面" />
+    </td>
+    <td width="50%" align="center">
+      <strong>网络控制 · DNS 测速切换与系统代理总控</strong><br />
+      <img src="docs/screenshots/network-control.png" alt="网络控制页面" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <strong>工具箱 · 7 层协议栈排障医生与 9 大网络工具</strong><br />
+      <img src="docs/screenshots/toolbox.png" alt="工具箱页面" />
+    </td>
+    <td width="50%" align="center">
+      <strong>历史 · 日/月趋势与 7×24 时段分布热力图</strong><br />
+      <img src="docs/screenshots/history.png" alt="历史趋势页面" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心功能详解
+
+### 1. 菜单栏实时监控 & 双页签 Popover
+- **四种状态栏样式**：支持「微缩镜像频谱 + 双行速率」、双行实时速率、仅公网上传速率、纯图标，支持全局切换 `KB/s · MB/s` 与 `Kbps · Mbps` 带宽单位，超过上传阈值自动变红告警。
+- **居中镜像频谱 & 平滑面积曲线**：支持 `1m`（每秒滚动）、`5m`（5 秒整桶步进）、`10m`（10 秒整桶步进）及 `1h / 7h / 1 天 / 7 天 / 14 天 / 30 天` 多周期切换；鼠标悬停支持准星与防裁切浮动数据气泡。
+- **两套高对比主题**：内置「经典橙蓝」与「iStat 霓虹粉蓝（`#FF4F9A` / `#2E8BFF`）」，全界面与菜单栏微缩频谱实时联动。
+- **双路出口对照**：通过 `IP_BOUND_IF` 原生绑定物理网卡，绕过 Clash / Surge TUN 虚拟网卡直接探测真实宽带公网 IP，并与当前代理出口 IP 同屏对照（支持一键复制与小眼睛打码）。
+
+### 2. 严谨的三口径流量核算与代理穿透归因
+当宽带运营商提示「上行流量异常偏高」或需要核对家庭/办公账单时，NetMeter 严格拆账：
+- **公网流量（WAN）**：基于套接字级增量的真实外网传输，精确追踪到具体应用、时段与远端去向。
+- **局域网流量（LAN）**：自动识别 RFC1918 私网、链路本地、同链路全局单播 IPv6、组播及自定义 CIDR 网段（如 NAS / SMB 文件共享、隔空投送），绝不混入公网口径。
+- **未归类开销**：`物理网卡总量 − 公网 − 局域网`（包含 App 未运行期间基于 `kern.boottime` 与 64 位网卡基线续算的差额、高速内网回传的纯 TCP ACK 与协议头开销），账目完全闭合。
+- **代理穿透归因**：自动识别 Clash / Mihomo / sing-box 等本机代理进程，将经代理转发的应用实时速率与累计字节拆回真实客户端应用明细，且不重复计入全局公网总量。
+
+### 3. AI 护航中心（防封与防泄露）
+- **AI 进程链路实时观察**：监测 Claude Desktop、Claude Code CLI、ChatGPT、Codex、Cursor、Windsurf、Aider 等工具的真实外联链路（直连 / 经代理 / 经 TUN 虚拟网卡）。
+- **多出口实测与防漂移保护**：一键对照国内、常规海外、Claude、ChatGPT 实测出口 IP 与地区；支持锁定基准出口 IP 并启用换节点防漏保护（支持通知提醒或温和挂起）。
+- **本机 Clash / Mihomo 运行态核查**：直连 Mihomo 控制接口核实 `TUN 虚拟网卡`、`AI 策略组无 DIRECT 回退`、`15 项核心/遥测域名分流`、`STUN UDP 3478/5349/19302 拦截` 与 `Fake-IP` 状态，并提供仅复制或先备份后应用的配置建议。
+- **环境一致性与防漏体检**：检测本机时区与代理出口时区反差、Chrome 语言首选项、`~/.claude/settings.json` 环境变量与本地大模型端口暴露风险。
+
+### 4. IP 体检 & VPS 买前直连验机
+- **9 维全景体检**：覆盖 6 大国际 RBL/DNSBL 黑名单（Spamhaus / SpamCop / Barracuda / SORBS / DroneBL / Tor）与欺诈风险评分、RDAP 原生 IP vs BGP 广播 IP 核验、家宽/机房 ASN 画像、主流流媒体与 AI 解锁检测、多源国内外分流矩阵、WebRTC/DNS 防泄露检测、Bufferbloat 缓冲膨胀测试与测速。
+- **VPS 物理直连验机**：输入商家测试 IP，强制绕过本机 Clash/Surge TUN 走物理网卡直连实测去程骨干线路（电信 CN2 GIA / 联通 AS9929 / 移动 CMI 等）、丢包抖动与 IP 纯净度。
+
+### 5. 网络控制中心 & 7 层网络工具箱
+- **网络控制中心**：原生读取系统网络服务，支持多组公共/自定义 DNS 并发测速与一键切换、系统代理总控与死代理断网急救、按 Wi‑Fi SSID / 手机热点自动切换场景、多方案 `/etc/hosts` 原子托管，以及本机共享端口（AirPlay / SSH / SMB / VNC）与防火墙审计。
+- **7 层智能排障医生**：从 L1 物理网卡与 Wi‑Fi 射频、L2 DHCP/ARP 冲突、L3 网关延迟、L4 Captive Portal 门户劫持、L5 残留 198.18 DNS 死锁、L6 系统代理与 TUN 隧道健康到 L7 外网连通与 MTU 黑洞逐层定位。
+- **9 大内置网络工具**：可视化 MTR 路由追踪、多源 DNS 污染对比、HTTP/TLS 握手瀑布流与证书链核验、TCP 端口扫描与免 root 用户态端口转发（`>= 1024`）、路由表决策查询、Wi‑Fi 信道拥堵分析、Bonjour 服务发现、RDAP/WHOIS 与 CIDR 子网计算器、局域网扫描与远程唤醒（WoL）。
+
+### 6. 智能场景提醒与对账报告
+- **6 项智能贴心提醒（均带防抖冷却与独立开关）**：
+  - 离开 / 锁屏期间后台大流量偷跑摘要
+  - 大文件下载 / 上传完成提醒
+  - AI 活跃会话期间代理出口跨国家切换提醒
+  - 首次连接陌生 / 公共 Wi‑Fi 安全状态提醒
+  - 新应用首次出现高上传 / 大下载提醒
+  - 断网恢复连通通知
+- **热点保护 & 配额预警**：个人热点会话独立计费与高耗流提醒、日/周期配额 80% / 100% 预警、每日/每周流量摘要。
+- **报告导出**：一键生成正式双页 A4 排版 PDF 对账报告，支持按日 / 按应用导出 CSV 与 JSON（遵循 IP / MAC / SSID 隐私打码开关）。
 
 ---
 
@@ -41,14 +109,14 @@
 
 ```text
 Sources/NetMeter/
-├── Collector/          # 后台采集引擎（sysctl 32位回绕感知 2s 采样 + netstat 64位基线 + nettop 连接与代理客户端归因 + 事件/洞察引擎）
-├── Storage/            # SQLite3 WAL 持久化存储（分钟级 7 天、小时级与事件级 400 天保留）、CSV/JSON/A4 PDF 对账报告导出
+├── Collector/          # 后台采集引擎（1~2s sysctl 32位回绕感知采样 + 64位基线 + nettop 流式长连接归因 + 智能告警与事件引擎）
+├── Storage/            # SQLite3 WAL 高性能持久化（16MB 页缓存 + 64MB mmap）、CSV/JSON/A4 PDF 对账导出
 ├── UI/
-│   ├── DesignSystem/   # 统一视觉 Token（双主题高对比配色、居中镜像频谱图、边界钳制浮动气泡与即时自定义 Tooltip）
-│   ├── MenuBar/        # NSStatusItem 微缩频谱双行状态栏控制器与双页签等高 Popover 面板
-│   ├── Dashboard/      # 12 模块主窗口导航（概览、实时连接、应用、去向、事件、历史、AI 护航、IP 体检/VPS 验机、网络控制、工具箱/7层排障医生、报告）与 ⌘K 命令面板
-│   └── Settings/       # 菜单栏与弹窗实时预览定制、通用、计费配额、告警通知、位置管理、UPnP 对账与数据管理
-└── Util/               # 物理网卡绑定双栈 IP/GeoIP、AI 防漏护航、IP 隐私体检、VPS 验机、网络控制中心、7层排障医生、网络工具箱（含用户态端口转发）、监听端口与局域网扫描、安全 UPnP 客户端等
+│   ├── DesignSystem/   # 统一视觉 Token、居中镜像频谱图、边界钳制浮动气泡与即时自定义 Tooltip
+│   ├── MenuBar/        # NSStatusItem 紧凑双行/微缩频谱状态栏与双页签 Popover
+│   ├── Dashboard/      # 12 模块主窗口（概览/实时连接/应用/去向/事件/历史/AI护航/IP体检/网络控制/工具箱/报告/设置）与 ⌘K 命令面板
+│   └── Settings/       # 外观预览、通用设置、计费配额、智能提醒、位置指纹管理、UPnP 对账与数据管理
+└── Util/               # 物理网卡绑定双栈探测、AI 防漏护航、IP/VPS 体检、网络控制、7层排障医生与网络工具箱
 ```
 
 ---
@@ -60,29 +128,38 @@ Sources/NetMeter/
 
 ---
 
-## 编译与安装
+## 编译、测试与安装
 
-在仓库根目录下执行一键构建脚本（默认编译当前架构原生二进制；传入 `UNIVERSAL=1` 可通过 `lipo` 构建 `arm64 + x86_64` 通用二进制）：
+### 运行回归测试套件
 
 ```bash
-./build.sh
-# 或构建 Universal 通用包：
-# UNIVERSAL=1 ./build.sh
+./scripts/test.sh
 ```
 
-构建产物位于 `build/NetMeter.app`（已自动生成高清 `AppIcon.icns` 并完成本地 ad-hoc 签名）。安装至系统应用程序目录并启动：
+### 编译打包
+
+```bash
+# 构建当前架构原生包（arm64 或 x86_64）
+./build.sh
+
+# 或构建 Universal 通用二进制（arm64 + x86_64）
+UNIVERSAL=1 ./build.sh
+```
+
+构建产物位于 `build/NetMeter.app`（自动生成 `AppIcon.icns` 并完成本地 ad-hoc 签名）。直接运行或安装到系统应用程序目录：
 
 ```bash
 pkill -x NetMeter || true
-ditto build/NetMeter.app /Applications/NetMeter.app
-open -a /Applications/NetMeter.app
+open build/NetMeter.app
+# 如需安装到 /Applications：
+# ditto build/NetMeter.app /Applications/NetMeter.app && open -a /Applications/NetMeter.app
 ```
 
 ---
 
-## 本地数据存储
+## 本地数据与隐私
 
-所有统计数据库与配置仅保存在本机：
+所有流量统计、历史归档与个人配置均**仅保存在本地**，无任何遥测或后台上传：
 
 ```text
 ~/Library/Application Support/NetMeter/netmeter.sqlite

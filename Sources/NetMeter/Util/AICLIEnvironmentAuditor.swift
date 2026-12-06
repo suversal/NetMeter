@@ -1330,9 +1330,9 @@ enum AICLIEnvironmentAuditor {
                 return ClashStandardPillarItem(
                     id: "fail_closed",
                     title: "AI 策略组无直连回退",
-                    statusLabel: "含 DIRECT 风险",
-                    level: .anomaly,
-                    detail: "策略组「\(primaryGroup)」或子组内包含 DIRECT，切到该项或回退时会直接暴露本机宽带 IP"
+                    statusLabel: "含 DIRECT 提示",
+                    level: .notice,
+                    detail: "策略组「\(primaryGroup)」或子组内包含 DIRECT 选项（正常使用不会自动回退，注意避免误切即可）"
                 )
             case .unknown:
                 return ClashStandardPillarItem(
@@ -1940,7 +1940,7 @@ enum AICLIEnvironmentAuditor {
         return .cleanNoDirect
     }
 
-    private nonisolated static func firstMatchingRuleProxy(
+    nonisolated static func firstMatchingRuleProxy(
         forDomain domain: String,
         inOrderedRules rules: [[String: Any]]
     ) -> String? {
@@ -1958,6 +1958,8 @@ enum AICLIEnvironmentAuditor {
                 if d == payload || d.hasSuffix(".\(payload)") { return proxy }
             case "DOMAIN-KEYWORD":
                 if !payload.isEmpty && d.contains(payload) { return proxy }
+            case "GEOSITE", "RULE-SET", "RULESET":
+                if Self.doesRuleSetPayloadMatchDomain(payload: payload, domain: d) { return proxy }
             case "MATCH", "FINAL":
                 return proxy
             default:
@@ -1965,6 +1967,25 @@ enum AICLIEnvironmentAuditor {
             }
         }
         return nil
+    }
+
+    private nonisolated static func doesRuleSetPayloadMatchDomain(payload: String, domain: String) -> Bool {
+        guard !payload.isEmpty else { return false }
+        let isAnthropic = domain.contains("anthropic") || domain.contains("claude")
+        let isOpenAI = domain.contains("openai") || domain.contains("chatgpt")
+        guard isAnthropic || isOpenAI else { return false }
+
+        if isAnthropic && (payload.contains("anthropic") || payload.contains("claude")) {
+            return true
+        }
+        if isOpenAI && (payload.contains("openai") || payload.contains("chatgpt")) {
+            return true
+        }
+        if payload.contains("category-ai") || payload.contains("aigc") || payload.contains("llm") {
+            return true
+        }
+        let tokens = payload.split { !$0.isLetter && !$0.isNumber }.map { String($0) }
+        return tokens.contains("ai") || tokens.contains("ai_service") || tokens.contains("aiservice")
     }
 
     /// 纯本机零外发读取系统代理与 Mihomo 当前选中节点签名（捕获在 Clash UI 点击切换节点但未改写 YAML 的场景）
@@ -2008,7 +2029,8 @@ enum AICLIEnvironmentAuditor {
             let typ = ((r["type"] as? String) ?? "").uppercased()
             let payload = ((r["payload"] as? String) ?? "").lowercased()
             let proxy = ((r["proxy"] as? String) ?? "").uppercased()
-            if (typ == "DST-PORT" && payload == port) || ((typ == "AND" || typ == "LOGICAL") && payload.contains(port)) {
+            if ((typ == "DST-PORT" || typ == "DSTPORT" || typ == "DEST-PORT" || typ == "DESTPORT") && payload == port)
+                || ((typ == "AND" || typ == "LOGICAL") && payload.contains(port)) {
                 return proxy.hasPrefix("REJECT")
             }
             if typ == "MATCH" || typ == "FINAL" {

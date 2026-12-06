@@ -122,6 +122,10 @@ final class Database: @unchecked Sendable {
                 execRaw("PRAGMA journal_mode=WAL;")
                 execRaw("PRAGMA synchronous=NORMAL;")
                 execRaw("PRAGMA busy_timeout=5000;")
+                execRaw("PRAGMA temp_store=MEMORY;")
+                execRaw("PRAGMA cache_size=-16384;")
+                execRaw("PRAGMA mmap_size=67108864;")
+                execRaw("PRAGMA wal_autocheckpoint=1000;")
                 Self.enforceSecurePermissions(targetURL: targetURL, isCustomDB: isCustom)
                 createOrMigrateV3Schema(isCustomDB: isCustom)
                 if !isCustom {
@@ -136,6 +140,9 @@ final class Database: @unchecked Sendable {
             if sqlite3_open_v2(targetURL.path, &readDB, roFlags, nil) == SQLITE_OK, let rdb = readDB {
                 sqlite3_exec(rdb, "PRAGMA busy_timeout=3000;", nil, nil, nil)
                 sqlite3_exec(rdb, "PRAGMA query_only=ON;", nil, nil, nil)
+                sqlite3_exec(rdb, "PRAGMA temp_store=MEMORY;", nil, nil, nil)
+                sqlite3_exec(rdb, "PRAGMA cache_size=-16384;", nil, nil, nil)
+                sqlite3_exec(rdb, "PRAGMA mmap_size=67108864;", nil, nil, nil)
             }
         }
         if !isCustom {

@@ -949,22 +949,78 @@ private func runCoreRegressionSuite() {
                 scope: .totalInterface,
                 slotCount: 60
             )
-            let allHistoryStable = (0..<59).allSatisfy { i in
+            let allHistoryStable = (0..<60).allSatisfy { i in
                 slotsT0[i].date == slotsT1[i].date &&
                 abs(slotsT0[i].upRate - slotsT1[i].upRate) < 1e-6 &&
                 abs(slotsT0[i].downRate - slotsT1[i].downRate) < 1e-6
             }
-            expect(allHistoryStable, "10m historical slots 0..<59 must remain completely stable on 1s tick")
+            expect(allHistoryStable, "10m all 60 completed slots must remain completely stable on 1s tick")
 
-            // 5m 同样应保持历史柱静止
+            // 5m 同样应保持全部 60 根已封口柱静止
             let m5T0 = DSCenteredMirroredRateChart.buildSlots(points: pts, windowSeconds: 300, scope: .totalInterface, slotCount: 60)
             let m5T1 = DSCenteredMirroredRateChart.buildSlots(points: ptsNext, windowSeconds: 300, scope: .totalInterface, slotCount: 60)
-            let m5Stable = (0..<59).allSatisfy { i in
+            let m5Stable = (0..<60).allSatisfy { i in
                 m5T0[i].date == m5T1[i].date &&
                 abs(m5T0[i].upRate - m5T1[i].upRate) < 1e-6 &&
                 abs(m5T0[i].downRate - m5T1[i].downRate) < 1e-6
             }
-            expect(m5Stable, "5m historical slots 0..<59 must remain completely stable on 1s tick")
+            expect(m5Stable, "5m all 60 completed slots must remain completely stable on 1s tick")
+        }
+
+        // 25. Mihomo /rules 返回 TitleCase "RuleSet" / "GeoSite" / "Match" 时必须正确命中 AI 规则组而非回落到 MATCH
+        do {
+            let mockRules: [[String: Any]] = [
+                ["type": "RuleSet", "payload": "ai", "proxy": "🤖 AI 服务"],
+                ["type": "Match", "payload": "", "proxy": "🚀 节点选择"]
+            ]
+            let hitClaude = AICLIEnvironmentAuditor.firstMatchingRuleProxy(forDomain: "claude.ai", inOrderedRules: mockRules)
+            expect(hitClaude == "🤖 AI 服务", "RuleSet(ai) must match claude.ai instead of falling back to Match (got \(hitClaude ?? "nil"))")
+            let hitBaidu = AICLIEnvironmentAuditor.firstMatchingRuleProxy(forDomain: "baidu.com", inOrderedRules: mockRules)
+            expect(hitBaidu == "🚀 节点选择", "Non-AI domain must still fall through to Match (got \(hitBaidu ?? "nil"))")
+        }
+
+        // 26. Fmt.menuRate 快速无桥接格式化与 Fmt.sliceRateHistory 二分切片一致性校验
+        do {
+            expect(Fmt.menuRate(0, unit: .bytesPerSec) == "0 B/s", "menuRate 0 B/s")
+            expect(Fmt.menuRate(4500, unit: .bytesPerSec) == "4.5 KB/s", "menuRate 4.5 KB/s")
+            expect(Fmt.menuRate(9940, unit: .bytesPerSec) == "9.9 KB/s", "menuRate 9.9 KB/s")
+            expect(Fmt.menuRate(9950, unit: .bytesPerSec) == "10 KB/s", "menuRate 10 KB/s")
+            expect(Fmt.menuRate(999_500, unit: .bytesPerSec) == "1.0 MB/s", "menuRate 1.0 MB/s")
+            expect(Fmt.menuRate(200_000_000, unit: .bytesPerSec) == "200 MB/s", "menuRate 200 MB/s")
+            expect(Fmt.menuRate(125_000, unit: .bitsPerSec) == "1.0 Mbps", "menuRate 1.0 Mbps")
+            expect(Fmt.menuRate(125_000_000, unit: .bitsPerSec) == "1.00 Gbps", "menuRate 1.00 Gbps")
+
+            let base = Date(timeIntervalSince1970: 1_700_000_000)
+            let pts = (0..<100).map { i in
+                RatePoint(
+                    timestampMs: (1_700_000_000 + i) * 1000,
+                    date: base.addingTimeInterval(TimeInterval(i)),
+                    totalUpRate: Double(i),
+                    totalDownRate: Double(i),
+                    wanUpRate: Double(i),
+                    wanDownRate: Double(i),
+                    lanUpRate: 0,
+                    lanDownRate: 0
+                )
+            }
+            let sliced = Fmt.sliceRateHistory(pts, since: base.addingTimeInterval(42))
+            expect(sliced.count == 58 && sliced.first?.totalUpRate == 42, "sliceRateHistory binary search must match exact cutoff")
+            expect(Fmt.sliceRateHistory(pts, since: base.addingTimeInterval(200)).isEmpty, "sliceRateHistory after end must be empty")
+            expect(Fmt.sliceRateHistory(pts, since: base.addingTimeInterval(-10)).count == 100, "sliceRateHistory before start must return all")
+        }
+
+        // 27. 新增 6 项智能场景提醒设置 Codable 兼容与默认开启校验
+        do {
+            let legacyJSON = "{}".data(using: .utf8)!
+            let decoded = try JSONDecoder().decode(AppSettingsData.self, from: legacyJSON)
+            expect(decoded.alertIdleSummaryEnabled, "alertIdleSummaryEnabled defaults to true")
+            expect(decoded.alertLargeTransferDoneEnabled, "alertLargeTransferDoneEnabled defaults to true")
+            expect(decoded.alertAIRouteDriftEnabled, "alertAIRouteDriftEnabled defaults to true")
+            expect(decoded.alertNewPublicWifiEnabled, "alertNewPublicWifiEnabled defaults to true")
+            expect(decoded.alertNewProcessHeavyTrafficEnabled, "alertNewProcessHeavyTrafficEnabled defaults to true")
+            expect(decoded.alertNetworkRecoveryEnabled, "alertNetworkRecoveryEnabled defaults to true")
+        } catch {
+            expect(false, "AppSettingsData legacy decode failed: \(error)")
         }
     }
 

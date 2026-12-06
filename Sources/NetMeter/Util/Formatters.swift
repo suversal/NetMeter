@@ -49,6 +49,37 @@ enum Fmt {
         return "\(bytes(safe))/s"
     }
 
+    @inline(__always)
+    private static func formatOneDecimal(_ value: Double, unit: String) -> String {
+        let scaled = Int((value * 10.0).rounded())
+        return "\(scaled / 10).\(scaled % 10) \(unit)"
+    }
+
+    @inline(__always)
+    private static func formatTwoDecimals(_ value: Double, unit: String) -> String {
+        let scaled = Int((value * 100.0).rounded())
+        let frac = scaled % 100
+        return frac < 10 ? "\(scaled / 100).0\(frac) \(unit)" : "\(scaled / 100).\(frac) \(unit)"
+    }
+
+    /// 升序 RatePoint 数组按时间阈值二分切片（O(log N) 替代全量 filter 扫描）
+    static func sliceRateHistory(_ history: [RatePoint], since cutoff: Date) -> [RatePoint] {
+        guard !history.isEmpty else { return [] }
+        if history[0].date >= cutoff { return history }
+        if history[history.count - 1].date < cutoff { return [] }
+        var lo = 0
+        var hi = history.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if history[mid].date < cutoff {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return Array(history[lo...])
+    }
+
     /// 菜单栏与紧凑列表固定格式（自动跟随全局带宽单位 MB/s 或 Mbps，999.5 升档杜绝 "1000 MB/s" 溢出）
     static func menuRate(_ bytesPerSec: Double, unit: BandwidthUnitFormat = Fmt.activeBandwidthUnit) -> String {
         let safe = max(0, bytesPerSec)
@@ -58,12 +89,12 @@ enum Fmt {
                 return "\(Int(bits)) bps"
             } else if bits < 999_500 {
                 let kb = bits / 1_000.0
-                return kb < 9.95 ? String(format: "%.1f Kbps", kb) : String(format: "%.0f Kbps", kb)
+                return kb < 9.95 ? formatOneDecimal(kb, unit: "Kbps") : "\(Int(kb.rounded())) Kbps"
             } else if bits < 999_500_000 {
                 let mb = bits / 1_000_000.0
-                return mb < 9.95 ? String(format: "%.1f Mbps", mb) : String(format: "%.0f Mbps", mb)
+                return mb < 9.95 ? formatOneDecimal(mb, unit: "Mbps") : "\(Int(mb.rounded())) Mbps"
             } else {
-                return String(format: "%.2f Gbps", bits / 1_000_000_000.0)
+                return formatTwoDecimals(bits / 1_000_000_000.0, unit: "Gbps")
             }
         }
 
@@ -81,9 +112,9 @@ enum Fmt {
             return "\(Int(v)) B/s"
         }
         if v < 9.95 {
-            return String(format: "%.1f %@", v, units[i])
+            return formatOneDecimal(v, unit: units[i])
         } else {
-            return String(format: "%.0f %@", v, units[i])
+            return "\(Int(v.rounded())) \(units[i])"
         }
     }
 

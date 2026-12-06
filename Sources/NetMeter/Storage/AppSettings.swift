@@ -218,6 +218,14 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var hotspotGuardEnabled: Bool = true
     var hotspotSessionAlertMB: Double = 200.0
 
+    // 智能场景贴心提醒（均受总开关/独立开关控制并带防抖冷却）
+    var alertIdleSummaryEnabled: Bool = true
+    var alertLargeTransferDoneEnabled: Bool = true
+    var alertAIRouteDriftEnabled: Bool = true
+    var alertNewPublicWifiEnabled: Bool = true
+    var alertNewProcessHeavyTrafficEnabled: Bool = true
+    var alertNetworkRecoveryEnabled: Bool = true
+
     // 在程序坞 (Dock) 与 Command+Tab 应用切换器中显示完整应用图标（默认开启）
     var showInDock: Bool = true
 
@@ -276,6 +284,12 @@ struct AppSettingsData: Codable, Equatable, Sendable {
         customPingHost = (try? c.decodeIfPresent(String.self, forKey: .customPingHost)) ?? "1.1.1.1"
         hotspotGuardEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hotspotGuardEnabled)) ?? true
         hotspotSessionAlertMB = (try? c.decodeIfPresent(Double.self, forKey: .hotspotSessionAlertMB)) ?? 200.0
+        alertIdleSummaryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertIdleSummaryEnabled)) ?? true
+        alertLargeTransferDoneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertLargeTransferDoneEnabled)) ?? true
+        alertAIRouteDriftEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertAIRouteDriftEnabled)) ?? true
+        alertNewPublicWifiEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertNewPublicWifiEnabled)) ?? true
+        alertNewProcessHeavyTrafficEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertNewProcessHeavyTrafficEnabled)) ?? true
+        alertNetworkRecoveryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertNetworkRecoveryEnabled)) ?? true
         showInDock = (try? c.decodeIfPresent(Bool.self, forKey: .showInDock)) ?? true
     }
 }

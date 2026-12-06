@@ -424,20 +424,20 @@ enum IPAllInOneProbesEngine {
 
         let (label, lvl): (String, InsightLevel) = {
             if !hits.isEmpty {
-                return ("高危拉黑 (\(risk)/100) · 命中 \(hits.count) 个安全黑名单", .anomaly)
+                return ("高危拉黑 (风险分 \(risk)/100) · 命中 \(hits.count) 个安全黑名单", .anomaly)
             }
             if verifiedCleanCount == 0 && !nodes.isEmpty {
-                return ("RBL 待核验 (\(risk)/100) · 公共递归查询受限/超时", .notice)
+                return ("RBL 待核验 (风险分 \(risk)/100) · 公共递归查询受限/超时", .notice)
             }
             if unverifiedCount > 0 {
-                return ("部分核验 (\(risk)/100) · \(verifiedCleanCount)/\(nodes.count) 库未拉黑（\(unverifiedCount) 项限流待验）", risk <= 52 ? .notice : .notice)
+                return ("部分核验 (风险分 \(risk)/100) · \(verifiedCleanCount)/\(nodes.count) 库未拉黑（\(unverifiedCount) 项限流待验）", risk <= 52 ? .notice : .notice)
             }
             if risk <= 20 {
-                return ("极度纯净 (\(risk)/100) · 零黑名单", .normal)
+                return ("极度纯净 (风险分 \(risk)/100) · 零黑名单", .normal)
             } else if risk <= 52 {
-                return ("常规机房/轻度共享 (\(risk)/100) · 零黑名单", .normal)
+                return ("常规机房/轻度共享 (风险分 \(risk)/100) · 零黑名单", .normal)
             } else {
-                return ("中度风控 (\(risk)/100) · 共享出口痕迹明显", .notice)
+                return ("中度风控 (风险分 \(risk)/100) · 共享出口痕迹明显", .notice)
             }
         }()
 

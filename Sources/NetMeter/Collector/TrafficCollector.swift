@@ -99,6 +99,13 @@ final class TrafficCollector: @unchecked Sendable {
     private var pendingProcHours: [Database.HourLocKey: [String: Database.ProcessDeltaRecord]] = [:]
     private var pendingProxyAttrHours: [Database.HourLocKey: [String: Database.ProxyAttributionRecord]] = [:]
     private var pendingDestHours: [Database.HourLocKey: [String: Database.DestinationDeltaRecord]] = [:]
+    private var pendingTodayHoursDirty = true
+    private var pendingTodayProcsDirty = true
+    private var pendingTodayAttrsDirty = true
+    private var cachedPendingDayStart: Int = -1
+    private var cachedPendingTodayByLoc: [String: TrafficBucket] = [:]
+    private var cachedPendingProcsByLoc: [String: [String: Database.ProcessDeltaRecord]] = [:]
+    private var cachedPendingAttrsByLoc: [String: [String: Database.ProxyAttributionRecord]] = [:]
 
     private var cachedConnections: [ActiveConnection] = []
     private var cachedLiveProxyRates: [LiveProcessRateItem] = []
@@ -366,6 +373,9 @@ final class TrafficCollector: @unchecked Sendable {
                 self.pendingHours.removeAll()
                 self.pendingProcHours.removeAll()
                 self.pendingProxyAttrHours.removeAll()
+                self.pendingTodayHoursDirty = true
+                self.pendingTodayProcsDirty = true
+                self.pendingTodayAttrsDirty = true
                 self.pendingDestHours.removeAll()
                 self.recentProxyClientSlices.removeAll()
                 self.cachedConnections.removeAll()
@@ -858,6 +868,7 @@ final class TrafficCollector: @unchecked Sendable {
         let b = TrafficBucket(totalUp: res.deltaUp, totalDown: res.deltaDown)
         pendingMinutes[minKey, default: TrafficBucket()].add(b)
         pendingHours[hrKey, default: TrafficBucket()].add(b)
+        pendingTodayHoursDirty = true
     }
 
     private func recordFlowDeltaLocked(
@@ -915,6 +926,7 @@ final class TrafficCollector: @unchecked Sendable {
                 )
                 pendingMinutes[slices[i].minKey, default: TrafficBucket()].add(b)
                 pendingHours[slices[i].hrKey, default: TrafficBucket()].add(b)
+                pendingTodayHoursDirty = true
 
                 let hk = slices[i].hrKey
                 if hrShareMap[hk] == nil {
@@ -943,6 +955,7 @@ final class TrafficCollector: @unchecked Sendable {
             )
             pendingMinutes[minKey, default: TrafficBucket()].add(b)
             pendingHours[hrKey, default: TrafficBucket()].add(b)
+            pendingTodayHoursDirty = true
             hrOrderedKeys = [hrKey]
             hrShareMap[hrKey] = (res.wanUpDelta, res.wanDownDelta, res.lanUpDelta, res.lanDownDelta)
         }
@@ -1028,6 +1041,7 @@ final class TrafficCollector: @unchecked Sendable {
                 }
             }
             pendingProcHours[hrKey] = procMap
+            pendingTodayProcsDirty = true
 
             // 合并处理本小时分片内的全部活跃代理核心（消除多代理核心并发时对每个核心各分配 100% 客户端增量）
             if !activeProxyCoresInHour.isEmpty {
@@ -1404,6 +1418,7 @@ final class TrafficCollector: @unchecked Sendable {
         distributeAcrossPool(isUpload: true)
         distributeAcrossPool(isUpload: false)
         pendingProxyAttrHours[hrKey] = attrMap
+        pendingTodayAttrsDirty = true
         return eventSlices
     }
 
@@ -1473,6 +1488,9 @@ final class TrafficCollector: @unchecked Sendable {
             pendingProcHours.removeAll(keepingCapacity: true)
             pendingProxyAttrHours.removeAll(keepingCapacity: true)
             pendingDestHours.removeAll(keepingCapacity: true)
+            pendingTodayHoursDirty = true
+            pendingTodayProcsDirty = true
+            pendingTodayAttrsDirty = true
         }
         return committed
     }
@@ -1481,47 +1499,62 @@ final class TrafficCollector: @unchecked Sendable {
         let now = Date()
         let dayStart = TimeBucket.startOfDay(now)
         let dayEnd = TimeBucket.endOfDay(now)
-
-        var pendingTodayByLoc: [String: TrafficBucket] = [:]
-        for (k, b) in pendingHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
-            pendingTodayByLoc[k.locationId, default: TrafficBucket()].add(b)
+        if cachedPendingDayStart != dayStart {
+            cachedPendingDayStart = dayStart
+            pendingTodayHoursDirty = true
+            pendingTodayProcsDirty = true
+            pendingTodayAttrsDirty = true
         }
 
-        var pendingProcsByLoc: [String: [String: Database.ProcessDeltaRecord]] = [:]
-        for (k, pMap) in pendingProcHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
-            var locMap = pendingProcsByLoc[k.locationId] ?? [:]
-            for (proc, rec) in pMap {
-                var cur = locMap[proc] ?? Database.ProcessDeltaRecord(process: proc, bundleId: rec.bundleId, path: rec.path)
-                if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
-                if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
-                cur.wanUp &+= rec.wanUp
-                cur.wanDown &+= rec.wanDown
-                cur.lanUp &+= rec.lanUp
-                cur.lanDown &+= rec.lanDown
-                cur.idleWanUp &+= rec.idleWanUp
-                locMap[proc] = cur
+        if pendingTodayHoursDirty {
+            cachedPendingTodayByLoc.removeAll(keepingCapacity: true)
+            for (k, b) in pendingHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
+                cachedPendingTodayByLoc[k.locationId, default: TrafficBucket()].add(b)
             }
-            pendingProcsByLoc[k.locationId] = locMap
+            pendingTodayHoursDirty = false
         }
 
-        var pendingAttrsByLoc: [String: [String: Database.ProxyAttributionRecord]] = [:]
-        for (k, aMap) in pendingProxyAttrHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
-            var locMap = pendingAttrsByLoc[k.locationId] ?? [:]
-            for (key, rec) in aMap {
-                var cur = locMap[key] ?? Database.ProxyAttributionRecord(
-                    proxyProcess: rec.proxyProcess,
-                    appProcess: rec.appProcess,
-                    bundleId: rec.bundleId,
-                    path: rec.path
-                )
-                if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
-                if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
-                cur.estWanUp &+= rec.estWanUp
-                cur.estWanDown &+= rec.estWanDown
-                cur.estIdleWanUp &+= rec.estIdleWanUp
-                locMap[key] = cur
+        if pendingTodayProcsDirty {
+            cachedPendingProcsByLoc.removeAll(keepingCapacity: true)
+            for (k, pMap) in pendingProcHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
+                var locMap = cachedPendingProcsByLoc[k.locationId] ?? [:]
+                for (proc, rec) in pMap {
+                    var cur = locMap[proc] ?? Database.ProcessDeltaRecord(process: proc, bundleId: rec.bundleId, path: rec.path)
+                    if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
+                    if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
+                    cur.wanUp &+= rec.wanUp
+                    cur.wanDown &+= rec.wanDown
+                    cur.lanUp &+= rec.lanUp
+                    cur.lanDown &+= rec.lanDown
+                    cur.idleWanUp &+= rec.idleWanUp
+                    locMap[proc] = cur
+                }
+                cachedPendingProcsByLoc[k.locationId] = locMap
             }
-            pendingAttrsByLoc[k.locationId] = locMap
+            pendingTodayProcsDirty = false
+        }
+
+        if pendingTodayAttrsDirty {
+            cachedPendingAttrsByLoc.removeAll(keepingCapacity: true)
+            for (k, aMap) in pendingProxyAttrHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
+                var locMap = cachedPendingAttrsByLoc[k.locationId] ?? [:]
+                for (key, rec) in aMap {
+                    var cur = locMap[key] ?? Database.ProxyAttributionRecord(
+                        proxyProcess: rec.proxyProcess,
+                        appProcess: rec.appProcess,
+                        bundleId: rec.bundleId,
+                        path: rec.path
+                    )
+                    if cur.bundleId.isEmpty && !rec.bundleId.isEmpty { cur.bundleId = rec.bundleId }
+                    if cur.path.isEmpty && !rec.path.isEmpty { cur.path = rec.path }
+                    cur.estWanUp &+= rec.estWanUp
+                    cur.estWanDown &+= rec.estWanDown
+                    cur.estIdleWanUp &+= rec.estIdleWanUp
+                    locMap[key] = cur
+                }
+                cachedPendingAttrsByLoc[k.locationId] = locMap
+            }
+            pendingTodayAttrsDirty = false
         }
 
         let lastPt = rateRing.last
@@ -1536,9 +1569,9 @@ final class TrafficCollector: @unchecked Sendable {
             lanUpRate: lastPt?.lanUpRate ?? 0,
             lanDownRate: lastPt?.lanDownRate ?? 0,
             rateHistory: rateRing,
-            pendingTodayByLoc: pendingTodayByLoc,
-            pendingTodayProcsByLoc: pendingProcsByLoc,
-            pendingTodayProxyAttrsByLoc: pendingAttrsByLoc,
+            pendingTodayByLoc: cachedPendingTodayByLoc,
+            pendingTodayProcsByLoc: cachedPendingProcsByLoc,
+            pendingTodayProxyAttrsByLoc: cachedPendingAttrsByLoc,
             ongoingEvent: latestOngoingEvent,
             activeConnections: cachedConnections,
             liveProxiedClientRates: cachedLiveProxyRates,

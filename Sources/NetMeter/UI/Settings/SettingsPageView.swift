@@ -553,7 +553,59 @@ struct SettingsPageView: View {
                     Toggle("", isOn: $appState.settings.hotspotGuardEnabled)
                         .toggleStyle(.switch)
                 }
+
+                Divider()
+
+                Text("智能场景贴心提醒（均带防抖冷却，避免重复打扰）")
+                    .font(DS.Typography.secondary)
+                    .foregroundStyle(.secondary)
+
+                smartAlertToggleRow(
+                    title: "离开/锁屏期间后台偷跑摘要",
+                    subtitle: "离开 ≥ 3 分钟且后台公网消耗 ≥ 100 MB 时，回到电脑后推送汇总",
+                    isOn: $appState.settings.alertIdleSummaryEnabled
+                )
+                smartAlertToggleRow(
+                    title: "大文件下载 / 上传完成提醒",
+                    subtitle: "持续高速传输（≥ 300 MB 下载或 ≥ 200 MB 上传）结束后通知",
+                    isOn: $appState.settings.alertLargeTransferDoneEnabled
+                )
+                smartAlertToggleRow(
+                    title: "AI 出口地区切换提醒",
+                    subtitle: "检测到 Claude / ChatGPT 活跃期间代理出口跨国家切换时提醒",
+                    isOn: $appState.settings.alertAIRouteDriftEnabled
+                )
+                smartAlertToggleRow(
+                    title: "首次连接新 Wi‑Fi 安全提醒",
+                    subtitle: "接入从未记录过的新 Wi‑Fi 时提示当前 TUN / 代理接管状态",
+                    isOn: $appState.settings.alertNewPublicWifiEnabled
+                )
+                smartAlertToggleRow(
+                    title: "新应用首次大流量联网提醒",
+                    subtitle: "首次见到的进程出现 ≥ 1 MB/s 上传或 ≥ 5 MB/s 下载时通知",
+                    isOn: $appState.settings.alertNewProcessHeavyTrafficEnabled
+                )
+                smartAlertToggleRow(
+                    title: "断网恢复连通通知",
+                    subtitle: "断网持续超过 1 分钟并重新恢复上网时发送通知",
+                    isOn: $appState.settings.alertNetworkRecoveryEnabled
+                )
             }
+        }
+    }
+
+    private func smartAlertToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(DS.Typography.bodyMedium)
+                Text(subtitle)
+                    .font(DS.Typography.secondary)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: isOn)
+                .toggleStyle(.switch)
         }
     }
 

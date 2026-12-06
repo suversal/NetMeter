@@ -406,6 +406,8 @@ final class FlowSampler: @unchecked Sendable {
     private var consecutiveFailures: Int = 0
     private var lastFailureAttemptAt: Date = .distantPast
     private(set) var nettopAvailable = true
+    private var cachedHeaderLine: String = ""
+    private var cachedHeaderIndices: (name: Int, iface: Int, state: Int, bytesIn: Int, bytesOut: Int) = (0, 1, 2, 3, 4)
 
     var currentProxyPorts: [Int] {
         discoveredProxyPorts.compactMap { Int($0) }.sorted()
@@ -702,14 +704,29 @@ final class FlowSampler: @unchecked Sendable {
         let now = frameCapturedAt
         let nowTs = now.timeIntervalSince1970
 
-        let headerCols = firstLine.split(separator: ",", omittingEmptySubsequences: false).map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nameCol: Int
+        let ifaceCol: Int
+        let stateCol: Int
+        let inCol: Int
+        let outCol: Int
+        if firstLine == cachedHeaderLine {
+            nameCol = cachedHeaderIndices.name
+            ifaceCol = cachedHeaderIndices.iface
+            stateCol = cachedHeaderIndices.state
+            inCol = cachedHeaderIndices.bytesIn
+            outCol = cachedHeaderIndices.bytesOut
+        } else {
+            let headerCols = firstLine.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            nameCol = (headerCols.first == "time") ? 1 : 0
+            ifaceCol = headerCols.firstIndex(of: "interface") ?? (nameCol + 1)
+            stateCol = headerCols.firstIndex(of: "state") ?? (nameCol + 2)
+            inCol = headerCols.firstIndex(of: "bytes_in") ?? (nameCol + 3)
+            outCol = headerCols.firstIndex(of: "bytes_out") ?? (nameCol + 4)
+            cachedHeaderLine = String(firstLine)
+            cachedHeaderIndices = (nameCol, ifaceCol, stateCol, inCol, outCol)
         }
-        let nameCol = (headerCols.first == "time") ? 1 : 0
-        let ifaceCol = headerCols.firstIndex(of: "interface") ?? (nameCol + 1)
-        let stateCol = headerCols.firstIndex(of: "state") ?? (nameCol + 2)
-        let inCol = headerCols.firstIndex(of: "bytes_in") ?? (nameCol + 3)
-        let outCol = headerCols.firstIndex(of: "bytes_out") ?? (nameCol + 4)
         let minCols = max(nameCol, ifaceCol, stateCol, inCol, outCol) + 1
 
         var physicalMap: [String: ConnSnapshot] = [:]

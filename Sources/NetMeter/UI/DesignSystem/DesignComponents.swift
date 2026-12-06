@@ -902,12 +902,13 @@ struct DSCenteredMirroredRateChart: View {
             return (pt.date.timeIntervalSince1970, u, d)
         }
 
-        // 多秒粒度窗口（如 5m = 5s/柱、10m = 10s/柱）按固定整秒桶边界聚合均值：
-        // 已完成的历史柱完全静止不跳动，仅最右侧当前桶随新样本累加，时间轴也按桶粒度推进。
+        // 多秒粒度窗口（如 5m = 5s/柱、10m = 10s/柱）按已封口的整秒桶边界聚合均值：
+        // 当前未满整桶的秒级采样不触发重绘或量程抖动，整张图严格按 5s / 10s 步进一次。
         if slotDt >= 2.0 {
             let latestTs = points.last?.date.timeIntervalSince1970 ?? Date().timeIntervalSince1970
-            let currentBucketStart = floor(latestTs / slotDt) * slotDt
-            let endTs = currentBucketStart + slotDt
+            let completedEndTs = floor(latestTs / slotDt) * slotDt
+            let firstTs = points.first?.date.timeIntervalSince1970 ?? latestTs
+            let endTs = firstTs < completedEndTs ? completedEndTs : (completedEndTs + slotDt)
             let startTs = endTs - Double(count) * slotDt
 
             var result: [MirroredSlot] = []

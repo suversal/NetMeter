@@ -339,6 +339,7 @@ final class AppState: ObservableObject {
     var onPopoverSizeNeedsRefresh: (() -> Void)?
     var onOpenDashboardRequested: ((DashboardSection, String?) -> Void)?
     var onAlertCheckRequested: ((Double, TrafficBucket, TrafficBucket) -> Void)?
+    var onSmartAlertCheckRequested: ((CollectorLiveSnapshot, UInt64, UInt64) -> Void)?
     var onHotKeySettingsChanged: (() -> Void)?
 
     private var dbTodayBase = TrafficBucket()
@@ -354,6 +355,9 @@ final class AppState: ObservableObject {
     private var dbPrior7DaysUploadNames: Set<String> = []
     private var latestSnapshot: CollectorLiveSnapshot?
     private var lastDBRefreshDayKey: String = ""
+    private var cachedDayStartTs: Int = -1
+    private var cachedDayEndTs: Int = -1
+    private var cachedDayKeyString: String = ""
     private var aggQueryGeneration: UInt64 = 0
     private var dbSnapshotCapturedOngoingId: Int64? = nil
     private var lastDerivedPendingToday = TrafficBucket()
@@ -655,7 +659,13 @@ final class AppState: ObservableObject {
         }
         onMenuBarNeedsRefresh?()
 
-        let curDayKey = Fmt.dayKeyFormatter.string(from: snap.timestamp)
+        let tsSec = Int(snap.timestamp.timeIntervalSince1970)
+        if tsSec < cachedDayStartTs || tsSec >= cachedDayEndTs {
+            cachedDayStartTs = TimeBucket.startOfDay(snap.timestamp)
+            cachedDayEndTs = TimeBucket.endOfDay(snap.timestamp)
+            cachedDayKeyString = Fmt.dayKeyFormatter.string(from: snap.timestamp)
+        }
+        let curDayKey = cachedDayKeyString
         let isDayRollover = !lastDBRefreshDayKey.isEmpty && curDayKey != lastDBRefreshDayKey
         if isDayRollover {
             // 午夜跨日瞬间立即清零内存旧日基线，并在新日 DB 快照就绪前暂缓配额比对，杜绝 00:00:01 拿昨日/上周期流量误报超限
@@ -667,14 +677,30 @@ final class AppState: ObservableObject {
             refreshAggregatedStatsAsync(now: snap.timestamp)
         }
 
-        let pendToday = filteredPendingBucket(from: snap)
-        let liveToday = mergedBucket(base: dbTodayBase, pending: pendToday)
-        let liveCycle = mergedBucket(base: dbCycleBase, pending: pendToday)
+        var computedLiveToday: TrafficBucket? = nil
+        let needAlertBuckets = settings.alertsEnabled && !isDayRollover && !lastDBRefreshDayKey.isEmpty
+        if needAlertBuckets {
+            let pendToday = filteredPendingBucket(from: snap)
+            let liveToday = mergedBucket(base: dbTodayBase, pending: pendToday)
+            let liveCycle = mergedBucket(base: dbCycleBase, pending: pendToday)
+            computedLiveToday = liveToday
+            onAlertCheckRequested?(snap.wanUpRate, liveToday, liveCycle)
+        }
 
         let precomputedTopProcs: [LiveProcessRateItem]? = isPopoverVisible ? buildLiveTopProcesses(from: snap) : nil
         updateSessionAndHotspotState(from: snap, precomputedTopProcs: precomputedTopProcs)
-        if !isDayRollover && !lastDBRefreshDayKey.isEmpty {
-            onAlertCheckRequested?(snap.wanUpRate, liveToday, liveCycle)
+
+        if let smartHandler = onSmartAlertCheckRequested {
+            let todayForIdle: TrafficBucket
+            if let existing = computedLiveToday {
+                todayForIdle = existing
+            } else if settings.alertIdleSummaryEnabled && snap.isUserIdle {
+                let pendToday = filteredPendingBucket(from: snap)
+                todayForIdle = mergedBucket(base: dbTodayBase, pending: pendToday)
+            } else {
+                todayForIdle = dbTodayBase
+            }
+            smartHandler(snap, todayForIdle.idleWanUp, todayForIdle.idleWanDown)
         }
 
         let aiPageVisible = isDashboardVisible && selectedDashboardSection == .aiGuard && !DSScrollActivityMonitor.shared.isLiveScrolling

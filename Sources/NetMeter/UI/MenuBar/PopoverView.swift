@@ -1342,7 +1342,7 @@ private struct PopoverRealtimePanelView: View {
 
     private var last60sPoints: [RatePoint] {
         let cutoff = Date().addingTimeInterval(-62)
-        let pts = live.rateHistory.filter { $0.date >= cutoff }
+        let pts = Fmt.sliceRateHistory(live.rateHistory, since: cutoff)
         return pts.isEmpty ? Array(live.rateHistory.suffix(30)) : pts
     }
 

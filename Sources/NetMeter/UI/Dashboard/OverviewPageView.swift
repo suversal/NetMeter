@@ -1553,7 +1553,7 @@ private struct OverviewRealtimeTrendCard: View {
 
     private var rawRealtimePoints: [RatePoint] {
         let cutoff = Date().addingTimeInterval(TimeInterval(-trendWindow.liveMinutes * 60 - 15))
-        let raw = live.rateHistory.filter { $0.date >= cutoff }
+        let raw = Fmt.sliceRateHistory(live.rateHistory, since: cutoff)
         return raw.isEmpty ? live.rateHistory : raw
     }
 
@@ -1569,8 +1569,9 @@ private struct OverviewRealtimeTrendCard: View {
             return (pts.filter { $0.date >= startDate }, startDate...endDate)
         }
 
-        let currentBucketStart = floor(latestTs / slotDt) * slotDt
-        let endTs = currentBucketStart + slotDt
+        let completedEndTs = floor(latestTs / slotDt) * slotDt
+        let firstTs = pts.first?.date.timeIntervalSince1970 ?? latestTs
+        let endTs = firstTs < completedEndTs ? completedEndTs : (completedEndTs + slotDt)
         let startTs = endTs - windowSec
 
         var bucketed: [RatePoint] = []
@@ -1615,7 +1616,7 @@ private struct OverviewRealtimeTrendCard: View {
                 lanDownRate: sumLanDown * inv
             ))
         }
-        return (bucketed, Date(timeIntervalSince1970: startTs)...Date(timeIntervalSince1970: currentBucketStart))
+        return (bucketed, Date(timeIntervalSince1970: startTs)...Date(timeIntervalSince1970: endTs - slotDt))
     }
 
     private var historicalTotals: (up: UInt64, down: UInt64) {

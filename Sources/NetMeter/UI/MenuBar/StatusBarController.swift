@@ -17,6 +17,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private var appearanceObservation: NSKeyValueObservation?
     private let menuRateFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
     private let menuArrowFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+    private lazy var cachedDualArrowWidth: CGFloat = ("↑" as NSString).size(withAttributes: [.font: menuArrowFont]).width
+    private let singleRateFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+    private let singleArrowFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+    private lazy var cachedSingleArrowWidth: CGFloat = ("↑" as NSString).size(withAttributes: [.font: singleArrowFont]).width
     private let rightParagraphStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
         style.alignment = .right
@@ -323,24 +327,33 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             if !appState.rateHistory.isEmpty { return appState.rateHistory }
             return appState.latestRateHistoryFallback
         }()
-        let recent = Array(sourceHistory.suffix(count))
+        let recent = sourceHistory.suffix(count)
         let padCount = max(0, count - recent.count)
         let useWan = appState.settings.rateScope == .wanOnly
 
-        var raw: [(u: Double, d: Double)] = Array(repeating: (0, 0), count: padCount)
+        var maxU = 1024.0
+        var maxD = 1024.0
+        var raw = [(u: Double, d: Double)]()
+        raw.reserveCapacity(count)
+        for _ in 0..<padCount {
+            raw.append((0, 0))
+        }
         for pt in recent {
             let u = max(0, useWan ? pt.wanUpRate : pt.totalUpRate)
             let d = max(0, useWan ? pt.wanDownRate : pt.totalDownRate)
+            if u * 1.1 > maxU { maxU = u * 1.1 }
+            if d * 1.1 > maxD { maxD = d * 1.1 }
             raw.append((u, d))
         }
 
-        let maxU = max(1024.0, (raw.map(\.u).max() ?? 0) * 1.1)
-        let maxD = max(1024.0, (raw.map(\.d).max() ?? 0) * 1.1)
-        return raw.map { item in
+        var out: [(upNorm: CGFloat, downNorm: CGFloat)] = []
+        out.reserveCapacity(raw.count)
+        for item in raw {
             let un: CGFloat = item.u > 1 ? CGFloat(pow(min(1.0, item.u / maxU), 0.76)) : 0
             let dn: CGFloat = item.d > 1 ? CGFloat(pow(min(1.0, item.d / maxD), 0.76)) : 0
-            return (un, dn)
+            out.append((un, dn))
         }
+        return out
     }
 
     private func renderGraphAndDualLineImage(
@@ -352,7 +365,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         isDarkMenu: Bool
     ) -> NSImage {
         let size = NSSize(width: width, height: 22)
-        let img = NSImage(size: size, flipped: true) { [menuRateFont, menuArrowFont, rightParagraphStyle] rect in
+        let img = NSImage(size: size, flipped: true) { [menuRateFont, menuArrowFont, cachedDualArrowWidth, rightParagraphStyle] rect in
             let normalTextFg = isDarkMenu ? NSColor.white : NSColor.black
             let upTextFg = isAlert ? DS.NSColors.statusAnomaly : normalTextFg
             let downTextFg = normalTextFg
@@ -412,7 +425,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             ]
 
             let textOriginX: CGFloat = 25.5
-            let arrowWidth = ("↑" as NSString).size(withAttributes: [.font: arrowFont]).width
+            let arrowWidth = cachedDualArrowWidth
             let upW = (upText as NSString).size(withAttributes: [.font: font]).width
             let downW = (downText as NSString).size(withAttributes: [.font: font]).width
             let arrowGap: CGFloat = 1.5
@@ -434,7 +447,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     private func renderDualLineImage(upText: String, downText: String, width: CGFloat, isAlert: Bool, isDarkMenu: Bool) -> NSImage {
         let size = NSSize(width: width, height: 22)
-        let img = NSImage(size: size, flipped: true) { [menuRateFont, menuArrowFont, rightParagraphStyle] rect in
+        let img = NSImage(size: size, flipped: true) { [menuRateFont, menuArrowFont, cachedDualArrowWidth, rightParagraphStyle] rect in
             let font = menuRateFont
             let arrowFont = menuArrowFont
             let normalFg = isAlert ? (isDarkMenu ? NSColor.white : NSColor.black) : NSColor.black
@@ -460,7 +473,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 .foregroundColor: normalFg,
             ]
 
-            let arrowWidth = ("↑" as NSString).size(withAttributes: [.font: arrowFont]).width
+            let arrowWidth = cachedDualArrowWidth
             let upW = (upText as NSString).size(withAttributes: [.font: font]).width
             let downW = (downText as NSString).size(withAttributes: [.font: font]).width
             let gap: CGFloat = 1.5
@@ -482,27 +495,23 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     private func renderSingleLineImage(text: String, width: CGFloat, isAlert: Bool) -> NSImage {
         let size = NSSize(width: width, height: 22)
-        let img = NSImage(size: size, flipped: true) { rect in
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        let img = NSImage(size: size, flipped: true) { [singleRateFont, singleArrowFont, cachedSingleArrowWidth, rightParagraphStyle] rect in
+            let font = singleRateFont
             let fgColor = isAlert
                 ? DS.NSColors.statusAnomaly
                 : NSColor.black
 
-            let rightStyle = NSMutableParagraphStyle()
-            rightStyle.alignment = .right
-            rightStyle.lineBreakMode = .byClipping
-
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: fgColor,
-                .paragraphStyle: rightStyle,
+                .paragraphStyle: rightParagraphStyle,
             ]
-            let arrowFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+            let arrowFont = singleArrowFont
             let arrowAttrs: [NSAttributedString.Key: Any] = [
                 .font: arrowFont,
                 .foregroundColor: fgColor,
             ]
-            let arrowWidth = ("↑" as NSString).size(withAttributes: [.font: arrowFont]).width
+            let arrowWidth = cachedSingleArrowWidth
             let textW = min(rect.width - arrowWidth - 2, (text as NSString).size(withAttributes: [.font: font]).width)
             let gap: CGFloat = 1.5
             let contentW = arrowWidth + gap + textW
