@@ -309,6 +309,13 @@ struct DestinationSummaryRow: Identifiable, Equatable, Sendable {
     var totalBytes: UInt64 { wanUp &+ wanDown }
 }
 
+struct DestinationHourlyPoint: Identifiable, Equatable, Sendable {
+    var id: Int { hourTs }
+    let hourTs: Int
+    let wanUp: UInt64
+    let wanDown: UInt64
+}
+
 /// A8 7×24 热力图单元格（weekday: 0=周一...6=周日，hour: 0...23）
 struct HeatmapCell: Identifiable, Equatable, Sendable {
     var id: Int { weekday * 24 + hour }

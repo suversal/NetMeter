@@ -6,15 +6,19 @@ import SwiftUI
 enum PopoverHoverAnchor: Hashable, Equatable, Sendable {
     case headerNetwork
     case insightStrip
+    case rateCard
     case wifiRow
     case ethernetRow
+    case localAddresses
     case pingRow
 }
 
-/// 侧边联动子面板展示的内容类型（统一承载「今日诊断详情」、「网卡深层参数」与「四段式链路健康 & 原生测速」）
+/// 侧边联动子面板展示的内容类型（统一承载「今日诊断详情」、「多时段网络频谱」、「网卡深层参数」、「全部 IP 明细」与「四段式链路健康 & 原生测速」）
 enum PopoverFlyoutTarget: Equatable, Sendable {
     case insight
+    case rateHistory
     case interface(HoveredInterfaceKind)
+    case localAddresses
     case linkHealth
 }
 
@@ -233,6 +237,13 @@ final class InterfaceDetailPanelController {
     fileprivate static let bodyWidth: CGFloat = 264
     fileprivate static let arrowWidth: CGFloat = 6.5
     static var totalPanelWidth: CGFloat { bodyWidth + arrowWidth }
+
+    static func totalPanelWidth(for target: PopoverFlyoutTarget?) -> CGFloat {
+        if case .rateHistory = target {
+            return 430 + arrowWidth
+        }
+        return totalPanelWidth
+    }
     var currentPanelFrame: NSRect? { panel?.frame }
     var currentHostingView: NSView? { hostingView }
 
@@ -367,7 +378,7 @@ final class InterfaceDetailPanelController {
         let visiblePopRect = popoverWindow.convertToScreen(boundsInWin)
         let screenFrame = popoverWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let totalW = Self.totalPanelWidth
+        let totalW = Self.totalPanelWidth(for: coordinator.activeTarget)
         let maxAllowedH = max(220, min(visiblePopRect.height, screenFrame.height - 24))
 
         // 计算当前触发行在屏幕坐标系中的精确垂直中心 Y
@@ -376,8 +387,10 @@ final class InterfaceDetailPanelController {
             switch anchor {
             case .headerNetwork: return 20
             case .insightStrip: return 65
+            case .rateCard: return 155
             case .wifiRow: return 290
             case .ethernetRow: return 312
+            case .localAddresses: return 372
             case .pingRow: return 395
             }
         }()
@@ -436,7 +449,7 @@ final class InterfaceDetailPanelController {
                 return visiblePopRect.maxY - targetH
             case .insightStrip:
                 return min(visiblePopRect.maxY - targetH, anchorScreenY + 34 - targetH)
-            case .wifiRow, .ethernetRow, .pingRow:
+            case .rateCard, .wifiRow, .ethernetRow, .localAddresses, .pingRow:
                 return anchorScreenY - targetH * 0.5
             }
         }()
@@ -497,11 +510,17 @@ struct PopoverSideFlyoutView: View {
     private var rimBorderColor: Color {
         switch activeTarget {
         case .insight:
-            return appState.dailyInsight.level.color.opacity(colorScheme == .dark ? 0.40 : 0.32)
+            return appState.dailyInsight.level.color.opacity(colorScheme == .dark ? 0.42 : 0.34)
+        case .rateHistory:
+            return DS.Colors.download.opacity(colorScheme == .dark ? 0.42 : 0.34)
         case .linkHealth:
-            return appState.diagnostics.linkHealth.overallLevel.color.opacity(colorScheme == .dark ? 0.38 : 0.28)
-        case .interface:
-            return colorScheme == .dark ? Color.white.opacity(0.15) : Color.black.opacity(0.11)
+            return appState.diagnostics.linkHealth.overallLevel.color.opacity(colorScheme == .dark ? 0.42 : 0.34)
+        case .interface(let kind):
+            let connected = appState.diagnostics.detail(for: kind).isConnected
+            let tint = connected ? DS.Colors.statusNormal : DS.Colors.download
+            return tint.opacity(colorScheme == .dark ? 0.40 : 0.32)
+        case .localAddresses:
+            return DS.Colors.download.opacity(colorScheme == .dark ? 0.40 : 0.32)
         }
     }
 
@@ -520,8 +539,12 @@ struct PopoverSideFlyoutView: View {
             switch activeTarget {
             case .insight:
                 insightDetailBody
+            case .rateHistory:
+                PopoverRateHistoryFlyoutView(appState: appState, live: appState.live)
             case .interface(let kind):
                 interfaceDetailBody(appState.diagnostics.detail(for: kind))
+            case .localAddresses:
+                localAddressesDetailBody
             case .linkHealth:
                 linkHealthAndSpeedTestBody
             }
@@ -531,7 +554,7 @@ struct PopoverSideFlyoutView: View {
             .padding(8.5)
             .padding(.leading, arrowEdge == .leading ? aw : 0)
             .padding(.trailing, arrowEdge == .trailing ? aw : 0)
-            .frame(width: InterfaceDetailPanelController.totalPanelWidth, alignment: .topLeading)
+            .frame(width: InterfaceDetailPanelController.totalPanelWidth(for: activeTarget), alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
 
         DSInstantTooltipHost(coordinateSpaceName: "flyoutTooltipSpace") {
@@ -541,7 +564,7 @@ struct PopoverSideFlyoutView: View {
                         paddedInnerBody
                     }
                     .frame(
-                        width: InterfaceDetailPanelController.totalPanelWidth,
+                        width: InterfaceDetailPanelController.totalPanelWidth(for: activeTarget),
                         height: max(220, coordinator.maxAllowedHeight),
                         alignment: .top
                     )
@@ -549,7 +572,7 @@ struct PopoverSideFlyoutView: View {
                     paddedInnerBody
                 }
             }
-            .frame(width: InterfaceDetailPanelController.totalPanelWidth, alignment: .top)
+            .frame(width: InterfaceDetailPanelController.totalPanelWidth(for: activeTarget), alignment: .top)
             .background {
                 ZStack {
                     DSVisualEffectView(
@@ -737,6 +760,139 @@ struct PopoverSideFlyoutView: View {
                 .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - 模式 D：外网双栈与本机全部网卡地址明细
+
+    private var localAddressesDetailBody: some View {
+        let diag = appState.diagnostics
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "network")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DS.Colors.download)
+                Text("外网双栈与本机全部地址")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("点击任意地址复制")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
+
+            Divider().opacity(0.6)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("公网出口双栈")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                flyoutIPCopyRow(
+                    badgeTitle: "直连公网 IPv4",
+                    badgeTint: DS.Colors.upload,
+                    geoText: diag.directGeoBadge?.displayText ?? "",
+                    rawIP: diag.directPublicIP,
+                    tag: "fly_direct_v4"
+                )
+
+                if !diag.directPublicIPv6.isEmpty {
+                    flyoutIPCopyRow(
+                        badgeTitle: "直连公网 IPv6",
+                        badgeTint: DS.Colors.upload,
+                        geoText: diag.directGeoBadgeV6?.displayText ?? "",
+                        rawIP: diag.directPublicIPv6,
+                        tag: "fly_direct_v6"
+                    )
+                }
+
+                flyoutIPCopyRow(
+                    badgeTitle: diag.detectedProxyModeLabel != nil ? "代理出口 IPv4 (\(diag.detectedProxyModeLabel!))" : "代理出口 IPv4",
+                    badgeTint: DS.Colors.download,
+                    geoText: diag.proxyGeoBadge?.displayText ?? "",
+                    rawIP: diag.proxyPublicIP,
+                    tag: "fly_proxy_v4"
+                )
+
+                if !diag.proxyPublicIPv6.isEmpty {
+                    flyoutIPCopyRow(
+                        badgeTitle: "代理出口 IPv6",
+                        badgeTint: DS.Colors.download,
+                        geoText: diag.proxyGeoBadgeV6?.displayText ?? "",
+                        rawIP: diag.proxyPublicIPv6,
+                        tag: "fly_proxy_v6"
+                    )
+                }
+            }
+
+            Divider().opacity(0.6)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "本机物理网卡地址（共 \(diag.localAddresses.count) 个）")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                if diag.localAddresses.isEmpty {
+                    Text("未检测到活动物理网卡地址")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(diag.localAddresses) { item in
+                        flyoutIPCopyRow(
+                            badgeTitle: "\(item.interfaceLabel) · \(item.kindBadge)",
+                            badgeTint: item.isPublic ? DS.Colors.statusNormal : (item.isIPv6 ? DS.Colors.lan : .secondary),
+                            geoText: item.flag,
+                            rawIP: item.address,
+                            tag: "fly_loc_\(item.id)"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func flyoutIPCopyRow(badgeTitle: String, badgeTint: Color, geoText: String, rawIP: String, tag: String) -> some View {
+        let masked = appState.settings.maskPublicIPs
+        let isCopied = (copiedTag == tag)
+        let canCopy = !rawIP.isEmpty && rawIP != "—" && !rawIP.contains("中") && !rawIP.contains("未开启") && !rawIP.contains("失败") && !rawIP.contains("超时")
+        let shown = isCopied ? "已复制 ✓" : Fmt.maskIP(rawIP, masked: masked)
+
+        return HStack(spacing: 6) {
+            Text(verbatim: badgeTitle)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(badgeTint)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(badgeTint.opacity(0.12), in: Capsule())
+
+            if !geoText.isEmpty {
+                Text(verbatim: geoText)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                guard canCopy else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(rawIP, forType: .string)
+                copiedTag = tag
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                    if copiedTag == tag { copiedTag = nil }
+                }
+            } label: {
+                Text(verbatim: shown)
+                    .font(.system(size: 10, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(isCopied ? DS.Colors.statusNormal : .primary)
+            }
+            .buttonStyle(.plain)
+            .dsPointingHand()
+            .disabled(!canCopy)
+        }
+        .padding(.vertical, 1)
     }
 
     // MARK: - 模式 C：网络质量诊断 + 带宽与延迟测速面板
@@ -1364,6 +1520,306 @@ struct PopoverSideFlyoutView: View {
             try? await Task.sleep(nanoseconds: 1_100_000_000)
             guard !Task.isCancelled else { return }
             copiedTag = nil
+        }
+    }
+}
+
+// MARK: - iStat 风格侧边多时段网络频谱浮层（5m / 10m / 1h / 7h / 1天）
+
+private struct PopoverRateHistoryFlyoutView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var live: LiveRateState
+    @Environment(\.dsBandwidthUnit) private var envUnit
+    @Environment(\.dsPalette) private var envPalette
+
+    @AppStorage("popoverRateFlyoutWindow") private var selectedWindowRaw: String = OverviewTrendWindow.h1.rawValue
+    @State private var historicalPoints: [OverviewTrendPoint] = []
+    @State private var isLoading: Bool = false
+    @State private var hoveredHistoricalIdx: Int? = nil
+
+    private static let supportedWindows: [OverviewTrendWindow] = OverviewTrendWindow.allCases
+
+    private var selectedWindow: OverviewTrendWindow {
+        OverviewTrendWindow(rawValue: selectedWindowRaw) ?? .h1
+    }
+
+    private func windowDisplayName(_ w: OverviewTrendWindow) -> String {
+        switch w {
+        case .m1: return "1 分钟"
+        case .m5: return "5 分钟"
+        case .m10: return "10 分钟"
+        case .h1: return "1 小时"
+        case .h7: return "7 小时"
+        case .d1: return "1 天"
+        case .d7: return "7 天"
+        case .d14: return "14 天"
+        case .d30: return "30 天"
+        }
+    }
+
+    private var scope: RateScopeMode {
+        appState.settings.rateScope
+    }
+
+    private var liveWindowPoints: [RatePoint] {
+        let cutoff = Date().addingTimeInterval(TimeInterval(-selectedWindow.liveMinutes * 60 - 15))
+        let sliced = Fmt.sliceRateHistory(live.rateHistory, since: cutoff)
+        return sliced.isEmpty ? live.rateHistory : sliced
+    }
+
+    private var livePeakRates: (up: Double, down: Double) {
+        let slots = DSCenteredMirroredRateChart.buildSlots(
+            points: liveWindowPoints,
+            windowSeconds: TimeInterval(selectedWindow.liveMinutes * 60),
+            scope: scope,
+            slotCount: 60
+        )
+        return (slots.map(\.upRate).max() ?? 0, slots.map(\.downRate).max() ?? 0)
+    }
+
+    private var historicalRateSeries: [(upRate: Double, downRate: Double, label: String)] {
+        let sec = Double(max(1, selectedWindow.bucketSeconds))
+        return historicalPoints.map { pt in
+            let uBytes: UInt64 = scope == .wanOnly
+                ? pt.bucket.wanUp
+                : max(pt.bucket.totalUp, pt.bucket.wanUp &+ pt.bucket.lanUp)
+            let dBytes: UInt64 = scope == .wanOnly
+                ? pt.bucket.wanDown
+                : max(pt.bucket.totalDown, pt.bucket.wanDown &+ pt.bucket.lanDown)
+            return (Double(uBytes) / sec, Double(dBytes) / sec, pt.label)
+        }
+    }
+
+    private var historicalTotals: (upPeakRate: Double, downPeakRate: Double, upBytes: UInt64, downBytes: UInt64) {
+        let series = historicalRateSeries
+        let maxU = series.map(\.upRate).max() ?? 0
+        let maxD = series.map(\.downRate).max() ?? 0
+        var sumU: UInt64 = 0
+        var sumD: UInt64 = 0
+        for pt in historicalPoints {
+            if scope == .wanOnly {
+                sumU &+= pt.bucket.wanUp
+                sumD &+= pt.bucket.wanDown
+            } else {
+                sumU &+= max(pt.bucket.totalUp, pt.bucket.wanUp &+ pt.bucket.lanUp)
+                sumD &+= max(pt.bucket.totalDown, pt.bucket.wanDown &+ pt.bucket.lanDown)
+            }
+        }
+        return (maxU, maxD, sumU, sumD)
+    }
+
+    var body: some View {
+        let _ = envPalette
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("网络")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(DS.Colors.download)
+
+                Spacer()
+
+                Menu {
+                    ForEach(Self.supportedWindows) { w in
+                        Button {
+                            selectedWindowRaw = w.rawValue
+                        } label: {
+                            HStack {
+                                Text(windowDisplayName(w))
+                                if w == selectedWindow {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(verbatim: windowDisplayName(selectedWindow))
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .dsPointingHand()
+            }
+
+            if selectedWindow.isLiveRateWindow {
+                DSCenteredMirroredRateChart(
+                    points: liveWindowPoints,
+                    windowSeconds: TimeInterval(selectedWindow.liveMinutes * 60),
+                    scope: scope,
+                    slotCount: 72,
+                    axisSide: .none,
+                    showBottomTimeAxis: false
+                )
+                .frame(height: 172)
+
+                let peaks = livePeakRates
+                footerRow(
+                    upLabel: Fmt.menuRate(peaks.up, unit: envUnit),
+                    downLabel: Fmt.menuRate(peaks.down, unit: envUnit),
+                    prefix: "峰值"
+                )
+            } else {
+                let series = historicalRateSeries
+                if isLoading && series.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 172)
+                } else {
+                    historicalMirroredSpectrum(series: series)
+                        .frame(height: 172)
+                }
+
+                let tot = historicalTotals
+                footerRow(
+                    upLabel: "\(Fmt.menuRate(tot.upPeakRate, unit: envUnit)) · \(Fmt.bytes(tot.upBytes))",
+                    downLabel: "\(Fmt.menuRate(tot.downPeakRate, unit: envUnit)) · \(Fmt.bytes(tot.downBytes))",
+                    prefix: ""
+                )
+            }
+        }
+        .onAppear { reloadIfNeeded() }
+        .onChange(of: selectedWindowRaw) { _, _ in reloadIfNeeded() }
+        .onChange(of: appState.dbFlushGeneration) { _, _ in reloadIfNeeded() }
+    }
+
+    private func historicalMirroredSpectrum(series: [(upRate: Double, downRate: Double, label: String)]) -> some View {
+        let peakUp = series.map(\.upRate).max() ?? 0
+        let peakDown = series.map(\.downRate).max() ?? 0
+        let scaleUp = max(1024.0, peakUp * 1.12)
+        let scaleDown = max(1024.0, peakDown * 1.12)
+
+        return GeometryReader { geo in
+            let plotH = max(28, geo.size.height)
+            let plotW = max(60, geo.size.width)
+            let plotRect = CGRect(x: 0, y: 0, width: plotW, height: plotH)
+            let midY = plotH * 0.5
+            let halfH = max(6, (plotH - 4) * 0.5)
+            let count = max(1, series.count)
+            let gap: CGFloat = max(1.0, min(2.0, plotW * 0.0045))
+            let barW = max(1.6, (plotW - gap * CGFloat(count - 1)) / CGFloat(count))
+            let corner = min(1.8, barW * 0.48)
+
+            ZStack(alignment: .topLeading) {
+                Canvas { ctx, _ in
+                    var zeroAxis = Path()
+                    zeroAxis.move(to: CGPoint(x: 0, y: midY))
+                    zeroAxis.addLine(to: CGPoint(x: plotW, y: midY))
+                    ctx.stroke(zeroAxis, with: .color(Color.primary.opacity(0.16)), lineWidth: 0.8)
+
+                    let upShading = GraphicsContext.Shading.linearGradient(
+                        Gradient(colors: [DS.Colors.uploadBright, DS.Colors.uploadDeep]),
+                        startPoint: CGPoint(x: 0, y: 0),
+                        endPoint: CGPoint(x: 0, y: midY)
+                    )
+                    let downShading = GraphicsContext.Shading.linearGradient(
+                        Gradient(colors: [DS.Colors.downloadDeep, DS.Colors.downloadBright]),
+                        startPoint: CGPoint(x: 0, y: midY),
+                        endPoint: CGPoint(x: 0, y: plotH)
+                    )
+
+                    for (idx, item) in series.enumerated() {
+                        let bx = CGFloat(idx) * (barW + gap)
+                        if item.upRate > 0.5 {
+                            let ratio = min(1.0, item.upRate / scaleUp)
+                            let h = max(1.3, CGFloat(pow(ratio, 0.78)) * halfH)
+                            let r = CGRect(x: bx, y: midY - 0.6 - h, width: barW, height: h)
+                            ctx.fill(Path(roundedRect: r, cornerRadius: corner), with: upShading)
+                        }
+                        if item.downRate > 0.5 {
+                            let ratio = min(1.0, item.downRate / scaleDown)
+                            let h = max(1.3, CGFloat(pow(ratio, 0.78)) * halfH)
+                            let r = CGRect(x: bx, y: midY + 0.6, width: barW, height: h)
+                            ctx.fill(Path(roundedRect: r, cornerRadius: corner), with: downShading)
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+
+                Rectangle()
+                    .fill(Color.clear)
+                    .frame(width: plotW, height: plotH)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let loc):
+                            guard !series.isEmpty else { return }
+                            let ratio = min(0.999, max(0.0, loc.x / max(1, plotW)))
+                            let newIdx = min(series.count - 1, max(0, Int(ratio * Double(series.count))))
+                            if hoveredHistoricalIdx != newIdx {
+                                hoveredHistoricalIdx = newIdx
+                            }
+                        case .ended:
+                            if hoveredHistoricalIdx != nil {
+                                hoveredHistoricalIdx = nil
+                            }
+                        }
+                    }
+
+                if let hi = hoveredHistoricalIdx, hi >= 0, hi < series.count, hi < historicalPoints.count {
+                    let anchorX = CGFloat(hi) * (barW + gap) + barW / 2.0
+                    let item = series[hi]
+                    let tipTitle = historicalPoints[hi].tooltipTitle
+                    DSPlotFloatingTooltip(
+                        plotRect: plotRect,
+                        anchorX: anchorX,
+                        chipWidth: DSChartTooltipChip.Style.regular.totalWidth,
+                        chipHeight: DSChartTooltipChip.Style.regular.height
+                    ) {
+                        DSChartTooltipChip(
+                            title: tipTitle,
+                            uploadText: Fmt.menuRate(item.upRate, unit: envUnit),
+                            downloadText: Fmt.menuRate(item.downRate, unit: envUnit),
+                            style: .regular
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func footerRow(upLabel: String, downLabel: String, prefix: String) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Circle().fill(DS.Colors.upload).frame(width: 6.5, height: 6.5)
+                Text(verbatim: "\(prefix.isEmpty ? "" : "\(prefix)")上传")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(verbatim: upLabel)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                Circle().fill(DS.Colors.download).frame(width: 6.5, height: 6.5)
+                Text(verbatim: "\(prefix.isEmpty ? "" : "\(prefix)")下载")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(verbatim: downLabel)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func reloadIfNeeded() {
+        let win = selectedWindow
+        guard !win.isLiveRateWindow else { return }
+        isLoading = true
+        appState.db.queryOverviewTrendSeriesAsync(
+            window: win,
+            locationFilter: appState.locationFilter
+        ) { pts in
+            historicalPoints = pts
+            isLoading = false
         }
     }
 }

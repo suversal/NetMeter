@@ -369,6 +369,10 @@ struct SettingsPageView: View {
                     .frame(width: 240)
                 }
 
+                Text(appState.settings.flowRefreshMode.summaryDescription)
+                    .font(DS.Typography.secondary)
+                    .foregroundStyle(.secondary)
+
                 HStack {
                     Text("自动解析远端 IP 的对应域名")
                         .font(DS.Typography.body)

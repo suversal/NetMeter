@@ -117,11 +117,20 @@ struct PopoverView: View {
                 }
 
                 insightSentenceStrip
+                let isRateCardHovered = (hoverCoordinator.activeAnchor == .rateCard)
                 PopoverRealtimePanelView(
                     appState: appState,
                     live: appState.live,
                     initialHoveredPoint: initialHoveredPoint
                 )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                        .strokeBorder(isRateCardHovered ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1.2)
+                )
+                .background(anchorGeometryTracker(.rateCard))
+                .onHover { hovering in
+                    hoverCoordinator.setTriggerHover(anchor: .rateCard, target: .rateHistory, hovering: hovering)
+                }
                 middleTabSwitcher
 
                 ZStack(alignment: .top) {
@@ -1926,22 +1935,23 @@ private struct PopoverNetworkAndIPCardView: View {
                             .foregroundStyle(.secondary)
 
                         let totalLocalCount = diagnostics.localAddresses.count
-                        let arrowChar = showAllIPsOverlay ? "▾" : "▸"
+                        let isLocalHovered = (hoverCoordinator.activeAnchor == .localAddresses)
                         Button {
-                            withAnimation(DS.Motion.hoverMicro) {
-                                showAllIPsOverlay.toggle()
-                            }
+                            hoverCoordinator.toggleTrigger(anchor: .localAddresses, target: .localAddresses)
                         } label: {
-                            Text(verbatim: totalLocalCount > 1 ? "共 \(totalLocalCount) 个 \(arrowChar)" : "双栈明细 \(arrowChar)")
+                            Text(verbatim: totalLocalCount > 1 ? "共 \(totalLocalCount) 个" : "双栈明细")
                                 .font(.system(size: 8.5, weight: .semibold))
                                 .foregroundStyle(DS.Colors.download)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
-                                .background(DS.Colors.download.opacity(showAllIPsOverlay ? 0.22 : 0.13), in: Capsule())
+                                .background(DS.Colors.download.opacity(isLocalHovered ? 0.24 : 0.13), in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .dsPointingHand()
-                        .dsTooltip("点击展开外网双栈与本机全部网卡地址", id: "pop_all_ips_btn")
+                        .background(anchorGeometryTracker(.localAddresses))
+                        .onHover { hovering in
+                            hoverCoordinator.setTriggerHover(anchor: .localAddresses, target: .localAddresses, hovering: hovering)
+                        }
 
                         Spacer(minLength: 3)
                         copyableIPButton(rawIP: appState.networkSummary.localIP, tag: "lan", accent: .primary)

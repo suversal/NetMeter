@@ -1019,8 +1019,73 @@ private func runCoreRegressionSuite() {
             expect(decoded.alertNewPublicWifiEnabled, "alertNewPublicWifiEnabled defaults to true")
             expect(decoded.alertNewProcessHeavyTrafficEnabled, "alertNewProcessHeavyTrafficEnabled defaults to true")
             expect(decoded.alertNetworkRecoveryEnabled, "alertNetworkRecoveryEnabled defaults to true")
+            expect(decoded.pinnedMonitorDomains.isEmpty, "pinnedMonitorDomains defaults to empty")
         } catch {
             expect(false, "AppSettingsData legacy decode failed: \(error)")
+        }
+
+        // 28. 单站点分时监控查询：支持精确域名与子域名聚合 + 关联应用拆分
+        do {
+            let siteDBURL = tmpDir.appendingPathComponent("nm_site_mon_\(ProcessInfo.processInfo.processIdentifier).sqlite")
+            defer {
+                try? FileManager.default.removeItem(at: siteDBURL)
+                try? FileManager.default.removeItem(atPath: siteDBURL.path + "-wal")
+                try? FileManager.default.removeItem(atPath: siteDBURL.path + "-shm")
+            }
+            let sdb = Database(customURL: siteDBURL)
+            let nowTs = Int(Date().timeIntervalSince1970)
+            let curHr = (nowTs / 3600) * 3600
+            let prevHr = curHr - 3600
+            var destHours: [Database.HourLocKey: [String: Database.DestinationDeltaRecord]] = [:]
+            destHours[Database.HourLocKey(hourTs: prevHr, locationId: "default")] = [
+                "play.googleapis.com|agy": Database.DestinationDeltaRecord(
+                    destKey: "play.googleapis.com", serviceName: "Google", isProxied: false,
+                    appProcess: "agy", bundleId: "", wanUp: 100_000_000, wanDown: 200_000, seenTs: prevHr + 10
+                )
+            ]
+            destHours[Database.HourLocKey(hourTs: curHr, locationId: "default")] = [
+                "play.googleapis.com|agy": Database.DestinationDeltaRecord(
+                    destKey: "play.googleapis.com", serviceName: "Google", isProxied: false,
+                    appProcess: "agy", bundleId: "", wanUp: 250_000_000, wanDown: 500_000, seenTs: curHr + 10
+                ),
+                "aicode.googleapis.com|codex": Database.DestinationDeltaRecord(
+                    destKey: "aicode.googleapis.com", serviceName: "Google", isProxied: false,
+                    appProcess: "codex", bundleId: "", wanUp: 1_000_000, wanDown: 4_000_000, seenTs: curHr + 20
+                )
+            ]
+            _ = sdb.flushBatch(
+                minutes: [:],
+                hours: [:],
+                procHours: [:],
+                destHours: destHours,
+                bootTime: 1000,
+                ifLast: [:],
+                lastLocationId: "default"
+            )
+
+            let sem = DispatchSemaphore(value: 0)
+            var gotPts: [DestinationHourlyPoint] = []
+            var gotApps: [DestinationAppSlice] = []
+            sdb.queryDestinationHourlySeriesAsync(
+                domainPattern: "play.googleapis.com",
+                from: prevHr,
+                to: curHr + 3600,
+                locationFilter: .allLocations
+            ) { pts, apps in
+                MainActor.assumeIsolated {
+                    gotPts = pts
+                    gotApps = apps
+                }
+                sem.signal()
+            }
+            // RunLoop spin so DispatchQueue.main.async completes on main thread
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline && sem.wait(timeout: .now()) != .success {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            let totalSiteUp = gotPts.reduce(UInt64(0)) { $0 &+ $1.wanUp }
+            expect(totalSiteUp == 350_000_000, "queryDestinationHourlySeriesAsync must sum exact domain hours (got \(totalSiteUp))")
+            expect(gotApps.count == 1 && gotApps.first?.process == "agy", "queryDestinationHourlySeriesAsync must list associated apps")
         }
     }
 

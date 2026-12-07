@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 /// A4 增强版去向分析页面：支持按「域名/网段 | 服务品牌 | 国家/地区」三维聚合透视，内置公网远端国旗识别与右侧关联应用检查器
@@ -33,6 +34,10 @@ struct DestinationsPageView: View {
         let memberDomains: [String]
     }
 
+    private struct SiteDetailSelection: Identifiable {
+        let id: String
+    }
+
     @State private var groupDimension: GroupDimension = .domain
     @State private var channelFilter: ChannelFilter = .all
     @State private var rows: [DestinationSummaryRow] = []
@@ -43,6 +48,7 @@ struct DestinationsPageView: View {
     @State private var showInspector: Bool
     @State private var userToggledInspector: Bool = false
     @State private var isLoading: Bool = true
+    @State private var siteDetailSelection: SiteDetailSelection? = nil
     @State private var sortOrder: [KeyPathComparator<DestinationSummaryRow>] = [
         .init(\.wanUp, order: .reverse)
     ]
@@ -313,6 +319,13 @@ struct DestinationsPageView: View {
             if appState.sharedTimeRange != .yesterday {
                 reloadDestinations(flushFirst: false)
             }
+        }
+        .sheet(item: $siteDetailSelection) { sel in
+            SiteMonitorDetailSheet(
+                appState: appState,
+                domain: sel.id,
+                rangeTimestamps: activeRangeTimestamps
+            )
         }
     }
 
@@ -677,27 +690,44 @@ struct DestinationsPageView: View {
                                 .font(.system(size: 13.5, weight: .bold, design: .monospaced))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        HStack(spacing: 6) {
-                            if let geo, !geo.displayText.isEmpty {
-                                Text(verbatim: geo.displayText)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
+                        if (geo != nil && !(geo?.displayText.isEmpty ?? true)) || !dest.serviceName.isEmpty || dest.isProxiedNode {
+                            HStack(spacing: 6) {
+                                if let geo, !geo.displayText.isEmpty {
+                                    Text(verbatim: geo.displayText)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
+                                }
+                                DSServiceBadge(name: dest.serviceName, isProxiedNode: dest.isProxiedNode)
+                                Spacer(minLength: 0)
                             }
-                            DSServiceBadge(name: dest.serviceName, isProxiedNode: dest.isProxiedNode)
-                            Spacer(minLength: 2)
+                        }
+
+                        HStack(spacing: 6) {
+                            Button {
+                                siteDetailSelection = SiteDetailSelection(id: cleanDestKey)
+                            } label: {
+                                Label("分时监控", systemImage: "chart.bar.xaxis")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .dsPointingHand()
+                            .dsTooltip("展开该站点的分小时上传/下载柱状图、夜间时段统计与实时连接快照", id: "dest_site_drilldown")
+
                             Button {
                                 appState.inspectTargetInIPAudit(cleanDestKey)
                             } label: {
                                 Label("IP深查", systemImage: "bolt.shield")
                                     .font(.system(size: 10.5, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                             .dsPointingHand()
-                            .fixedSize()
                             .dsTooltip("在 IP 体检中心深查该目标的真伪家宽、BGP 上游线路与黑名单信誉", id: "dest_deep_ip_audit")
                         }
                     }
@@ -819,6 +849,418 @@ struct DestinationsPageView: View {
             appState.collector.flushPendingAsync { queryBlock() }
         } else {
             queryBlock()
+        }
+    }
+}
+
+// MARK: - 单站点专属分时流量监控与异常钻取面板
+
+private struct SiteMonitorDetailSheet: View {
+    enum ChartMetric: String, CaseIterable, Identifiable {
+        case upload = "上传 ↑"
+        case download = "下载 ↓"
+        var id: String { rawValue }
+    }
+
+    enum ChartUnitMode: String, CaseIterable, Identifiable {
+        case rate = "平均速率"
+        case bytes = "小时总量"
+        var id: String { rawValue }
+    }
+
+    @ObservedObject var appState: AppState
+    let domain: String
+    let rangeTimestamps: (start: Int, end: Int)
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dsBandwidthUnit) private var envUnit
+
+    @State private var hourlyPoints: [DestinationHourlyPoint] = []
+    @State private var appSlices: [DestinationAppSlice] = []
+    @State private var isLoading: Bool = true
+    @State private var metric: ChartMetric = .upload
+    @State private var unitMode: ChartUnitMode = .rate
+    @State private var hoveredHourTs: Int? = nil
+
+    private var cleanDomain: String {
+        DestinationAnalyzer.cleanDisplayKey(domain).lowercased()
+    }
+
+    private var liveConnections: [ActiveConnection] {
+        appState.activeConnections.filter { conn in
+            let host = conn.remoteHostname.lowercased()
+            let addr = conn.remoteAddress.lowercased()
+            return host == cleanDomain
+                || host.hasSuffix(".\(cleanDomain)")
+                || addr == cleanDomain
+        }
+        .sorted { ($0.totalBytesOut &+ $0.totalBytesIn) > ($1.totalBytesOut &+ $1.totalBytesIn) }
+    }
+
+    private var totalUp: UInt64 {
+        hourlyPoints.reduce(UInt64(0)) { $0 &+ $1.wanUp }
+    }
+
+    private var totalDown: UInt64 {
+        hourlyPoints.reduce(UInt64(0)) { $0 &+ $1.wanDown }
+    }
+
+    private var nightIdleUp: UInt64 {
+        let cal = Calendar.autoupdatingCurrent
+        return hourlyPoints.reduce(UInt64(0)) { acc, pt in
+            let hr = cal.component(.hour, from: Date(timeIntervalSince1970: TimeInterval(pt.hourTs)))
+            return (hr >= 0 && hr < 7) ? (acc &+ pt.wanUp) : acc
+        }
+    }
+
+    private var peakHourInfo: (bytes: UInt64, rate: Double, label: String) {
+        var bestBytes: UInt64 = 0
+        var bestTs: Int = 0
+        for pt in hourlyPoints {
+            let v = metric == .upload ? pt.wanUp : pt.wanDown
+            if v > bestBytes {
+                bestBytes = v
+                bestTs = pt.hourTs
+            }
+        }
+        let lbl = bestTs > 0
+            ? Fmt.shortStartTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(bestTs)))
+            : "—"
+        return (bestBytes, Double(bestBytes) / 3600.0, lbl)
+    }
+
+    private var isHighUploadAnomaly: Bool {
+        totalUp >= 50 * 1024 * 1024 && totalUp > max(1, totalDown) * 20
+    }
+
+    private var ratioLabel: String {
+        guard totalUp > 0 else { return "0 : 1" }
+        if totalDown == 0 { return "纯上传" }
+        let ratio = Double(totalUp) / Double(totalDown)
+        return ratio >= 10 ? String(format: "%.0f : 1", ratio) : String(format: "%.1f : 1", ratio)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.Space.md) {
+                    summaryCardsRow
+                    hourlyChartCard
+                    bottomDetailSplit
+                }
+                .padding(DS.Space.lg)
+            }
+        }
+        .frame(width: 900, height: 640)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear { reloadData(flushFirst: true) }
+        .onChange(of: appState.dbFlushGeneration) { _, _ in reloadData(flushFirst: false) }
+    }
+
+    private var headerBar: some View {
+        let shownDomain = Fmt.maskIP(cleanDomain, masked: appState.settings.maskPublicIPs)
+        return HStack(spacing: DS.Space.sm) {
+            Image(systemName: "waveform.path.ecg.rectangle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(DS.Colors.upload)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(verbatim: shownDomain)
+                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                    if isHighUploadAnomaly {
+                        DSStatusBadge(level: .anomaly, customText: "高上行低回包异常 (\(ratioLabel))")
+                    }
+                }
+                Text("单站点分时上传 / 下载趋势、夜间后台时段统计与实时活跃连接快照")
+                    .font(DS.Typography.secondary)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                reloadData(flushFirst: true)
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .dsPointingHand()
+
+            Button("关闭") { dismiss() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, DS.Space.lg)
+        .padding(.vertical, DS.Space.md)
+    }
+
+    private var summaryCardsRow: some View {
+        let liveUp = liveConnections.reduce(UInt64(0)) { $0 &+ $1.totalBytesOut }
+        let liveDown = liveConnections.reduce(UInt64(0)) { $0 &+ $1.totalBytesIn }
+        let peak = peakHourInfo
+        let nightPct = totalUp > 0 ? Int((Double(nightIdleUp) / Double(totalUp) * 100.0).rounded()) : 0
+
+        return HStack(spacing: DS.Space.sm) {
+            DSCard(padding: DS.Space.md) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("区间站点累计流量")
+                        .font(DS.Typography.secondaryMedium)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Text(verbatim: "↑ \(Fmt.bytes(totalUp))")
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(DS.Colors.upload)
+                        Text(verbatim: "↓ \(Fmt.bytes(totalDown))")
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(DS.Colors.download)
+                    }
+                    Text(verbatim: "上传/下载比 \(ratioLabel) · 关联 \(appSlices.count) 个应用")
+                        .font(DS.Typography.monoCaption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            DSCard(padding: DS.Space.md) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(metric == .upload ? "峰值小时上传速率" : "峰值小时下载速率")
+                        .font(DS.Typography.secondaryMedium)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: Fmt.menuRate(peak.rate, unit: envUnit))
+                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(metric == .upload ? DS.Colors.upload : DS.Colors.download)
+                    Text(verbatim: "峰值时段 \(peak.label)（\(Fmt.bytes(peak.bytes))）· 夜间 0–7h 占 \(nightPct)%")
+                        .font(DS.Typography.monoCaption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            DSCard(padding: DS.Space.md) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("当前活跃连接快照")
+                        .font(DS.Typography.secondaryMedium)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: "\(liveConnections.count) 条活跃连接")
+                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(liveConnections.isEmpty ? Color.secondary : DS.Colors.lan)
+                    Text(verbatim: "当前连接累计 ↑ \(Fmt.bytes(liveUp)) / ↓ \(Fmt.bytes(liveDown))")
+                        .font(DS.Typography.monoCaption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var hourlyChartCard: some View {
+        let cal = Calendar.autoupdatingCurrent
+        let displayPoints = hourlyPoints.suffix(48)
+        return DSCard(padding: DS.Space.md) {
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("分小时流量与速率趋势")
+                            .font(DS.Typography.sectionTitle)
+                        Text("橙色高亮代表凌晨 00:00–07:00 无人值守时段，便于快速发现夜间后台偷跑")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    DSSegmentedControl(
+                        selection: $metric,
+                        options: ChartMetric.allCases.map { DSSegmentedOption($0, $0.rawValue) },
+                        height: 24,
+                        fontSize: 10.5,
+                        horizontalPadding: 8
+                    )
+                    DSSegmentedControl(
+                        selection: $unitMode,
+                        options: ChartUnitMode.allCases.map { DSSegmentedOption($0, $0.rawValue) },
+                        height: 24,
+                        fontSize: 10.5,
+                        horizontalPadding: 8
+                    )
+                }
+
+                if isLoading && hourlyPoints.isEmpty {
+                    ProgressView("正在加载站点分时数据…")
+                        .frame(maxWidth: .infinity, minHeight: 190)
+                } else if displayPoints.isEmpty {
+                    DSEmptyStateView(
+                        symbol: "chart.bar.xaxis",
+                        title: "暂无该站点的分小时记录",
+                        message: "当前统计时间段内尚未记录到发往该域名的公网流量。"
+                    )
+                    .frame(height: 190)
+                } else {
+                    Chart {
+                        ForEach(Array(displayPoints)) { pt in
+                            let date = Date(timeIntervalSince1970: TimeInterval(pt.hourTs))
+                            let hr = cal.component(.hour, from: date)
+                            let isNight = hr >= 0 && hr < 7
+                            let bytes = metric == .upload ? pt.wanUp : pt.wanDown
+                            let val: Double = unitMode == .rate ? (Double(bytes) / 3600.0) : Double(bytes)
+                            let barColor: Color = metric == .upload
+                                ? (isNight ? DS.Colors.upload : DS.Colors.download)
+                                : DS.Colors.download
+
+                            BarMark(
+                                x: .value("时段", Fmt.timeHMFormatter.string(from: date)),
+                                y: .value("数值", val)
+                            )
+                            .foregroundStyle(barColor.opacity(hoveredHourTs == pt.hourTs ? 1.0 : 0.85))
+                            .cornerRadius(3)
+                        }
+                    }
+                    .chartYAxis {
+                        AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                                .foregroundStyle(DS.Colors.chartGrid)
+                            AxisValueLabel {
+                                if let v = value.as(Double.self) {
+                                    Text(verbatim: unitMode == .rate ? Fmt.menuRate(v, unit: envUnit) : Fmt.bytes(UInt64(max(0, v))))
+                                        .font(DS.Typography.monoCaption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .chartXAxis {
+                        AxisMarks(values: .automatic(desiredCount: 8)) { value in
+                            AxisValueLabel {
+                                if let s = value.as(String.self) {
+                                    Text(verbatim: s)
+                                        .font(DS.Typography.monoCaption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .frame(height: 190)
+                }
+            }
+        }
+    }
+
+    private var bottomDetailSplit: some View {
+        HStack(alignment: .top, spacing: DS.Space.md) {
+            DSCard(padding: DS.Space.md) {
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    HStack {
+                        Text(verbatim: "实时活跃连接 (\(liveConnections.count))")
+                            .font(DS.Typography.sectionTitle)
+                        Spacer()
+                        Text("Process · Host:Port · ↑ / ↓")
+                            .font(DS.Typography.monoCaption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Divider()
+                    if liveConnections.isEmpty {
+                        Text("当前没有正在连向该站点的活跃 Socket 连接。")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 12)
+                    } else {
+                        ForEach(liveConnections.prefix(8)) { conn in
+                            HStack(spacing: 8) {
+                                Text(verbatim: conn.displayName)
+                                    .font(DS.Typography.secondaryMedium)
+                                    .lineLimit(1)
+                                    .frame(width: 96, alignment: .leading)
+                                Text(verbatim: "\(conn.remoteHostname.isEmpty ? conn.remoteAddress : conn.remoteHostname):\(conn.remotePort)")
+                                    .font(DS.Typography.monoCaption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Text(verbatim: "↑\(Fmt.bytes(conn.totalBytesOut))")
+                                    .font(DS.Typography.monoCaption)
+                                    .foregroundStyle(DS.Colors.upload)
+                                Text(verbatim: "↓\(Fmt.bytes(conn.totalBytesIn))")
+                                    .font(DS.Typography.monoCaption)
+                                    .foregroundStyle(DS.Colors.download)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            DSCard(padding: DS.Space.md) {
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text(verbatim: "区间关联进程 (\(appSlices.count))")
+                        .font(DS.Typography.sectionTitle)
+                    Divider()
+                    if appSlices.isEmpty {
+                        Text("暂无历史关联进程明细。")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 12)
+                    } else {
+                        let denom = max(1, totalUp &+ totalDown)
+                        ForEach(appSlices.prefix(8)) { slice in
+                            HStack(spacing: 8) {
+                                Image(nsImage: AppResolver.shared.icon(rawName: slice.process, bundleId: slice.bundleId, path: ""))
+                                    .resizable()
+                                    .frame(width: 15, height: 15)
+                                Text(verbatim: slice.displayName)
+                                    .font(DS.Typography.secondaryMedium)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(verbatim: "↑\(Fmt.bytes(slice.wanUp))")
+                                    .font(DS.Typography.monoCaption)
+                                    .foregroundStyle(DS.Colors.upload)
+                                Text(verbatim: "↓\(Fmt.bytes(slice.wanDown))")
+                                    .font(DS.Typography.monoCaption)
+                                    .foregroundStyle(DS.Colors.download)
+                                let pct = Int((Double(slice.wanUp &+ slice.wanDown) / Double(denom) * 100.0).rounded())
+                                Text(verbatim: "\(pct)%")
+                                    .font(DS.Typography.monoCaption)
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 30, alignment: .trailing)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func reloadData(flushFirst: Bool) {
+        let loc = appState.locationFilter
+        let target = cleanDomain
+        let range = rangeTimestamps
+        let runQuery: @MainActor @Sendable () -> Void = {
+            appState.db.queryDestinationHourlySeriesAsync(
+                domainPattern: target,
+                from: range.start,
+                to: range.end,
+                locationFilter: loc
+            ) { pts, apps in
+                hourlyPoints = pts
+                appSlices = apps
+                isLoading = false
+            }
+        }
+        if flushFirst {
+            appState.collector.flushPendingAsync { runQuery() }
+        } else {
+            runQuery()
         }
     }
 }

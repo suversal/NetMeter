@@ -152,6 +152,7 @@ final class AppState: ObservableObject {
     var isPopoverVisible: Bool = false {
         didSet {
             diagnostics.setPopoverVisible(isPopoverVisible)
+            collector.setUIVisible(isPopoverVisible || isDashboardVisible)
             if isPopoverVisible && !oldValue {
                 applyLatestSnapshotToPublishedUI(forceDerivedRefresh: true)
                 diagnostics.notifyLocalIPMaybeChanged(networkSummary.localIP)
@@ -162,6 +163,7 @@ final class AppState: ObservableObject {
 
     var isDashboardVisible: Bool = false {
         didSet {
+            collector.setUIVisible(isPopoverVisible || isDashboardVisible)
             if isDashboardVisible && !oldValue {
                 applyLatestSnapshotToPublishedUI(forceDerivedRefresh: true)
                 if selectedDashboardSection == .ipAudit {

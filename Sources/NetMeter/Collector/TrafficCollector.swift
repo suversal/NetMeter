@@ -115,6 +115,7 @@ final class TrafficCollector: @unchecked Sendable {
     private var lastNetworkCheckAt: Date = .distantPast
     private var lastPruneAt: Date = Date()
     private var resetGeneration: UInt64 = 0
+    private var isUIVisible: Bool = false
 
     var onSnapshot: (@Sendable (CollectorLiveSnapshot, Bool) -> Void)?
 
@@ -271,14 +272,41 @@ final class TrafficCollector: @unchecked Sendable {
         }
     }
 
+    func setUIVisible(_ visible: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.isUIVisible != visible else { return }
+            self.isUIVisible = visible
+            if !visible && self.settings.flowRefreshMode == .ultraLowPower && !self.isShuttingDown {
+                self.flowQueue.async { [weak self] in
+                    self?.flowSampler.suspendStreaming()
+                }
+            }
+            if visible && !self.isShuttingDown {
+                let idle = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
+                self.emitSnapshotLocked(
+                    totalUpRate: self.rateRing.last?.totalUpRate ?? 0,
+                    totalDownRate: self.rateRing.last?.totalDownRate ?? 0,
+                    isIdle: idle,
+                    didFlush: false
+                )
+            }
+        }
+    }
+
     func updateSettings(_ newSettings: AppSettingsData) {
         queue.async { [weak self] in
             guard let self, !self.isShuttingDown else { return }
             let intervalChanged = self.settings.interfaceSampleSeconds != newSettings.interfaceSampleSeconds
+            let becameUltraLow = newSettings.flowRefreshMode == .ultraLowPower && !self.isUIVisible
             self.settings = newSettings
             self.customRules = newSettings.parsedCustomRules
             if intervalChanged {
                 self.scheduleTimersLocked()
+            }
+            if becameUltraLow {
+                self.flowQueue.async { [weak self] in
+                    self?.flowSampler.suspendStreaming()
+                }
             }
         }
     }
@@ -426,7 +454,7 @@ final class TrafficCollector: @unchecked Sendable {
 
         let sec = max(1, min(2, settings.interfaceSampleSeconds))
         let t1 = DispatchSource.makeTimerSource(queue: queue)
-        t1.schedule(deadline: .now() + .seconds(sec), repeating: .seconds(sec), leeway: .milliseconds(100))
+        t1.schedule(deadline: .now() + .seconds(sec), repeating: .seconds(sec), leeway: .milliseconds(250))
         t1.setEventHandler { [weak self] in
             autoreleasepool {
                 self?.tickLocked()
@@ -465,17 +493,24 @@ final class TrafficCollector: @unchecked Sendable {
 
         let isIdle = IdleDetector.shared.isUserIdle(thresholdSeconds: settings.idleThresholdSeconds)
         let elapsedFlow = ifRes.now.timeIntervalSince(lastFlowSampleAt)
+        let skipBackgroundFlow = (settings.flowRefreshMode == .ultraLowPower && !isUIVisible)
         let targetFlowInterval: TimeInterval
         switch settings.flowRefreshMode {
         case .adaptive:
             let activeBytes = ifRes.deltaUp &+ ifRes.deltaDown
-            targetFlowInterval = activeBytes >= 2_048 ? 2.0 : 5.0
+            if isUIVisible {
+                targetFlowInterval = activeBytes >= 2_048 ? 2.0 : 5.0
+            } else {
+                targetFlowInterval = activeBytes >= 4_096 ? 10.0 : 20.0
+            }
         case .fast3s, .standard5s, .eco10s:
-            targetFlowInterval = settings.flowRefreshMode.baseInterval
+            targetFlowInterval = isUIVisible ? settings.flowRefreshMode.baseInterval : max(10.0, settings.flowRefreshMode.baseInterval)
+        case .ultraLowPower:
+            targetFlowInterval = 2.0
         }
 
         let hasMeaningfulTraffic = (windowIfUpBudget &+ windowIfDownBudget) >= 512 || (ifRes.deltaUp &+ ifRes.deltaDown) >= 512
-        if !isFlowSampling && hasMeaningfulTraffic && elapsedFlow >= (targetFlowInterval - 0.15) && flowSampler.prepareOrHasReadySample() {
+        if !skipBackgroundFlow && !isFlowSampling && hasMeaningfulTraffic && elapsedFlow >= (targetFlowInterval - 0.15) && flowSampler.prepareOrHasReadySample() {
             isFlowSampling = true
             let snapBudgetUp = windowIfUpBudget
             let snapBudgetDown = windowIfDownBudget
@@ -1506,7 +1541,8 @@ final class TrafficCollector: @unchecked Sendable {
             pendingTodayAttrsDirty = true
         }
 
-        if pendingTodayHoursDirty {
+        let includeFullUI = isUIVisible || didFlush
+        if pendingTodayHoursDirty && (includeFullUI || settings.alertsEnabled) {
             cachedPendingTodayByLoc.removeAll(keepingCapacity: true)
             for (k, b) in pendingHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
                 cachedPendingTodayByLoc[k.locationId, default: TrafficBucket()].add(b)
@@ -1514,7 +1550,7 @@ final class TrafficCollector: @unchecked Sendable {
             pendingTodayHoursDirty = false
         }
 
-        if pendingTodayProcsDirty {
+        if pendingTodayProcsDirty && includeFullUI {
             cachedPendingProcsByLoc.removeAll(keepingCapacity: true)
             for (k, pMap) in pendingProcHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
                 var locMap = cachedPendingProcsByLoc[k.locationId] ?? [:]
@@ -1534,7 +1570,7 @@ final class TrafficCollector: @unchecked Sendable {
             pendingTodayProcsDirty = false
         }
 
-        if pendingTodayAttrsDirty {
+        if pendingTodayAttrsDirty && includeFullUI {
             cachedPendingAttrsByLoc.removeAll(keepingCapacity: true)
             for (k, aMap) in pendingProxyAttrHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
                 var locMap = cachedPendingAttrsByLoc[k.locationId] ?? [:]
@@ -1557,6 +1593,7 @@ final class TrafficCollector: @unchecked Sendable {
             pendingTodayAttrsDirty = false
         }
 
+        let needRateRing = includeFullUI || settings.menuBarMode == .graphAndDualLine
         let lastPt = rateRing.last
         let snap = CollectorLiveSnapshot(
             timestamp: now,
@@ -1568,13 +1605,13 @@ final class TrafficCollector: @unchecked Sendable {
             wanDownRate: lastPt?.wanDownRate ?? 0,
             lanUpRate: lastPt?.lanUpRate ?? 0,
             lanDownRate: lastPt?.lanDownRate ?? 0,
-            rateHistory: rateRing,
-            pendingTodayByLoc: cachedPendingTodayByLoc,
-            pendingTodayProcsByLoc: cachedPendingProcsByLoc,
-            pendingTodayProxyAttrsByLoc: cachedPendingAttrsByLoc,
+            rateHistory: needRateRing ? rateRing : [],
+            pendingTodayByLoc: (includeFullUI || settings.alertsEnabled) ? cachedPendingTodayByLoc : [:],
+            pendingTodayProcsByLoc: includeFullUI ? cachedPendingProcsByLoc : [:],
+            pendingTodayProxyAttrsByLoc: includeFullUI ? cachedPendingAttrsByLoc : [:],
             ongoingEvent: latestOngoingEvent,
-            activeConnections: cachedConnections,
-            liveProxiedClientRates: cachedLiveProxyRates,
+            activeConnections: includeFullUI ? cachedConnections : [],
+            liveProxiedClientRates: includeFullUI ? cachedLiveProxyRates : [],
             discoveredProxyPorts: cachedDiscoveredProxyPorts,
             nettopAvailable: cachedNettopAvailable,
             networkSummary: cachedNetwork,

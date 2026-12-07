@@ -36,6 +36,12 @@ final class AlertManager {
     private var ssidBaselineLoaded: Bool = false
     private var notifiedHeavyNewProcs: Set<String> = []
     private var offlineBeganAt: Date? = nil
+    private var cachedQuotaDayStart: Int = -1
+    private var cachedQuotaDayEnd: Int = -1
+    private var cachedQuotaTodayKey: String = ""
+    private var cachedQuotaBillingDay: Int = -1
+    private var cachedQuotaCycleKey: String = ""
+    private var lastAIDriftCheckAt: Date = .distantPast
 
     private let debounceInterval: TimeInterval = 30 * 60   // 30 分钟去抖
     private let highUploadDipGraceSeconds: TimeInterval = 6.0  // 1-tick (6s) 瞬时波动容差
@@ -146,9 +152,17 @@ final class AlertManager {
 
         // 2. 日/月配额 80%、100% 通知（每自然日/每账单周期最多触发一次，SQLite meta 跨重启持久化去重）
         if cfg.alertsEnabled && cfg.quotaAlertEnabled {
-            let todayKey = Fmt.dayKeyFormatter.string(from: now)
-            let cycleRange = TimeBucket.billingCycleRange(now: now, startDay: cfg.billingStartDay)
-            let cycleKey = Fmt.dayKeyFormatter.string(from: cycleRange.start)
+            let tsSec = Int(now.timeIntervalSince1970)
+            if tsSec < cachedQuotaDayStart || tsSec >= cachedQuotaDayEnd || cachedQuotaBillingDay != cfg.billingStartDay {
+                cachedQuotaDayStart = TimeBucket.startOfDay(now)
+                cachedQuotaDayEnd = TimeBucket.endOfDay(now)
+                cachedQuotaTodayKey = Fmt.dayKeyFormatter.string(from: now)
+                cachedQuotaBillingDay = cfg.billingStartDay
+                let cycleRange = TimeBucket.billingCycleRange(now: now, startDay: cfg.billingStartDay)
+                cachedQuotaCycleKey = Fmt.dayKeyFormatter.string(from: cycleRange.start)
+            }
+            let todayKey = cachedQuotaTodayKey
+            let cycleKey = cachedQuotaCycleKey
 
             if let mUpGB = cfg.monthlyWanUploadQuotaGB, mUpGB > 0 {
                 checkQuotaThreshold(
@@ -523,6 +537,8 @@ final class AlertManager {
     }
 
     private func evaluateAIRouteDrift(appState: AppState, snap: CollectorLiveSnapshot, now: Date) {
+        guard now.timeIntervalSince(lastAIDriftCheckAt) >= 5.0 else { return }
+        lastAIDriftCheckAt = now
         let diag = appState.diagnostics
         let ip = diag.proxyPublicIP
         guard !ip.isEmpty, ip != "检测中…", ip != "查询中…",

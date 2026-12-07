@@ -1744,6 +1744,126 @@ final class Database: @unchecked Sendable {
         }
     }
 
+    /// 单站点/域名分小时公网上传与下载时序查询（支持精确域名或主域名后缀匹配）
+    func queryDestinationHourlySeriesAsync(
+        domainPattern: String,
+        from startTs: Int,
+        to endTs: Int,
+        locationFilter: LocationFilterSelection,
+        completion: @escaping @MainActor @Sendable ([DestinationHourlyPoint], [DestinationAppSlice]) -> Void
+    ) {
+        let clean = domainPattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty, endTs > startTs else {
+            DispatchQueue.main.async { completion([], []) }
+            return
+        }
+        readQueue.async { [weak self] in
+            guard let self else { return }
+            let points = self.queryDestinationHourlyRaw(domain: clean, from: startTs, to: endTs, locationFilter: locationFilter)
+            let apps = self.queryDestinationAppsRaw(domain: clean, from: startTs, to: endTs, locationFilter: locationFilter)
+            DispatchQueue.main.async { completion(points, apps) }
+        }
+    }
+
+    private func queryDestinationHourlyRaw(
+        domain: String,
+        from startTs: Int,
+        to endTs: Int,
+        locationFilter: LocationFilterSelection
+    ) -> [DestinationHourlyPoint] {
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let paramDomainIdx: Int32 = locCond.bindLoc == nil ? 3 : 4
+            let paramWildIdx: Int32 = paramDomainIdx + 1
+            let paramProxyIdx1: Int32 = paramDomainIdx + 2
+            let paramProxyIdx2: Int32 = paramDomainIdx + 3
+            let sql = """
+            SELECT hour_ts, COALESCE(SUM(wan_up),0), COALESCE(SUM(wan_down),0)
+            FROM destinations_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+              AND (LOWER(dest_key) = ?\(paramDomainIdx) OR LOWER(dest_key) LIKE ?\(paramWildIdx)
+                   OR LOWER(dest_key) = ?\(paramProxyIdx1) OR LOWER(dest_key) = ?\(paramProxyIdx2))
+            GROUP BY hour_ts
+            ORDER BY hour_ts ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            bindText(stmt, paramDomainIdx, domain)
+            bindText(stmt, paramWildIdx, "%.\(domain)")
+            bindText(stmt, paramProxyIdx1, "\(domain) (代理节点)")
+            bindText(stmt, paramProxyIdx2, "\(domain)(代理节点)")
+            var map: [Int: (up: UInt64, down: UInt64)] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let h = Int(sqlite3_column_int64(stmt, 0))
+                map[h] = (colU64(stmt, 1), colU64(stmt, 2))
+            }
+            let alignedStart = (startTs / 3600) * 3600
+            let alignedEnd = min(endTs, ((Int(Date().timeIntervalSince1970) / 3600) + 1) * 3600)
+            var out: [DestinationHourlyPoint] = []
+            var h = alignedStart
+            while h < alignedEnd {
+                let vals = map[h] ?? (0, 0)
+                out.append(DestinationHourlyPoint(hourTs: h, wanUp: vals.up, wanDown: vals.down))
+                h += 3600
+            }
+            return out
+        }
+    }
+
+    private func queryDestinationAppsRaw(
+        domain: String,
+        from startTs: Int,
+        to endTs: Int,
+        locationFilter: LocationFilterSelection
+    ) -> [DestinationAppSlice] {
+        withReadConnection([]) { db in
+            let locCond = locationSQLClause(for: locationFilter)
+            let paramDomainIdx: Int32 = locCond.bindLoc == nil ? 3 : 4
+            let paramWildIdx: Int32 = paramDomainIdx + 1
+            let paramProxyIdx1: Int32 = paramDomainIdx + 2
+            let paramProxyIdx2: Int32 = paramDomainIdx + 3
+            let sql = """
+            SELECT app_process, MAX(bundle_id), COALESCE(SUM(wan_up),0) AS u, COALESCE(SUM(wan_down),0) AS d
+            FROM destinations_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND \(locCond.clause)
+              AND (LOWER(dest_key) = ?\(paramDomainIdx) OR LOWER(dest_key) LIKE ?\(paramWildIdx)
+                   OR LOWER(dest_key) = ?\(paramProxyIdx1) OR LOWER(dest_key) = ?\(paramProxyIdx2))
+            GROUP BY app_process
+            ORDER BY (u + d) DESC
+            LIMIT 20;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(startTs))
+            sqlite3_bind_int64(stmt, 2, Int64(endTs))
+            if let loc = locCond.bindLoc { bindText(stmt, 3, loc) }
+            bindText(stmt, paramDomainIdx, domain)
+            bindText(stmt, paramWildIdx, "%.\(domain)")
+            bindText(stmt, paramProxyIdx1, "\(domain) (代理节点)")
+            bindText(stmt, paramProxyIdx2, "\(domain)(代理节点)")
+            var out: [DestinationAppSlice] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let proc = colText(stmt, 0)
+                let bid = colText(stmt, 1)
+                let up = colU64(stmt, 2)
+                let down = colU64(stmt, 3)
+                out.append(DestinationAppSlice(
+                    process: proc,
+                    displayName: AppResolver.shared.displayName(for: proc, bundleId: bid, path: ""),
+                    bundleId: bid,
+                    wanUp: up,
+                    wanDown: down
+                ))
+            }
+            return out
+        }
+    }
+
     /// A8 最近 4 周 7×24 多维流量热力图查询（同时承载公网↑/↓、空闲↑/↓、局域网↑/↓、接口总计）
     func query4WeekHeatmapAsync(
         now: Date = Date(),
@@ -2956,12 +3076,13 @@ final class Database: @unchecked Sendable {
 
             var map: [String: (svc: String, proxied: Bool, wu: UInt64, wd: UInt64, firstTs: Int, lastTs: Int, apps: [String: DestinationAppSlice])] = [:]
             while sqlite3_step(stmt) == SQLITE_ROW {
-                let destKey = colText(stmt, 0)
+                let rawDestKey = colText(stmt, 0)
+                let destKey = DestinationAnalyzer.cleanDisplayKey(rawDestKey)
                 if Self.isExcludedDestinationKey(destKey) {
                     continue
                 }
                 let svc = colText(stmt, 1)
-                let isProxied = sqlite3_column_int(stmt, 2) != 0
+                let isProxied = (sqlite3_column_int(stmt, 2) != 0) || rawDestKey.hasSuffix("(代理节点)")
                 let appProc = colText(stmt, 3)
                 let bid = colText(stmt, 4)
                 let wu = colU64(stmt, 5)

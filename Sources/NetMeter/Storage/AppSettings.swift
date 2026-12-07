@@ -130,6 +130,7 @@ enum FlowRefreshMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case fast3s = "3s"
     case standard5s = "5s"
     case eco10s = "10s"
+    case ultraLowPower = "ultra_low_power"
 
     var id: String { rawValue }
 
@@ -139,6 +140,7 @@ enum FlowRefreshMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .fast3s: return "高频（3 秒）"
         case .standard5s: return "标准（5 秒）"
         case .eco10s: return "节能（10 秒）"
+        case .ultraLowPower: return "极简省电（仅开窗分析进程）"
         }
     }
 
@@ -148,6 +150,22 @@ enum FlowRefreshMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .fast3s: return 3.0
         case .standard5s: return 5.0
         case .eco10s: return 10.0
+        case .ultraLowPower: return 2.0
+        }
+    }
+
+    var summaryDescription: String {
+        switch self {
+        case .adaptive:
+            return "智能自适应：开窗时 2–5 秒高频刷新；关窗后台自动降为 10–20 秒低功耗采样，兼顾完整应用/域名记账与省电。"
+        case .fast3s:
+            return "高频（3 秒）：开窗 3 秒、关窗后台 10 秒采样，适合精细排查短连接。"
+        case .standard5s:
+            return "标准（5 秒）：开窗 5 秒、关窗后台 10 秒采样，均衡日常使用。"
+        case .eco10s:
+            return "节能（10 秒）：前后台统一每 10 秒归因一次，显著降低 CPU 占用。"
+        case .ultraLowPower:
+            return "极简省电：弹窗与主窗口关闭期间停止后台进程级采样（接近 iStat 极低功耗），仅记录整机总流量；打开窗口后立即恢复实时进程与域名分析。"
         }
     }
 }
@@ -226,6 +244,9 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var alertNewProcessHeavyTrafficEnabled: Bool = true
     var alertNetworkRecoveryEnabled: Bool = true
 
+    // 站点专属监控关注列表（支持精确域名或主域名后缀）
+    var pinnedMonitorDomains: [String] = []
+
     // 在程序坞 (Dock) 与 Command+Tab 应用切换器中显示完整应用图标（默认开启）
     var showInDock: Bool = true
 
@@ -290,6 +311,7 @@ struct AppSettingsData: Codable, Equatable, Sendable {
         alertNewPublicWifiEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertNewPublicWifiEnabled)) ?? true
         alertNewProcessHeavyTrafficEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertNewProcessHeavyTrafficEnabled)) ?? true
         alertNetworkRecoveryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .alertNetworkRecoveryEnabled)) ?? true
+        pinnedMonitorDomains = (try? c.decodeIfPresent([String].self, forKey: .pinnedMonitorDomains)) ?? []
         showInDock = (try? c.decodeIfPresent(Bool.self, forKey: .showInDock)) ?? true
     }
 }
