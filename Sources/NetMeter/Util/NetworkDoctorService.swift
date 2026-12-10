@@ -207,7 +207,11 @@ final class NetworkDoctorService: ObservableObject {
             let primaryBSD = hw.ethernetConnected
                 ? (ethDet.bsdName.isEmpty ? fallbackPhys : ethDet.bsdName)
                 : (wifiDet.bsdName.isEmpty ? fallbackPhys : wifiDet.bsdName)
-            let primaryIP = hw.ethernetConnected ? ethDet.ipv4Address : wifiDet.ipv4Address
+            let primaryDetail = hw.ethernetConnected ? ethDet : wifiDet
+            let primaryIP = primaryDetail.ipv4Address
+            let primaryIPv6 = primaryDetail.ipv6Addresses.first(where: { $0.isPublic })?.address
+                ?? primaryDetail.ipv6Addresses.first(where: { !$0.address.lowercased().hasPrefix("fe80:") })?.address
+                ?? ((localIP.contains(":") && !localIP.lowercased().hasPrefix("fe80:")) ? localIP : "")
             let gatewayIP = hw.gatewayIP
             let hasUTun = appState.diagnostics.activeTunnels.contains(where: \.isProxyTunnel)
 
@@ -219,6 +223,7 @@ final class NetworkDoctorService: ObservableObject {
                     ethDet: ethDet,
                     primaryBSD: primaryBSD,
                     primaryIP: primaryIP,
+                    primaryIPv6: primaryIPv6,
                     gatewayIP: gatewayIP,
                     hasUTun: hasUTun,
                     proxySnap: controlProxySnap,
@@ -292,6 +297,7 @@ final class NetworkDoctorService: ObservableObject {
         ethDet: NetworkInterfaceDetail,
         primaryBSD: String,
         primaryIP: String,
+        primaryIPv6: String,
         gatewayIP: String,
         hasUTun: Bool,
         proxySnap: SystemProxySnapshot,
@@ -338,7 +344,14 @@ final class NetworkDoctorService: ObservableObject {
         }
 
         // ---------- L2: DHCP 地址与局域网 ARP 冲突 ----------
-        if primaryIP.isEmpty || primaryIP.hasPrefix("169.254.") {
+        let isIPv6Only = (primaryIP.isEmpty || primaryIP.hasPrefix("169.254.")) && !primaryIPv6.isEmpty
+        if isIPv6Only {
+            list[1].state = .warning
+            list[1].latencyText = "IPv6-Only"
+            list[1].headline = "当前仅分配到 IPv6 地址（未获 IPv4：\(primaryIPv6)）"
+            list[1].detail = "常见于手机热点切换时 DHCPv4 暂未下发（两台 iPhone 热点共用 172.20.10.1 易触发租约/ARP 冲突）或纯 IPv6 网络；若代理/TUN 仅走 IPv4 出口可能导致断网。可点击右侧尝试续租 DHCPv4，并继续核查下方 DNS 与代理隧道。"
+            list[1].quickFix = .renewDHCP(bsd: primaryBSD)
+        } else if primaryIP.isEmpty || primaryIP.hasPrefix("169.254.") {
             list[1].state = .broken
             list[1].headline = primaryIP.hasPrefix("169.254.")
                 ? "获取到无效自定址 IP (\(primaryIP)) — 路由器 DHCP 分配失败"
@@ -369,8 +382,13 @@ final class NetworkDoctorService: ObservableObject {
         var gatewayReachable = false
         if gatewayIP.isEmpty {
             list[2].state = .warning
-            list[2].headline = "未读取到局域网默认网关地址"
-            list[2].detail = "可能是纯点对点链路或静态路由配置缺失。"
+            if isIPv6Only {
+                list[2].headline = "纯 IPv6 链路（无 IPv4 默认网关），继续检测上层"
+                list[2].detail = "当前接口仅持有 IPv6 地址，已跳过 IPv4 网关 Ping 并继续检查 DNS、代理 TUN 与外网连通性。"
+            } else {
+                list[2].headline = "未读取到局域网默认网关地址"
+                list[2].detail = "可能是纯点对点链路或静态路由配置缺失。"
+            }
         } else {
             let gwPing = pingHostStats(host: gatewayIP, count: 4, interfaceBSD: primaryBSD)
             if gwPing.received == 0 {
