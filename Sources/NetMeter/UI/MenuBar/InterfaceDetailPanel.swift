@@ -234,13 +234,13 @@ final class InterfaceDetailPanelController {
     private var lastSpeedHasResult: Bool = false
     private var lastSpeedHasError: Bool = false
 
-    fileprivate static let bodyWidth: CGFloat = 264
-    fileprivate static let arrowWidth: CGFloat = 6.5
+    fileprivate static let bodyWidth: CGFloat = 268
+    fileprivate static let arrowWidth: CGFloat = 0
     static var totalPanelWidth: CGFloat { bodyWidth + arrowWidth }
 
     static func totalPanelWidth(for target: PopoverFlyoutTarget?) -> CGFloat {
         if case .rateHistory = target {
-            return 430 + arrowWidth
+            return 436 + arrowWidth
         }
         return totalPanelWidth
     }
@@ -351,17 +351,24 @@ final class InterfaceDetailPanelController {
         )
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = true
+        p.hasShadow = false
         p.level = .popUpMenu
         p.hidesOnDeactivate = false
         p.becomesKeyOnlyIfNeeded = true
         p.collectionBehavior = [.transient, .ignoresCycle, .moveToActiveSpace]
+        p.appearance = NSAppearance(named: .darkAqua)
 
         let root = AnyView(
             PopoverSideFlyoutView(appState: appState, coordinator: coordinator)
+                .environment(\.colorScheme, .dark)
+                .environment(\.liquidGlassColorScheme, .dark)
+                .environment(\.liquidGlassEnabled, true)
+                .environment(\.liquidGlassActive, true)
         )
         let hv = NSHostingView(rootView: root)
         hv.sizingOptions = [.intrinsicContentSize]
+        hv.wantsLayer = true
+        hv.layer?.backgroundColor = NSColor.clear.cgColor
         hv.frame = NSRect(x: 0, y: 0, width: w, height: 260)
         p.contentView = hv
 
@@ -431,8 +438,8 @@ final class InterfaceDetailPanelController {
 
         let targetSize = NSSize(width: totalW, height: targetH)
 
-        // 箭头尖端距主弹窗可见边缘仅留 2pt 微缝；若左右均空间局促，优先选择空余更大的一侧以防覆盖主弹窗悬停行
-        let tipGap: CGFloat = 2.0
+        // 与右侧悬浮液态玻璃模块保持一致的 6pt 呼吸微缝；若左右空间局促，优先选择空余更大的一侧以防覆盖主弹窗悬停行
+        let tipGap: CGFloat = 6.0
         let leftRoom = visiblePopRect.minX - screenFrame.minX
         let rightRoom = screenFrame.maxX - visiblePopRect.maxX
         let placeOnLeft = (leftRoom >= totalW + tipGap + 6) || (leftRoom >= rightRoom)
@@ -525,15 +532,7 @@ struct PopoverSideFlyoutView: View {
     }
 
     var body: some View {
-        let arrowEdge = coordinator.arrowEdge
-        let aw = InterfaceDetailPanelController.arrowWidth
-        let callout = FlyoutCalloutShape(
-            cornerRadius: 12,
-            arrowEdge: arrowEdge,
-            arrowMidY: coordinator.arrowMidY,
-            arrowWidth: aw,
-            arrowHeight: 13
-        )
+        let shellShape = RoundedRectangle(cornerRadius: DS.Glass.Radius.xxxxl, style: .continuous)
 
         let innerBody = Group {
             switch activeTarget {
@@ -551,9 +550,7 @@ struct PopoverSideFlyoutView: View {
         }
 
         let paddedInnerBody = innerBody
-            .padding(8.5)
-            .padding(.leading, arrowEdge == .leading ? aw : 0)
-            .padding(.trailing, arrowEdge == .trailing ? aw : 0)
+            .padding(12)
             .frame(width: InterfaceDetailPanelController.totalPanelWidth(for: activeTarget), alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
 
@@ -573,22 +570,7 @@ struct PopoverSideFlyoutView: View {
                 }
             }
             .frame(width: InterfaceDetailPanelController.totalPanelWidth(for: activeTarget), alignment: .top)
-            .background {
-                ZStack {
-                    DSVisualEffectView(
-                        material: .popover,
-                        blendingMode: .behindWindow,
-                        state: .active
-                    )
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                }
-                .clipShape(callout)
-            }
-            .overlay(
-                callout
-                    .stroke(rimBorderColor, lineWidth: 1)
-            )
+            .liquidGlassModule(in: shellShape, curve: .unifiedShell)
             .onHover { hovering in
                 coordinator.setSidePanelHover(hovering)
             }
@@ -1126,18 +1108,11 @@ struct PopoverSideFlyoutView: View {
 
     /// 轻量无阴影内嵌分组底板（与主弹窗卡片同色温、无厚重嵌套黑框）
     private func flyoutGroup<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content()
-            .padding(.horizontal, 8.5)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(DS.Colors.cardSurface(colorScheme))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.75)
-            )
+        let inner = content()
+        return LiquidGlassInsetCard(cornerRadius: DS.Glass.Radius.lg, padding: 8.5) {
+            inner
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     // MARK: - 接口分组

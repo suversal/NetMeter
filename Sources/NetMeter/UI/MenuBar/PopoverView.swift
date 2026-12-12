@@ -34,7 +34,7 @@ struct PopoverView: View {
     @State private var topCountAnchorMaxY: CGFloat = 418
     @State private var reconcileTopDirection: ReconcileTopDirection = .upload
 
-    private let networkCardFixedHeight: CGFloat = 152
+    private let networkCardFixedHeight: CGFloat = 158
 
     private struct LowerTabMetrics {
         let lowerHeight: CGFloat
@@ -101,7 +101,9 @@ struct PopoverView: View {
         let metrics = lowerMetrics
 
         DSInstantTooltipHost(coordinateSpaceName: "popoverTooltipSpace") {
-            VStack(spacing: 7) {
+            let shellShape = RoundedRectangle(cornerRadius: DS.Glass.Radius.xxxxl, style: .continuous)
+
+            VStack(spacing: 8) {
                 lightHeaderRow
 
                 if let dead = networkControl.deadProxyAlert {
@@ -117,6 +119,8 @@ struct PopoverView: View {
                 }
 
                 insightSentenceStrip
+
+                // 实时速率区直接裸浮于单壳液态玻璃之上（留足呼吸感，不叠双层玻璃）
                 let isRateCardHovered = (hoverCoordinator.activeAnchor == .rateCard)
                 PopoverRealtimePanelView(
                     appState: appState,
@@ -124,15 +128,17 @@ struct PopoverView: View {
                     initialHoveredPoint: initialHoveredPoint
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                        .strokeBorder(isRateCardHovered ? DS.Colors.download.opacity(0.75) : Color.clear, lineWidth: 1.2)
+                    RoundedRectangle(cornerRadius: DS.Glass.Radius.lg, style: .continuous)
+                        .strokeBorder(isRateCardHovered ? DS.Glass.Accent.blue.opacity(0.75) : Color.clear, lineWidth: 1.2)
                 )
                 .background(anchorGeometryTracker(.rateCard))
                 .onHover { hovering in
                     hoverCoordinator.setTriggerHover(anchor: .rateCard, target: .rateHistory, hovering: hovering)
                 }
+
                 middleTabSwitcher
 
+                // 下半区采用单层暗色哑光内嵌卡（圆角 14pt = 外壳 26pt - 内边距 12pt 严格同心）
                 ZStack(alignment: .top) {
                     if appState.settings.popoverSelectedTab == .liveNetwork {
                         liveNetworkTabContent(metrics: metrics)
@@ -150,13 +156,19 @@ struct PopoverView: View {
                     }
                 )
 
-                popoverQuickControlBar
-                footerQuickActionBar
+                LiquidGlassHairlineDivider(horizontalInset: 2)
+
+                VStack(spacing: 7) {
+                    popoverQuickControlBar
+                    footerQuickActionBar
+                }
             }
-            .padding(DS.Space.sm)
-            .frame(width: 360)
+            .padding(12)
+            .frame(width: 372)
             .fixedSize(horizontal: false, vertical: true)
-            .background(.ultraThinMaterial)
+            .liquidGlassModule(in: shellShape, curve: .unifiedShell)
+            .padding(4)
+            .background(Color.clear)
             .overlay(alignment: .topLeading) {
                 if isInsightHovered {
                     GeometryReader { geo in
@@ -293,31 +305,33 @@ struct PopoverView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: appState.networkSummary.isWiFi ? "wifi" : "cable.connector.horizontal")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(appState.networkSummary.localIP == "—" ? Color.secondary : DS.Colors.download)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(appState.networkSummary.localIP == "—" ? DS.Glass.Ink.tertiary : DS.Glass.Accent.blue)
 
                     Text(verbatim: displayTitle)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(DS.Glass.Ink.primary)
                         .lineLimit(1)
 
                     Text("·")
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(DS.Glass.Ink.tertiary)
 
                     Text(verbatim: Fmt.maskIP(appState.networkSummary.localIP, masked: masked))
                         .font(DS.Typography.monoSmall)
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.Glass.Ink.secondary)
                         .lineLimit(1)
                 }
+                .liquidGlassTextShadow()
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isHeaderActive ? DS.Colors.download.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+                    Capsule(style: .continuous)
+                        .fill(isHeaderActive ? DS.Glass.Accent.blue.opacity(0.20) : Color.clear)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(isHeaderActive ? DS.Colors.download.opacity(0.70) : Color.clear, lineWidth: 1)
+                    Capsule(style: .continuous)
+                        .strokeBorder(isHeaderActive ? DS.Glass.Accent.blue.opacity(0.65) : Color.clear, lineWidth: 0.75)
                 )
             }
             .buttonStyle(.plain)
@@ -338,51 +352,64 @@ struct PopoverView: View {
 
             Spacer(minLength: 4)
 
-            PopoverIconActionButton(
-                id: "pop_hdr_dashboard",
-                symbol: "macwindow",
-                tooltip: "打开主窗口",
-                preferredEdge: .bottom,
-                size: CGSize(width: 24, height: 24)
-            ) {
-                onDismissPopover()
-                appState.openDashboard(section: .overview)
-            }
+            HStack(spacing: 6) {
+                PopoverIconActionButton(
+                    id: "pop_hdr_dashboard",
+                    symbol: "macwindow",
+                    tooltip: "打开主窗口",
+                    preferredEdge: .bottom,
+                    size: CGSize(width: 26, height: 26)
+                ) {
+                    onDismissPopover()
+                    appState.openDashboard(section: .overview)
+                }
 
-            PopoverIconActionButton(
-                id: "pop_hdr_settings",
-                symbol: "gearshape",
-                tooltip: "打开设置",
-                preferredEdge: .bottom,
-                size: CGSize(width: 24, height: 24)
-            ) {
-                onDismissPopover()
-                appState.openDashboard(section: .settings)
+                PopoverIconActionButton(
+                    id: "pop_hdr_settings",
+                    symbol: "gearshape",
+                    tooltip: "打开设置",
+                    preferredEdge: .bottom,
+                    size: CGSize(width: 26, height: 26)
+                ) {
+                    onDismissPopover()
+                    appState.openDashboard(section: .settings)
+                }
             }
         }
-        .frame(height: 24)
+        .frame(height: 28)
     }
 
     private var degradedBanner: some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(DS.Colors.statusNotice)
+                .foregroundStyle(DS.Glass.Accent.amber)
                 .font(.system(size: 10.5))
             Text("暂无法按应用统计，当前仅显示总流量")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(DS.Glass.Ink.primary)
                 .lineLimit(1)
             Spacer()
         }
-        .padding(.horizontal, DS.Space.xs)
+        .padding(.horizontal, 10)
         .frame(height: 26)
-        .background(DS.Colors.statusNotice.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+        .background(DS.Glass.Accent.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: DS.Glass.Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.Glass.Radius.md, style: .continuous)
+                .strokeBorder(DS.Glass.Accent.amber.opacity(0.32), lineWidth: 0.5)
+        )
     }
 
-    // MARK: - 2. A1 单句结论条（悬停在侧边联动弹出同源带箭头的完整诊断详情，不遮挡主弹窗图表）
+    // MARK: - 2. A1 单句结论条（悬停在侧边联动弹出同源完整诊断详情，不遮挡主弹窗图表）
 
     private var insightSentenceStrip: some View {
         let isActive = (hoverCoordinator.activeAnchor == .insightStrip) || isInsightHovered
+        let levelAccent: Color = {
+            switch appState.dailyInsight.level {
+            case .normal: return DS.Glass.Accent.emerald
+            case .notice: return DS.Glass.Accent.amber
+            case .anomaly: return DS.Glass.Accent.coral
+            }
+        }()
 
         return Button {
             insightHoverTask?.cancel()
@@ -391,25 +418,29 @@ struct PopoverView: View {
             onDismissPopover()
             appState.openDashboard(section: .overview)
         } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                DSStatusDot(level: appState.dailyInsight.level, size: 7)
-                    .padding(.top, 2)
+            HStack(alignment: .center, spacing: 7) {
+                Circle()
+                    .fill(levelAccent)
+                    .frame(width: 7, height: 7)
+                    .shadow(color: levelAccent.opacity(0.65), radius: 3)
+
                 Text(verbatim: appState.dailyInsight.headline)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.9))
+                    .foregroundStyle(DS.Glass.Ink.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, DS.Space.xs + 2)
-            .frame(height: 42)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 36)
             .background(
-                appState.dailyInsight.level.color.opacity(colorScheme == .dark ? (isActive ? 0.19 : 0.12) : (isActive ? 0.14 : 0.08)),
-                in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                levelAccent.opacity(isActive ? 0.16 : 0.09),
+                in: RoundedRectangle(cornerRadius: DS.Glass.Radius.lg, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                    .strokeBorder(appState.dailyInsight.level.color.opacity(isActive ? 0.65 : 0.24), lineWidth: 1)
+                RoundedRectangle(cornerRadius: DS.Glass.Radius.lg, style: .continuous)
+                    .strokeBorder(levelAccent.opacity(isActive ? 0.58 : 0.24), lineWidth: 0.65)
             )
         }
         .buttonStyle(.plain)
@@ -437,10 +468,10 @@ struct PopoverView: View {
         }
     }
 
-    // MARK: - 4. 中部统一分段双标签切换器（固定等高 26pt）
+    // MARK: - 4. 中部统一分段双标签切换器
 
     private var middleTabSwitcher: some View {
-        DSSegmentedControl(
+        LiquidGlassSegmentedControl(
             selection: Binding(
                 get: { appState.settings.popoverSelectedTab },
                 set: { newTab in
@@ -456,9 +487,10 @@ struct PopoverView: View {
                     icon: tab == .liveNetwork ? "antenna.radiowaves.left.and.right" : "checkmark.shield"
                 )
             },
-            height: 26,
+            height: 28,
             fontSize: 11,
-            horizontalPadding: 28
+            horizontalPadding: 14,
+            fillWidth: true
         )
         .frame(maxWidth: .infinity)
     }
@@ -510,19 +542,19 @@ struct PopoverView: View {
             onDismissPopover: onDismissPopover
         )
 
-        return DSCard(padding: 8) {
+        return LiquidGlassInsetCard(cornerRadius: DS.Glass.Radius.lg, padding: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     Text("活跃应用")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.Glass.Ink.secondary)
 
-                    DSSegmentedControl(
+                    LiquidGlassSegmentedControl(
                         selection: $appState.settings.popoverProcessSort,
                         options: PopoverProcessSortMode.allCases.map { DSSegmentedOption($0, $0.title) },
                         height: 20,
                         fontSize: 9.5,
-                        horizontalPadding: 6
+                        horizontalPadding: 7
                     )
 
                     Spacer(minLength: 4)
@@ -535,10 +567,10 @@ struct PopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(DS.Colors.download)
+                    .foregroundStyle(DS.Glass.Accent.blue)
                     .dsPointingHand()
                 }
-                .frame(height: 18)
+                .frame(height: 20)
 
                 if metrics.tab1NeedsScroll {
                     ScrollView(.vertical, showsIndicators: true) {
@@ -643,12 +675,12 @@ struct PopoverView: View {
     private func todayBigCard(title: String, bytes: UInt64, yesterday: UInt64, quotaBadge: String?, accent: Color) -> some View {
         let delta = Fmt.deltaPercentText(today: bytes, yesterday: yesterday)
         let rightTag = quotaBadge ?? delta.text
-        return DSCard(padding: 8) {
+        return LiquidGlassInsetCard(cornerRadius: DS.Glass.Radius.lg, padding: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 3) {
                     Text(verbatim: title)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.Glass.Ink.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 2)
                     Text(verbatim: rightTag)
@@ -658,7 +690,7 @@ struct PopoverView: View {
                         .foregroundStyle(
                             quotaBadge != nil
                                 ? accent
-                                : (delta.isUp == nil ? Color.secondary : (delta.isUp == true ? DS.Colors.upload : DS.Colors.statusNormal))
+                                : (delta.isUp == nil ? DS.Glass.Ink.secondary : (delta.isUp == true ? DS.Glass.Accent.amber : DS.Glass.Accent.emerald))
                         )
                 }
                 .frame(height: 13)
@@ -694,18 +726,19 @@ struct PopoverView: View {
         let upPctSuffix = upQuotaBytes > 0 ? String(format: " (%.0f%%)", min(999, Double(cyc.wanUp) / upQuotaBytes * 100.0)) : ""
         let downPctSuffix = downQuotaBytes > 0 ? String(format: " (%.0f%%)", min(999, Double(cyc.wanDown) / downQuotaBytes * 100.0)) : ""
 
-        return DSCard(padding: 7) {
+        return LiquidGlassInsetCard(cornerRadius: DS.Glass.Radius.lg, padding: 7) {
             VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 4) {
                     Text(verbatim: "本周期（\(Fmt.shortDateFormatter.string(from: range.start))起）")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.Glass.Ink.secondary)
                         .lineLimit(1)
                         .layoutPriority(1)
                     Spacer(minLength: 2)
                     Text(verbatim: "↑\(Fmt.bytes(cyc.wanUp))\(upPctSuffix) · ↓\(Fmt.bytes(cyc.wanDown))\(downPctSuffix)")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .monospacedDigit()
+                        .foregroundStyle(DS.Glass.Ink.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.84)
                 }
@@ -713,7 +746,7 @@ struct PopoverView: View {
 
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.08))
+                        Capsule().fill(Color.white.opacity(0.10))
                         Capsule()
                             .fill(tint)
                             .frame(width: max(4, geo.size.width * min(1.0, max(0, ratio))))
@@ -796,14 +829,14 @@ struct PopoverView: View {
             Spacer(minLength: 0)
         }
 
-        return DSCard(padding: 8) {
+        return LiquidGlassInsetCard(cornerRadius: DS.Glass.Radius.lg, padding: 8) {
             VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 5) {
                     Text("今日公网排行")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.Glass.Ink.secondary)
 
-                    DSSegmentedControl(
+                    LiquidGlassSegmentedControl(
                         selection: $reconcileTopDirection,
                         options: ReconcileTopDirection.allCases.map { DSSegmentedOption($0, $0.rawValue) },
                         height: 20,
@@ -821,15 +854,15 @@ struct PopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(DS.Colors.download)
+                    .foregroundStyle(DS.Glass.Accent.blue)
                     .dsPointingHand()
                 }
-                .frame(height: 18)
+                .frame(height: 20)
 
                 if apps.isEmpty {
                     Text(isUpload ? "今日暂无公网上传应用记录" : "今日暂无公网下载应用记录")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(DS.Glass.Ink.tertiary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if metrics.tab2NeedsScroll {
                     ScrollView(.vertical, showsIndicators: true) {
@@ -968,137 +1001,132 @@ struct PopoverView: View {
         let proxyOn = networkControl.proxySnapshot.anyEnabled
         let dnsFlushed = (copiedFieldTag == "pop_dns_flushed")
 
-        return HStack(spacing: 4) {
+        return HStack(spacing: 5) {
             // 1. DNS 快切下拉胶囊
-            Menu {
-                ForEach(networkControl.allDNSPresets) { preset in
-                    Button {
-                        networkControl.applyDNSPreset(preset)
-                    } label: {
-                        Text(verbatim: "\(preset.name) (\(preset.servers.first ?? "自动"))")
+                Menu {
+                    ForEach(networkControl.allDNSPresets) { preset in
+                        Button {
+                            networkControl.applyDNSPreset(preset)
+                        } label: {
+                            Text(verbatim: "\(preset.name) (\(preset.servers.first ?? "自动"))")
+                        }
                     }
+                    Divider()
+                    Button("并发测速与管理 DNS…") {
+                        onDismissPopover()
+                        appState.openDashboard(section: .networkControl)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DS.Glass.Accent.blue)
+                        Text(verbatim: networkControl.activePresetLabel)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(DS.Glass.Ink.primary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(DS.Glass.Ink.secondary)
+                    }
+                    .liquidGlassTextShadow()
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 26)
+                    .liquidGlassControl(in: Capsule(style: .continuous), scaleOnInteract: false)
                 }
-                Divider()
-                Button("并发测速与管理 DNS…") {
-                    onDismissPopover()
-                    appState.openDashboard(section: .networkControl)
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(DS.Colors.download)
-                    Text(verbatim: networkControl.activePresetLabel)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 7.5, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 6)
+                .menuStyle(.borderlessButton)
+                .buttonStyle(.plain)
                 .frame(maxWidth: .infinity)
-                .frame(height: 24)
-                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity)
-            .frame(height: 24)
-            .dsPointingHand()
+                .frame(height: 26)
+                .dsPointingHand()
 
-            // 2. 系统代理一键开关胶囊
-            Button {
-                networkControl.setUnifiedSystemProxy(enabled: !proxyOn)
-            } label: {
-                HStack(spacing: 3) {
-                    Circle()
-                        .fill(proxyOn ? DS.Colors.statusNormal : Color.secondary.opacity(0.45))
-                        .frame(width: 5.5, height: 5.5)
-                    Text(verbatim: proxyOn ? "代理:\(networkControl.proxySnapshot.httpPort)" : "代理")
-                        .font(.system(size: 10.5, weight: proxyOn ? .semibold : .medium))
-                        .foregroundStyle(proxyOn ? DS.Colors.download : .secondary)
-                        .lineLimit(1)
+                // 2. 系统代理一键开关胶囊
+                Button {
+                    networkControl.setUnifiedSystemProxy(enabled: !proxyOn)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Circle()
+                            .fill(proxyOn ? DS.Glass.Accent.emerald : DS.Glass.Ink.tertiary)
+                            .frame(width: 5.5, height: 5.5)
+                            .shadow(color: proxyOn ? DS.Glass.Accent.emerald.opacity(0.65) : .clear, radius: 2.5)
+                        Text(verbatim: proxyOn ? "代理:\(networkControl.proxySnapshot.httpPort)" : "代理")
+                            .font(.system(size: 10.5, weight: proxyOn ? .semibold : .medium))
+                            .foregroundStyle(proxyOn ? DS.Glass.Ink.primary : DS.Glass.Ink.secondary)
+                            .lineLimit(1)
+                    }
+                    .liquidGlassTextShadow()
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .liquidGlassControl(
+                        in: Capsule(style: .continuous),
+                        tint: proxyOn ? DS.Glass.Accent.blue : .white,
+                        tintOpacity: proxyOn ? 0.24 : DS.Glass.ButtonWhiteTint.secondaryRest
+                    )
                 }
-                .padding(.horizontal, 6.5)
-                .frame(height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(proxyOn ? DS.Colors.download.opacity(colorScheme == .dark ? 0.16 : 0.11) : DS.Colors.subtleFill(colorScheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(proxyOn ? DS.Colors.download.opacity(0.35) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .dsPointingHand()
-            .dsTooltip(proxyOn ? "点击一键关闭系统代理" : "点击开启系统代理 (127.0.0.1:\(networkControl.preferredProxyPort))", id: "pop_qc_proxy")
+                .buttonStyle(.plain)
+                .fixedSize()
+                .dsPointingHand()
+                .dsTooltip(proxyOn ? "点击一键关闭系统代理" : "点击开启系统代理 (127.0.0.1:\(networkControl.preferredProxyPort))", id: "pop_qc_proxy")
 
-            // 3. 一键刷新 DNS 缓存
-            Button {
-                networkControl.flushDNSCache(deepSystemFlush: false)
-                triggerCopiedFeedback(tag: "pop_dns_flushed", durationNs: 1_400_000_000)
-            } label: {
-                HStack(spacing: 2.5) {
-                    Image(systemName: dnsFlushed ? "checkmark.circle.fill" : "sparkles")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text(dnsFlushed ? "已清" : "清 DNS")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
+                // 3. 一键刷新 DNS 缓存
+                Button {
+                    networkControl.flushDNSCache(deepSystemFlush: false)
+                    triggerCopiedFeedback(tag: "pop_dns_flushed", durationNs: 1_400_000_000)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: dnsFlushed ? "checkmark.circle.fill" : "sparkles")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(dnsFlushed ? "已清" : "清 DNS")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(dnsFlushed ? DS.Glass.Accent.emerald : DS.Glass.Ink.primary)
+                    .liquidGlassTextShadow()
+                    .padding(.horizontal, 7.5)
+                    .frame(height: 26)
+                    .liquidGlassControl(
+                        in: Capsule(style: .continuous),
+                        tint: dnsFlushed ? DS.Glass.Accent.emerald : .white,
+                        tintOpacity: dnsFlushed ? 0.20 : DS.Glass.ButtonWhiteTint.secondaryRest
+                    )
                 }
-                .foregroundStyle(dnsFlushed ? DS.Colors.statusNormal : .secondary)
-                .padding(.horizontal, 6)
-                .frame(height: 24)
-                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .dsPointingHand()
-            .dsTooltip("一键刷新本机 DNS 解析缓存", id: "pop_qc_flush")
+                .buttonStyle(.plain)
+                .fixedSize()
+                .dsPointingHand()
+                .dsTooltip("一键刷新本机 DNS 解析缓存", id: "pop_qc_flush")
 
-            // 4. IP 分流与泄露体检直达
-            Button {
-                onDismissPopover()
-                appState.openDashboard(section: .ipAudit)
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "checkmark.shield")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text("体检")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
+                // 4. IP 分流与泄露体检直达
+                Button {
+                    onDismissPopover()
+                    appState.openDashboard(section: .ipAudit)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("体检")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(DS.Glass.Ink.primary)
+                    .liquidGlassTextShadow()
+                    .padding(.horizontal, 7.5)
+                    .frame(height: 26)
+                    .liquidGlassControl(in: Capsule(style: .continuous))
                 }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .frame(height: 24)
-                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .dsPointingHand()
-            .dsTooltip("打开 IP 纯净度、分流测试、DNS 与 WebRTC 泄露体检", id: "pop_qc_ipaudit")
+                .buttonStyle(.plain)
+                .fixedSize()
+                .dsPointingHand()
+                .dsTooltip("打开 IP 纯净度、分流测试、DNS 与 WebRTC 泄露体检", id: "pop_qc_ipaudit")
 
-            // 5. 断网智能排障医生 / 工具箱直达（独立订阅 diagnostics，避免主弹窗随 Ping 重排）
-            PopoverQuickDoctorButton(
-                appState: appState,
-                diagnostics: appState.diagnostics,
-                onDismissPopover: onDismissPopover
-            )
+                // 5. 断网智能排障医生 / 工具箱直达（独立订阅 diagnostics，避免主弹窗随 Ping 重排）
+                PopoverQuickDoctorButton(
+                    appState: appState,
+                    diagnostics: appState.diagnostics,
+                    onDismissPopover: onDismissPopover
+                )
         }
-        .frame(height: 24)
+        .frame(height: 26)
     }
 
     // MARK: - 6. 常驻底部 iStat 快捷图标栏（固定高度 24pt）
@@ -1108,126 +1136,125 @@ struct PopoverView: View {
             Text(verbatim: "始于 \(Fmt.shortStartTimeFormatter.string(from: appState.sinceDate))")
                 .font(.system(size: 9.5, design: .monospaced))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DS.Glass.Ink.secondary)
+                .liquidGlassTextShadow()
                 .lineLimit(1)
 
             Spacer(minLength: 4)
 
-            PopoverIconActionButton(
-                id: "pop_ft_dashboard",
-                symbol: "macwindow",
-                tooltip: "打开主窗口"
-            ) {
-                onDismissPopover()
-                appState.openDashboard(section: .overview)
-            }
-
-            PopoverIconActionButton(
-                id: "pop_ft_report",
-                symbol: "doc.richtext",
-                tooltip: "生成 A4 流量报告"
-            ) {
-                onDismissPopover()
-                appState.openDashboard(section: .report)
-            }
-
-            PopoverFooterAIGuardButton(
-                appState: appState,
-                aiGuard: appState.aiGuard,
-                onDismissPopover: onDismissPopover
-            )
-
-            PopoverFooterRefreshButton(diagnostics: appState.diagnostics)
-
-            Menu {
-                Button {
-                    _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
-                    triggerCopiedFeedback(tag: "ft_snap", durationNs: 1_400_000_000)
-                } label: {
-                    Label("复制网络诊断快照", systemImage: "doc.on.clipboard")
-                }
-
-                Button {
-                    onDismissPopover()
-                    appState.connectionsViewMode = .listeningPorts
-                    appState.openDashboard(section: .connections)
-                } label: {
-                    Label("查看本机监听端口", systemImage: "server.rack")
-                }
-
-                Divider()
-
-                Button {
-                    onDismissPopover()
-                    NetworkDiagnosticsService.openSystemNetworkSettings()
-                } label: {
-                    Label("打开系统网络设置…", systemImage: "network")
-                }
-
-                Button {
-                    onDismissPopover()
-                    NetworkDiagnosticsService.openTerminalApp()
-                } label: {
-                    Label("打开终端 (Terminal)…", systemImage: "apple.terminal")
-                }
-            } label: {
-                Image(systemName: copiedFieldTag == "ft_snap" ? "checkmark.circle.fill" : "ellipsis.circle")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(copiedFieldTag == "ft_snap" ? DS.Colors.statusNormal : .secondary)
-                    .frame(width: 24, height: 22)
-                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .buttonStyle(.plain)
-            .fixedSize()
-            .dsPointingHand()
-            .accessibilityLabel("更多网络快捷工具")
-            .dsTooltip(copiedFieldTag == "ft_snap" ? "已复制网络诊断快照" : "更多快捷工具", id: "pop_ft_more")
-
-            Divider()
-                .frame(height: 12)
-                .opacity(0.45)
-
-            if confirmingQuitApp {
-                Button {
-                    quitConfirmResetTask?.cancel()
-                    quitConfirmResetTask = nil
-                    NSApp.terminate(nil)
-                } label: {
-                    Text("退出?")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .frame(height: 22)
-                        .background(DS.Colors.statusAnomaly, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .accessibilityLabel("再次点击确认退出 NetMeter")
-                .dsTooltip("再次点击退出 NetMeter（按 Esc 取消）", id: "pop_ft_quit_confirm")
-            } else {
+            HStack(spacing: 5) {
                 PopoverIconActionButton(
-                    id: "pop_ft_quit",
-                    symbol: "power",
-                    tooltip: "退出 NetMeter",
-                    isDestructive: true
-                ) {
-                    withAnimation(DS.Motion.hoverMicro) {
-                        confirmingQuitApp = true
+                    id: "pop_ft_dashboard",
+                        symbol: "macwindow",
+                        tooltip: "打开主窗口"
+                    ) {
+                        onDismissPopover()
+                        appState.openDashboard(section: .overview)
                     }
-                    quitConfirmResetTask?.cancel()
-                    quitConfirmResetTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 2_500_000_000)
-                        guard !Task.isCancelled else { return }
-                        withAnimation(DS.Motion.hoverMicro) {
-                            confirmingQuitApp = false
+
+                    PopoverIconActionButton(
+                        id: "pop_ft_report",
+                        symbol: "doc.richtext",
+                        tooltip: "生成 A4 流量报告"
+                    ) {
+                        onDismissPopover()
+                        appState.openDashboard(section: .report)
+                    }
+
+                    PopoverFooterAIGuardButton(
+                        appState: appState,
+                        aiGuard: appState.aiGuard,
+                        onDismissPopover: onDismissPopover
+                    )
+
+                    PopoverFooterRefreshButton(diagnostics: appState.diagnostics)
+
+                    Menu {
+                        Button {
+                            _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
+                            triggerCopiedFeedback(tag: "ft_snap", durationNs: 1_400_000_000)
+                        } label: {
+                            Label("复制网络诊断快照", systemImage: "doc.on.clipboard")
+                        }
+
+                        Button {
+                            onDismissPopover()
+                            appState.connectionsViewMode = .listeningPorts
+                            appState.openDashboard(section: .connections)
+                        } label: {
+                            Label("查看本机监听端口", systemImage: "server.rack")
+                        }
+
+                        Divider()
+
+                        Button {
+                            onDismissPopover()
+                            NetworkDiagnosticsService.openSystemNetworkSettings()
+                        } label: {
+                            Label("打开系统网络设置…", systemImage: "network")
+                        }
+
+                        Button {
+                            onDismissPopover()
+                            NetworkDiagnosticsService.openTerminalApp()
+                        } label: {
+                            Label("打开终端 (Terminal)…", systemImage: "apple.terminal")
+                        }
+                    } label: {
+                        Image(systemName: copiedFieldTag == "ft_snap" ? "checkmark.circle.fill" : "ellipsis.circle")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(copiedFieldTag == "ft_snap" ? DS.Glass.Accent.emerald : DS.Glass.Ink.primary)
+                            .frame(width: 26, height: 26)
+                            .liquidGlassControl(in: Circle(), scaleOnInteract: false)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .dsPointingHand()
+                    .accessibilityLabel("更多网络快捷工具")
+                    .dsTooltip(copiedFieldTag == "ft_snap" ? "已复制网络诊断快照" : "更多快捷工具", id: "pop_ft_more")
+
+                    if confirmingQuitApp {
+                        Button {
+                            quitConfirmResetTask?.cancel()
+                            quitConfirmResetTask = nil
+                            NSApp.terminate(nil)
+                        } label: {
+                            Text("退出?")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .frame(height: 26)
+                                .background(DS.Glass.Accent.coral, in: Capsule(style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .accessibilityLabel("再次点击确认退出 NetMeter")
+                        .dsTooltip("再次点击退出 NetMeter（按 Esc 取消）", id: "pop_ft_quit_confirm")
+                    } else {
+                        PopoverIconActionButton(
+                            id: "pop_ft_quit",
+                            symbol: "power",
+                            tooltip: "退出 NetMeter",
+                            isDestructive: true
+                        ) {
+                            withAnimation(DS.Motion.hoverMicro) {
+                                confirmingQuitApp = true
+                            }
+                            quitConfirmResetTask?.cancel()
+                            quitConfirmResetTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                                guard !Task.isCancelled else { return }
+                                withAnimation(DS.Motion.hoverMicro) {
+                                    confirmingQuitApp = false
+                                }
+                            }
                         }
                     }
-                }
             }
         }
-        .frame(height: 24)
+        .frame(height: 26)
     }
 }
 
@@ -1310,12 +1337,15 @@ private struct PopoverHotspotGuardBanner: View {
                 .dsTooltip("清零本次热点流量统计", id: "pop_hotspot_reset")
             }
         }
-        .padding(.horizontal, DS.Space.xs + 2)
+        .padding(.horizontal, 10)
         .frame(height: 26)
-        .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+        .background(
+            (hog != nil ? DS.Glass.Accent.coral : DS.Glass.Accent.amber).opacity(0.13),
+            in: RoundedRectangle(cornerRadius: DS.Glass.Radius.md, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                .strokeBorder(tint.opacity(0.34), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: DS.Glass.Radius.md, style: .continuous)
+                .strokeBorder((hog != nil ? DS.Glass.Accent.coral : DS.Glass.Accent.amber).opacity(0.32), lineWidth: 0.5)
         )
     }
 }
@@ -1372,89 +1402,94 @@ private struct PopoverRealtimePanelView: View {
         let peaks = peak60sRates
         let isMirrored = appState.settings.chartStyle == .centeredBars
 
-        DSCard(padding: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text("实时速率")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("实时速率")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DS.Glass.Ink.secondary)
+                    .liquidGlassTextShadow()
 
-                    Spacer()
+                Spacer()
 
-                    DSSegmentedControl(
-                        selection: $appState.settings.chartStyle,
-                        options: [
-                            DSSegmentedOption(.centeredBars, "频谱", icon: "chart.bar.xaxis"),
-                            DSSegmentedOption(.smoothArea, "曲线", icon: "waveform.path.ecg"),
-                        ],
-                        height: 20,
-                        fontSize: 9.5,
-                        horizontalPadding: 6
-                    )
+                LiquidGlassSegmentedControl(
+                    selection: $appState.settings.chartStyle,
+                    options: [
+                        DSSegmentedOption(.centeredBars, "频谱", icon: "chart.bar.xaxis"),
+                        DSSegmentedOption(.smoothArea, "曲线", icon: "waveform.path.ecg"),
+                    ],
+                    height: 22,
+                    fontSize: 9.5,
+                    horizontalPadding: 7
+                )
 
-                    DSSegmentedControl(
-                        selection: $appState.settings.rateScope,
-                        options: [
-                            DSSegmentedOption(.wanOnly, "公网"),
-                            DSSegmentedOption(.totalInterface, "全部"),
-                        ],
-                        height: 20,
-                        fontSize: 9.5,
-                        horizontalPadding: 7
-                    )
-                }
-                .frame(height: 20)
-
-                HStack(spacing: DS.Space.sm) {
-                    rateHeroBlock(
-                        label: "上传",
-                        arrow: "arrow.up.circle.fill",
-                        rate: displayedUpRate,
-                        gradient: DS.Colors.uploadGradient,
-                        accent: DS.Colors.upload
-                    )
-                    Divider().frame(height: 30)
-                    rateHeroBlock(
-                        label: "下载",
-                        arrow: "arrow.down.circle.fill",
-                        rate: displayedDownRate,
-                        gradient: DS.Colors.downloadChartGradient,
-                        accent: DS.Colors.download
-                    )
-                }
-
-                if isMirrored {
-                    DSCenteredMirroredRateChart(
-                        points: last60sPoints,
-                        windowSeconds: 60,
-                        scope: chartScope,
-                        slotCount: 72,
-                        axisSide: .none,
-                        showBottomTimeAxis: false,
-                        externalHoveredPoint: initialHoveredPoint
-                    )
-                    .frame(height: 62)
-                } else {
-                    smoothArea60sChart
-                        .frame(height: 62)
-                }
-
-                HStack {
-                    Text(verbatim: "峰值上传 \(Fmt.menuRate(peaks.up, unit: envUnit))")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .foregroundStyle(DS.Colors.upload.opacity(0.9))
-                    Spacer(minLength: 4)
-                    Text(verbatim: "峰值下载 \(Fmt.menuRate(peaks.down, unit: envUnit))")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .foregroundStyle(DS.Colors.download.opacity(0.9))
-                }
-                .frame(height: 13)
+                LiquidGlassSegmentedControl(
+                    selection: $appState.settings.rateScope,
+                    options: [
+                        DSSegmentedOption(.wanOnly, "公网"),
+                        DSSegmentedOption(.totalInterface, "全部"),
+                    ],
+                    height: 22,
+                    fontSize: 9.5,
+                    horizontalPadding: 7
+                )
             }
+            .frame(height: 22)
+
+            HStack(spacing: DS.Space.sm) {
+                rateHeroBlock(
+                    label: "上传",
+                    arrow: "arrow.up.circle.fill",
+                    rate: displayedUpRate,
+                    gradient: DS.Colors.uploadGradient,
+                    accent: DS.Glass.Accent.upload
+                )
+                Rectangle()
+                    .fill(DS.Glass.Border.hairlineDivider)
+                    .frame(width: 0.5, height: 30)
+                rateHeroBlock(
+                    label: "下载",
+                    arrow: "arrow.down.circle.fill",
+                    rate: displayedDownRate,
+                    gradient: DS.Colors.downloadChartGradient,
+                    accent: DS.Glass.Accent.download
+                )
+            }
+            .liquidGlassTextShadow()
+
+            if isMirrored {
+                DSCenteredMirroredRateChart(
+                    points: last60sPoints,
+                    windowSeconds: 60,
+                    scope: chartScope,
+                    slotCount: 72,
+                    axisSide: .none,
+                    showBottomTimeAxis: false,
+                    externalHoveredPoint: initialHoveredPoint
+                )
+                .frame(height: 62)
+            } else {
+                smoothArea60sChart
+                    .frame(height: 62)
+            }
+
+            HStack {
+                Text(verbatim: "峰值上传 \(Fmt.menuRate(peaks.up, unit: envUnit))")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .foregroundStyle(DS.Glass.Accent.upload.opacity(0.95))
+                Spacer(minLength: 4)
+                Text(verbatim: "峰值下载 \(Fmt.menuRate(peaks.down, unit: envUnit))")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .foregroundStyle(DS.Glass.Accent.download.opacity(0.95))
+            }
+            .liquidGlassTextShadow()
+            .frame(height: 13)
         }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
     }
 
     private var smoothArea60sChart: some View {
@@ -1752,49 +1787,34 @@ private struct PopoverIconActionButton: View {
     let symbol: String
     let tooltip: String
     var preferredEdge: DSTooltipPreferredEdge = .top
-    var size: CGSize = CGSize(width: 24, height: 22)
-    var baseTint: Color = .secondary
+    var size: CGSize = CGSize(width: 26, height: 26)
+    var baseTint: Color = DS.Glass.Ink.primary
     var isDestructive: Bool = false
     let action: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered: Bool = false
 
     var body: some View {
         let fg: Color = {
             if isHovered {
-                return isDestructive ? DS.Colors.statusAnomaly : .primary
+                return isDestructive ? DS.Glass.Accent.coral : DS.Glass.Ink.primary
             }
             return baseTint
         }()
 
-        let bg: Color = {
-            if isHovered {
-                return isDestructive
-                    ? DS.Colors.statusAnomaly.opacity(colorScheme == .dark ? 0.20 : 0.13)
-                    : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
-            }
-            return DS.Colors.subtleFill(colorScheme)
-        }()
-
-        let border: Color = {
-            if isHovered {
-                return isDestructive
-                    ? DS.Colors.statusAnomaly.opacity(0.38)
-                    : DS.Colors.cardBorder(colorScheme)
-            }
-            return .clear
-        }()
+        let tintColor: Color = (isHovered && isDestructive) ? DS.Glass.Accent.coral : .white
+        let tintOpacity: Double = (isHovered && isDestructive) ? 0.22 : DS.Glass.ButtonWhiteTint.secondaryRest
 
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(fg)
                 .frame(width: size.width, height: size.height)
-                .background(bg, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                        .strokeBorder(border, lineWidth: 1)
+                .liquidGlassControl(
+                    in: Circle(),
+                    tint: tintColor,
+                    tintOpacity: tintOpacity,
+                    isHovered: isHovered
                 )
         }
         .buttonStyle(.plain)
@@ -1842,7 +1862,7 @@ private struct PopoverNetworkAndIPCardView: View {
             return Fmt.maskIP(out, masked: true)
         }()
 
-        DSCard(padding: 8) {
+        LiquidGlassInsetCard(cornerRadius: DS.Glass.Radius.lg, padding: 8) {
             VStack(alignment: .leading, spacing: 3.5) {
                 interfaceHoverableRow(
                     kind: .wifi,
@@ -1860,19 +1880,19 @@ private struct PopoverNetworkAndIPCardView: View {
                     isConnected: hw.ethernetConnected
                 )
 
-                Divider().opacity(0.6)
+                LiquidGlassHairlineDivider(horizontalInset: 4)
 
                 VStack(spacing: 4) {
                     HStack(spacing: 4) {
                         Text("直连公网")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DS.Glass.Ink.secondary)
                         Button {
                             appState.settings.maskPublicIPs.toggle()
                         } label: {
                             Image(systemName: masked ? "eye.slash" : "eye")
                                 .font(.system(size: 9.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DS.Glass.Ink.secondary)
                         }
                         .buttonStyle(.plain)
                         .dsPointingHand()
@@ -1883,68 +1903,57 @@ private struct PopoverNetworkAndIPCardView: View {
                             Text(verbatim: badge.displayText)
                                 .font(.system(size: 8.5, weight: .medium))
                                 .lineLimit(1)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 0.5)
-                                .background(Color.primary.opacity(0.065), in: Capsule())
+                                .foregroundStyle(DS.Glass.Ink.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.white.opacity(0.08), in: Capsule())
                         }
 
                         if !diagnostics.directPublicIPv6.isEmpty {
-                            Text("+v6")
-                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(DS.Colors.upload)
-                                .padding(.horizontal, 3.5)
-                                .padding(.vertical, 0.5)
-                                .background(DS.Colors.upload.opacity(0.13), in: Capsule())
+                            LiquidGlassMicroBadge(text: "+v6", tint: DS.Glass.Accent.amber, fontSize: 8)
                         }
 
                         Spacer(minLength: 3)
-                        copyableIPButton(rawIP: diagnostics.directPublicIP, tag: "direct", accent: DS.Colors.upload)
+                        copyableIPButton(rawIP: diagnostics.directPublicIP, tag: "direct", accent: DS.Glass.Accent.amber)
                     }
-                    .frame(height: 15)
+                    .frame(height: 16)
 
                     HStack(spacing: 4) {
                         Text("代理出口")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DS.Glass.Ink.secondary)
                         if let modeTag = diagnostics.detectedProxyModeLabel {
-                            Text(verbatim: modeTag)
-                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(DS.Colors.download)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 0.5)
-                                .background(DS.Colors.download.opacity(0.13), in: Capsule())
+                            LiquidGlassMicroBadge(text: modeTag, tint: DS.Glass.Accent.blue, fontSize: 8)
                         }
                         if let badge = diagnostics.proxyGeoBadge, !badge.displayText.isEmpty {
                             Text(verbatim: badge.displayText)
                                 .font(.system(size: 8.5, weight: .medium))
                                 .lineLimit(1)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 0.5)
-                                .background(Color.primary.opacity(0.065), in: Capsule())
+                                .foregroundStyle(DS.Glass.Ink.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.white.opacity(0.08), in: Capsule())
                         }
                         Spacer(minLength: 3)
-                        copyableIPButton(rawIP: diagnostics.proxyPublicIP, tag: "proxy", accent: DS.Colors.download)
+                        copyableIPButton(rawIP: diagnostics.proxyPublicIP, tag: "proxy", accent: DS.Glass.Accent.blue)
                     }
-                    .frame(height: 15)
+                    .frame(height: 16)
 
                     HStack(spacing: 4) {
                         Text("本机地址")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DS.Glass.Ink.secondary)
 
                         let totalLocalCount = diagnostics.localAddresses.count
                         let isLocalHovered = (hoverCoordinator.activeAnchor == .localAddresses)
                         Button {
                             hoverCoordinator.toggleTrigger(anchor: .localAddresses, target: .localAddresses)
                         } label: {
-                            Text(verbatim: totalLocalCount > 1 ? "共 \(totalLocalCount) 个" : "双栈明细")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundStyle(DS.Colors.download)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(DS.Colors.download.opacity(isLocalHovered ? 0.24 : 0.13), in: Capsule())
+                            LiquidGlassMicroBadge(
+                                text: totalLocalCount > 1 ? "共 \(totalLocalCount) 个 ▸" : "双栈明细",
+                                tint: isLocalHovered ? DS.Glass.Accent.cyan : DS.Glass.Accent.blue,
+                                fontSize: 8.5
+                            )
                         }
                         .buttonStyle(.plain)
                         .dsPointingHand()
@@ -1954,12 +1963,12 @@ private struct PopoverNetworkAndIPCardView: View {
                         }
 
                         Spacer(minLength: 3)
-                        copyableIPButton(rawIP: appState.networkSummary.localIP, tag: "lan", accent: .primary)
+                        copyableIPButton(rawIP: appState.networkSummary.localIP, tag: "lan", accent: DS.Glass.Ink.primary)
                     }
-                    .frame(height: 15)
+                    .frame(height: 16)
                 }
 
-                Divider().opacity(0.6)
+                LiquidGlassHairlineDivider(horizontalInset: 4)
 
                 let isPingHovered = (hoverCoordinator.activeAnchor == .pingRow)
                 let pingTargetShown = Fmt.maskIP(diagnostics.activePingDisplayTarget, masked: masked)
@@ -2405,23 +2414,21 @@ private struct PopoverQuickDoctorButton: View {
             appState.requestedToolboxTab = .doctor
             appState.openDashboard(section: .toolbox)
         } label: {
-            HStack(spacing: 2.5) {
+            HStack(spacing: 3) {
                 Image(systemName: hasNetTrouble ? "stethoscope" : "wrench.and.screwdriver")
                     .font(.system(size: 9.5, weight: .semibold))
                 Text(hasNetTrouble ? "排障" : "工具")
                     .font(.system(size: 10.5, weight: hasNetTrouble ? .semibold : .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(hasNetTrouble ? DS.Colors.statusAnomaly : .secondary)
-            .padding(.horizontal, 5.5)
-            .frame(height: 24)
-            .background(
-                (hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.14) : DS.Colors.subtleFill(colorScheme)),
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(hasNetTrouble ? DS.Colors.statusAnomaly.opacity(0.42) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+            .foregroundStyle(hasNetTrouble ? DS.Glass.Accent.coral : DS.Glass.Ink.primary)
+            .liquidGlassTextShadow()
+            .padding(.horizontal, 7.5)
+            .frame(height: 26)
+            .liquidGlassControl(
+                in: Capsule(style: .continuous),
+                tint: hasNetTrouble ? DS.Glass.Accent.coral : .white,
+                tintOpacity: hasNetTrouble ? 0.24 : DS.Glass.ButtonWhiteTint.secondaryRest
             )
         }
         .buttonStyle(.plain)
@@ -2439,7 +2446,7 @@ private struct PopoverFooterRefreshButton: View {
             id: "pop_ft_refresh",
             symbol: "arrow.clockwise",
             tooltip: "刷新公网出口与硬件状态",
-            baseTint: diagnostics.isRefreshingIPs ? DS.Colors.download : .secondary
+            baseTint: diagnostics.isRefreshingIPs ? DS.Glass.Accent.blue : DS.Glass.Ink.primary
         ) {
             diagnostics.refreshNetworkAndIPs(force: true)
         }
@@ -2455,8 +2462,8 @@ private struct PopoverFooterAIGuardButton: View {
     var body: some View {
         let hasDanger = aiGuard.activeDangerBanner != nil
         let tint: Color = hasDanger
-            ? DS.Colors.statusAnomaly
-            : (aiGuard.isShieldEnabled ? DS.Colors.statusNormal : .secondary)
+            ? DS.Glass.Accent.coral
+            : (aiGuard.isShieldEnabled ? DS.Glass.Accent.emerald : DS.Glass.Ink.primary)
 
         PopoverIconActionButton(
             id: "pop_ft_aiguard",

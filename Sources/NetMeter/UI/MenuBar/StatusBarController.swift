@@ -1,11 +1,30 @@
 import AppKit
 import SwiftUI
 
+/// 透明无边框悬浮面板（遵循 Duoasa/Liquid-Glass-Design-Spec §6.1）：
+/// - `isOpaque = false` + `backgroundColor = .clear` + `hasShadow = false`，不铺系统磨砂底，让每个独立 `.clear` 液态玻璃模块直接折射桌面壁纸
+/// - 覆盖 `canBecomeKey` / `canBecomeMain` 返回 `true`（不使用 `.nonactivatingPanel`），支持点击聚焦与 Esc 快捷键收起
+private final class LiquidGlassMenuPanel: NSPanel {
+    var onCancelRequested: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancelRequested?()
+    }
+}
+
 @MainActor
-final class StatusBarController: NSObject, NSPopoverDelegate {
+final class StatusBarController: NSObject {
     private let appState: AppState
     private let statusItem: NSStatusItem
-    private let popover: NSPopover
+    private var menuPanel: LiquidGlassMenuPanel?
+    private var hostingController: NSHostingController<AnyView>?
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
+    private var appResignObserver: NSObjectProtocol?
+    private var isPanelShown: Bool = false
     private let hoverCoordinator = InterfaceHoverCoordinator()
     private lazy var detailPanelController = InterfaceDetailPanelController(
         appState: appState,
@@ -31,10 +50,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     init(appState: AppState) {
         self.appState = appState
         self.statusItem = NSStatusBar.system.statusItem(withLength: 58)
-        self.popover = NSPopover()
         super.init()
 
-        configurePopover()
         configureStatusButton()
 
         // 严防 KVO 死循环：macOS 状态栏设置 button.image 会触发 _viewDidChangeAppearance 重新派发 effectiveAppearance；
@@ -50,7 +67,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
         hoverCoordinator.onFlyoutStateChanged = { [weak self] in
             guard let self else { return }
-            self.detailPanelController.syncWithCoordinator(popoverViewController: self.popover.contentViewController)
+            self.detailPanelController.syncWithCoordinator(popoverViewController: self.hostingController)
         }
         hoverCoordinator.onDismissPopoverRequested = { [weak self] in
             self?.closePopover()
@@ -65,34 +82,167 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         refreshStatusBarAppearance()
     }
 
-    private func configurePopover() {
-        popover.behavior = .transient
-        popover.animates = !DS.Motion.shouldReduceMotion
-        popover.delegate = self
+    deinit {
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m) }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m) }
+        if let obs = appResignObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
-    private func ensurePopoverContentLoaded() {
-        guard popover.contentViewController == nil else { return }
-        let rootView = PopoverView(
-            appState: appState,
-            hoverCoordinator: hoverCoordinator,
-            onDismissPopover: { [weak self] in self?.closePopover() }
+    private func ensurePanelLoaded() -> LiquidGlassMenuPanel {
+        if let existing = menuPanel {
+            return existing
+        }
+
+        let rootView = AnyView(
+            PopoverView(
+                appState: appState,
+                hoverCoordinator: hoverCoordinator,
+                onDismissPopover: { [weak self] in self?.closePopover() }
+            )
+            .environment(\.colorScheme, .dark)
+            .environment(\.liquidGlassColorScheme, .dark)
+            .environment(\.liquidGlassEnabled, true)
+            .environment(\.liquidGlassActive, true)
         )
         let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let panel = LiquidGlassMenuPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 376, height: 640),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .popUpMenu
+        panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.collectionBehavior = [.transient, .ignoresCycle, .moveToActiveSpace]
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.contentViewController = hosting
+        panel.onCancelRequested = { [weak self] in
+            self?.closePopover()
+        }
+
+        self.hostingController = hosting
+        self.menuPanel = panel
+        return panel
+    }
+
+    private func positionPanel(_ panel: NSPanel, anchorTop: Bool) {
+        guard let hosting = hostingController else { return }
+        hosting.view.invalidateIntrinsicContentSize()
+        hosting.view.layoutSubtreeIfNeeded()
+        let fit = hosting.view.fittingSize
+        let targetW = max(360, ceil(fit.width))
+        let targetH = max(240, ceil(fit.height))
+
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let clampedH = min(targetH, max(240, visible.height - 16))
+
+        let targetOriginX: CGFloat
+        let targetTopY: CGFloat
+
+        if anchorTop, panel.isVisible {
+            targetTopY = panel.frame.maxY
+            targetOriginX = panel.frame.minX
+        } else if let button = statusItem.button, let buttonWindow = button.window {
+            let rectInWin = button.convert(button.bounds, to: nil)
+            let buttonScreenRect = buttonWindow.convertToScreen(rectInWin)
+            targetTopY = min(visible.maxY - 4, buttonScreenRect.minY - 6)
+            targetOriginX = round(buttonScreenRect.midX - targetW / 2.0)
+        } else {
+            targetTopY = visible.maxY - 6
+            targetOriginX = round(visible.maxX - targetW - 12)
+        }
+
+        let clampedX = min(max(visible.minX + 8, targetOriginX), visible.maxX - targetW - 8)
+        let clampedY = max(visible.minY + 8, targetTopY - clampedH)
+        let frame = NSRect(x: clampedX, y: clampedY, width: targetW, height: clampedH)
+        panel.setFrame(frame, display: true)
+    }
+
+    private func installDismissMonitors() {
+        removeDismissMonitors()
+
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isPanelShown else { return }
+                let loc = NSEvent.mouseLocation
+                if self.isPointInsidePanelOrFlyout(loc) || self.isPointInsideStatusButton(loc) {
+                    return
+                }
+                self.closePopover()
+            }
+        }
+
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.isPanelShown else { return event }
+            let loc = NSEvent.mouseLocation
+            if self.isPointInsidePanelOrFlyout(loc) || self.isPointInsideStatusButton(loc) {
+                return event
+            }
+            // 允许弹窗内部 SwiftUI Menu 弹出菜单正常点击
+            if let win = event.window, win.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
+                return event
+            }
+            self.closePopover()
+            return event
+        }
+
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isPanelShown else { return }
+                self.closePopover()
+            }
+        }
+    }
+
+    private func removeDismissMonitors() {
+        if let m = globalClickMonitor {
+            NSEvent.removeMonitor(m)
+            globalClickMonitor = nil
+        }
+        if let m = localClickMonitor {
+            NSEvent.removeMonitor(m)
+            localClickMonitor = nil
+        }
+        if let obs = appResignObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appResignObserver = nil
+        }
+    }
+
+    private func isPointInsidePanelOrFlyout(_ screenPoint: NSPoint) -> Bool {
+        if let frame = menuPanel?.frame, frame.contains(screenPoint) {
+            return true
+        }
+        if let flyout = detailPanelController.currentPanelFrame, flyout.contains(screenPoint) {
+            return true
+        }
+        return false
+    }
+
+    private func isPointInsideStatusButton(_ screenPoint: NSPoint) -> Bool {
+        guard let button = statusItem.button, let win = button.window else { return false }
+        let rectInWin = button.convert(button.bounds, to: nil)
+        return win.convertToScreen(rectInWin).contains(screenPoint)
     }
 
     private func refreshOpenPopoverSize() {
-        guard popover.isShown, let vc = popover.contentViewController else { return }
+        guard isPanelShown, menuPanel != nil else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.popover.isShown else { return }
-            vc.view.invalidateIntrinsicContentSize()
-            vc.view.layoutSubtreeIfNeeded()
-            let fit = vc.view.fittingSize
-            if fit.width > 0 && fit.height > 0 {
-                self.popover.contentSize = fit
-            }
+            guard let self, self.isPanelShown, let panel = self.menuPanel else { return }
+            self.positionPanel(panel, anchorTop: true)
             self.detailPanelController.repositionIfVisible()
         }
     }
@@ -202,7 +352,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func togglePopover() {
-        if popover.isShown {
+        if isPanelShown {
             closePopover()
         } else {
             showPopover()
@@ -210,27 +360,45 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func showPopover() {
-        guard let button = statusItem.button else { return }
-        ensurePopoverContentLoaded()
-        popover.animates = !DS.Motion.shouldReduceMotion
+        let panel = ensurePanelLoaded()
         appState.isPopoverVisible = true
         appState.applyLatestSnapshotToPublishedUI()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        isPanelShown = true
+        statusItem.button?.highlight(true)
+
+        positionPanel(panel, anchorTop: false)
+        installDismissMonitors()
+
+        if DS.Motion.shouldReduceMotion {
+            panel.alphaValue = 1
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            panel.alphaValue = 0
+            panel.makeKeyAndOrderFront(nil)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isPanelShown, let panel = self.menuPanel else { return }
+            self.positionPanel(panel, anchorTop: false)
+        }
     }
 
     func closePopover() {
         hoverCoordinator.dismissImmediately()
         detailPanelController.hide()
-        if popover.isShown {
-            popover.performClose(nil)
-        }
-        appState.isPopoverVisible = false
-    }
+        removeDismissMonitors()
+        statusItem.button?.highlight(false)
 
-    func popoverDidClose(_ notification: Notification) {
-        hoverCoordinator.dismissImmediately()
-        detailPanelController.hide()
+        if let panel = menuPanel, panel.isVisible {
+            panel.orderOut(nil)
+        }
+        isPanelShown = false
         appState.isPopoverVisible = false
     }
 
