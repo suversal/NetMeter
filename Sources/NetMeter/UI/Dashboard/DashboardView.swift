@@ -75,20 +75,33 @@ struct DashboardView: View {
                 sidebarPane
                     .frame(width: 196)
                     .background(
-                        DSVisualEffectView(
-                            material: .sidebar,
-                            blendingMode: .behindWindow
-                        )
+                        ZStack {
+                            DSVisualEffectView(
+                                material: .sidebar,
+                                blendingMode: .behindWindow
+                            )
+                            if colorScheme == .dark {
+                                Color(red: 0.08, green: 0.105, blue: 0.16, opacity: 0.34)
+                                LiquidGlassAuroraBackdrop(intensity: 0.45)
+                            }
+                        }
                         .ignoresSafeArea()
                     )
 
-                Divider()
+                Rectangle()
+                    .fill(colorScheme == .dark ? DS.Glass.Border.hairlineDivider : Color.primary.opacity(0.08))
+                    .frame(width: 0.5)
+                    .ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     unifiedToolbar
-                    Divider()
+                    if colorScheme == .dark {
+                        LiquidGlassHairlineDivider(horizontalInset: 0)
+                    } else {
+                        Divider()
+                    }
 
-                    Group {
+                    ZStack {
                         switch appState.selectedDashboardSection {
                         case .overview:
                             OverviewPageView(appState: appState)
@@ -116,10 +129,26 @@ struct DashboardView: View {
                             SettingsPageView(appState: appState)
                         }
                     }
+                    .id(appState.selectedDashboardSection)
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 6)),
+                        removal: .opacity
+                    ))
+                    .animation(DS.Motion.stageTransition, value: appState.selectedDashboardSection)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+                .background(
+                    ZStack {
+                        if colorScheme == .dark {
+                            Color(red: 0.082, green: 0.102, blue: 0.150)
+                            LiquidGlassAuroraBackdrop(intensity: 0.95)
+                        } else {
+                            Color(nsColor: .windowBackgroundColor)
+                        }
+                    }
+                    .ignoresSafeArea()
+                )
                 .overlay(alignment: .bottom) {
                     if let toast = appState.dashboardToastMessage {
                         dashboardToastHUD(toast)
@@ -298,7 +327,9 @@ struct DashboardView: View {
                 isSelected: appState.selectedDashboardSection == .connections,
                 selectionNamespace: sidebarSelectionNS
             ) {
-                appState.selectedDashboardSection = .connections
+                withAnimation(DS.Motion.stageTransition) {
+                    appState.selectedDashboardSection = .connections
+                }
             }
         } else {
             SidebarRowButton(
@@ -310,7 +341,9 @@ struct DashboardView: View {
                     || (section == .aiGuard && appState.aiGuard.badgeAlertCount > 0),
                 selectionNamespace: sidebarSelectionNS
             ) {
-                appState.selectedDashboardSection = section
+                withAnimation(DS.Motion.stageTransition) {
+                    appState.selectedDashboardSection = section
+                }
             }
         }
     }
@@ -337,69 +370,54 @@ struct DashboardView: View {
 
             // 1. A7 网络环境切换器（自动隐藏内部补算桶并合并同名拆分网络）
             if supportsLocationFilter {
-                Menu {
-                    Button {
-                        appState.locationFilter = .ispCountedOnly
-                    } label: {
-                        if appState.locationFilter == .ispCountedOnly {
-                            Label("仅固定宽带（排除热点）", systemImage: "checkmark")
-                        } else {
-                            Text("仅固定宽带（排除热点）")
+                let locItems: [DSAuroraMenuItem] = {
+                    var list: [DSAuroraMenuItem] = [
+                        DSAuroraMenuItem(id: "isp", title: "仅固定宽带（排除热点）", icon: "wifi", isSelected: appState.locationFilter == .ispCountedOnly) {
+                            appState.locationFilter = .ispCountedOnly
+                        },
+                        DSAuroraMenuItem(id: "hotspot", title: "仅手机热点", icon: "personalhotspot", isSelected: appState.locationFilter == .hotspotOnly) {
+                            appState.locationFilter = .hotspotOnly
+                        },
+                        DSAuroraMenuItem(id: "all", title: "全部网络合计", icon: "globe", isSelected: appState.locationFilter == .allLocations) {
+                            appState.locationFilter = .allLocations
                         }
-                    }
-
-                    Button {
-                        appState.locationFilter = .hotspotOnly
-                    } label: {
-                        if appState.locationFilter == .hotspotOnly {
-                            Label("仅手机热点", systemImage: "checkmark")
-                        } else {
-                            Text("仅手机热点")
-                        }
-                    }
-
-                    Button {
-                        appState.locationFilter = .allLocations
-                    } label: {
-                        if appState.locationFilter == .allLocations {
-                            Label("全部网络合计", systemImage: "checkmark")
-                        } else {
-                            Text("全部网络合计")
-                        }
-                    }
-
-                    if !appState.visibleLocations.isEmpty {
-                        Divider()
-                        ForEach(appState.visibleLocations) { loc in
-                            let suffix = loc.includeInISP ? "（宽带）" : "（热点）"
-                            let isSelectedSingle: Bool = {
-                                if case .single(let selId) = appState.locationFilter {
-                                    let selCanonical = appState.knownLocations.first(where: { $0.locationId == selId })?.canonicalDisplayName
-                                    return selId == loc.locationId || selCanonical == loc.canonicalDisplayName
-                                }
-                                return false
-                            }()
-                            Button {
+                    ]
+                    for (idx, loc) in appState.visibleLocations.enumerated() {
+                        let suffix = loc.includeInISP ? "（宽带）" : "（热点）"
+                        let isSelectedSingle: Bool = {
+                            if case .single(let selId) = appState.locationFilter {
+                                let selCanonical = appState.knownLocations.first(where: { $0.locationId == selId })?.canonicalDisplayName
+                                return selId == loc.locationId || selCanonical == loc.canonicalDisplayName
+                            }
+                            return false
+                        }()
+                        list.append(
+                            DSAuroraMenuItem(
+                                id: "loc_\(loc.locationId)",
+                                title: "\(loc.canonicalDisplayName)\(suffix)",
+                                icon: loc.includeInISP ? "network" : "iphone.radiowaves.left.and.right",
+                                isSelected: isSelectedSingle,
+                                isDividerBefore: idx == 0
+                            ) {
                                 appState.locationFilter = .single(loc.locationId)
-                            } label: {
-                                if isSelectedSingle {
-                                    Label("\(loc.canonicalDisplayName)\(suffix)", systemImage: "checkmark")
-                                } else {
-                                    Text(verbatim: "\(loc.canonicalDisplayName)\(suffix)")
-                                }
+                            }
+                        )
+                    }
+                    list.append(
+                        DSAuroraMenuItem(id: "manage_loc", title: "管理网络环境…", icon: "gearshape", isDividerBefore: true) {
+                            withAnimation(DS.Motion.stageTransition) {
+                                appState.selectedDashboardSection = .settings
                             }
                         }
-                    }
+                    )
+                    return list
+                }()
 
-                    Divider()
-                    Button("管理网络环境…") {
-                        appState.selectedDashboardSection = .settings
-                    }
-                } label: {
+                DSAuroraDropdownMenu(items: locItems, width: 220, alignTrailing: true) { isOpen in
                     HStack(spacing: 4.5) {
                         Image(systemName: "location.fill")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(DS.Colors.download)
+                            .foregroundStyle(DS.Glass.Accent.blue)
                         Text(verbatim: currentLocationFilterLabel)
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
@@ -407,58 +425,53 @@ struct DashboardView: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isOpen ? 180 : 0))
                     }
                     .padding(.horizontal, 9)
                     .frame(height: 28)
-                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    .background(
+                        isOpen ? DS.Glass.Accent.blue.opacity(0.18) : DS.Colors.subtleFill(colorScheme),
+                        in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                            .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                            .strokeBorder(isOpen ? DS.Glass.Accent.blue.opacity(0.45) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
                     )
                 }
-                .menuStyle(.borderlessButton)
-                .buttonStyle(.plain)
-                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
             }
 
             // 2. 时间范围选择器（应用/去向/事件/报告联动）
             if supportsTimeRangePicker {
-                Menu {
-                    ForEach(AppTimeRange.allCases) { r in
-                        Button {
-                            appState.sharedTimeRange = r
-                        } label: {
-                            if appState.sharedTimeRange == r {
-                                Label(r.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(verbatim: r.rawValue)
-                            }
-                        }
+                let rangeItems: [DSAuroraMenuItem] = AppTimeRange.allCases.map { r in
+                    DSAuroraMenuItem(id: r.rawValue, title: r.rawValue, icon: "calendar", isSelected: appState.sharedTimeRange == r) {
+                        appState.sharedTimeRange = r
                     }
-                } label: {
+                }
+                DSAuroraDropdownMenu(items: rangeItems, width: 156, alignTrailing: true) { isOpen in
                     HStack(spacing: 4.5) {
                         Image(systemName: "calendar")
                             .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isOpen ? DS.Glass.Accent.blue : .secondary)
                         Text(verbatim: appState.sharedTimeRange.rawValue)
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isOpen ? 180 : 0))
                     }
                     .padding(.horizontal, 9)
                     .frame(height: 28)
-                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    .background(
+                        isOpen ? DS.Glass.Accent.blue.opacity(0.18) : DS.Colors.subtleFill(colorScheme),
+                        in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                            .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                            .strokeBorder(isOpen ? DS.Glass.Accent.blue.opacity(0.45) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
                     )
                 }
-                .menuStyle(.borderlessButton)
-                .buttonStyle(.plain)
-                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
             }
 
@@ -592,7 +605,9 @@ struct DashboardView: View {
         .background(
             ZStack {
                 GeometryReader { geo in
-                    Color(nsColor: .windowBackgroundColor)
+                    (colorScheme == .dark
+                        ? Color(red: 0.090, green: 0.115, blue: 0.175, opacity: 0.42)
+                        : Color(nsColor: .windowBackgroundColor))
                         .onAppear {
                             syncWindowWidth(toolbarWidth: geo.size.width)
                         }
@@ -619,14 +634,25 @@ struct DashboardView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 7.5)
         .background(
-            Capsule()
-                .fill(DS.Colors.cardHoverSurface(colorScheme))
+            ZStack {
+                Capsule()
+                    .fill(colorScheme == .dark ? Color(red: 0.08, green: 0.10, blue: 0.17, opacity: 0.92) : DS.Colors.cardHoverSurface(colorScheme))
+                if colorScheme == .dark {
+                    LiquidGlassAuroraBackdrop(intensity: 0.65)
+                        .clipShape(Capsule())
+                }
+            }
         )
         .overlay(
             Capsule()
-                .strokeBorder(DS.Colors.cardBorderGradient(colorScheme, hovered: true), lineWidth: 1)
+                .strokeBorder(
+                    colorScheme == .dark
+                        ? AnyShapeStyle(DS.Glass.Border.windowTopLitGradient(highContrast: false))
+                        : AnyShapeStyle(DS.Colors.cardBorderGradient(colorScheme, hovered: true)),
+                    lineWidth: 0.75
+                )
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.12), radius: 10, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.12), radius: 12, x: 0, y: 4)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(message)
     }
@@ -686,15 +712,20 @@ private struct SidebarLiveRatePod: View {
             }
             .frame(height: 16)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
-                .fill(DS.Colors.subtleFill(colorScheme))
+            RoundedRectangle(cornerRadius: DS.Glass.Radius.md, style: .continuous)
+                .fill(colorScheme == .dark ? Color(red: 0.06, green: 0.08, blue: 0.14, opacity: 0.45) : DS.Colors.subtleFill(colorScheme))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
-                .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: DS.Glass.Radius.md, style: .continuous)
+                .strokeBorder(
+                    colorScheme == .dark
+                        ? AnyShapeStyle(LinearGradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0.05)], startPoint: .top, endPoint: .bottom))
+                        : AnyShapeStyle(DS.Colors.cardBorder(colorScheme)),
+                    lineWidth: 0.65
+                )
         )
     }
 }
@@ -769,16 +800,21 @@ private struct SidebarRowButton: View {
             .frame(height: 27)
             .background {
                 if isSelected {
-                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                        .fill(DS.Colors.download.opacity(colorScheme == .dark ? 0.20 : 0.12))
+                    RoundedRectangle(cornerRadius: DS.Glass.Radius.sm, style: .continuous)
+                        .fill(DS.Glass.Accent.blue.opacity(colorScheme == .dark ? 0.22 : 0.12))
                         .overlay(
-                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                                .strokeBorder(DS.Colors.download.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.8)
+                            RoundedRectangle(cornerRadius: DS.Glass.Radius.sm, style: .continuous)
+                                .strokeBorder(
+                                    colorScheme == .dark
+                                        ? AnyShapeStyle(LinearGradient(colors: [DS.Glass.Accent.blue.opacity(0.45), DS.Glass.Accent.blue.opacity(0.16)], startPoint: .top, endPoint: .bottom))
+                                        : AnyShapeStyle(DS.Colors.download.opacity(0.20)),
+                                    lineWidth: 0.75
+                                )
                         )
                         .matchedGeometryEffect(id: "sidebarActiveRowPill", in: selectionNamespace)
                 } else if isHovered {
-                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                        .fill(DS.Colors.subtleFill(colorScheme))
+                    RoundedRectangle(cornerRadius: DS.Glass.Radius.sm, style: .continuous)
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.06) : DS.Colors.subtleFill(colorScheme))
                 }
             }
             .animation(DS.Motion.shouldReduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.86), value: isSelected)

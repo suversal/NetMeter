@@ -79,12 +79,25 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
         }
 
         guard let win = window else { return }
+        let wasVisible = win.isVisible
         if win.isMiniaturized {
             win.deminiaturize(nil)
         }
         NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
-        win.orderFrontRegardless()
+        if !wasVisible && !DS.Motion.shouldReduceMotion {
+            win.alphaValue = 0
+            win.makeKeyAndOrderFront(nil)
+            win.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = DS.Motion.smoothEaseOutTimingFunction
+                win.animator().alphaValue = 1
+            }
+        } else {
+            win.alphaValue = 1
+            win.makeKeyAndOrderFront(nil)
+            win.orderFrontRegardless()
+        }
     }
 
     private static func clampedFrame(_ rect: NSRect, minSize: NSSize, within visibleFrame: NSRect) -> NSRect {

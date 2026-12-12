@@ -558,6 +558,9 @@ struct AppsPageView: View {
             }
             .width(min: 44, ideal: 48, max: 76)
         }
+        .scrollContentBackground(.hidden)
+        .alternatingRowBackgrounds(colorScheme == .dark ? .disabled : .enabled)
+        .dsAuroraTableStyle(selectionKey: selectedRowID, colorScheme: colorScheme)
     }
 
     @ViewBuilder

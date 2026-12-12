@@ -53,6 +53,26 @@ enum DS {
         static var metricTick: Animation? {
             (shouldReduceMotion || !NSApp.isActive) ? nil : .easeOut(duration: 0.20)
         }
+
+        /// 遵循 Duoasa/Liquid-Glass-Design-Spec motion.disclosure (cubic-bezier(0.22, 1, 0.36, 1), 0.24s)
+        static var disclosure: Animation? {
+            shouldReduceMotion ? nil : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)
+        }
+
+        /// 页签与局部视图平滑切换曲线
+        static var stageTransition: Animation? {
+            shouldReduceMotion ? nil : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)
+        }
+
+        /// 液态玻璃浮窗弹性入场曲线（对应 motion.numericSpring）
+        static var glassPopIn: Animation? {
+            shouldReduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)
+        }
+
+        /// AppKit NSAnimationContext 专用丝滑减速曲线 (0.22, 1, 0.36, 1)
+        static var smoothEaseOutTimingFunction: CAMediaTimingFunction {
+            CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        }
     }
 
     /// 8pt 基准间距网格（4 / 8 / 12 / 16 / 24 / 32）
@@ -210,10 +230,10 @@ enum DS {
             LinearGradient(colors: [download.opacity(0.30), download.opacity(0.02)], startPoint: .top, endPoint: .bottom)
         }
 
-        // 表面与边框色（深色模式采用抬升半透明表面与顶边微高光，绝不用均质生硬灰块）
+        // 表面与边框色（深色模式与状态栏暗色微极光液态玻璃严格同源，提亮通透度避免偏暗发闷）
         static func cardSurface(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color(red: 0.162, green: 0.166, blue: 0.182, opacity: 0.90)
+                ? Color(red: 0.118, green: 0.148, blue: 0.222, opacity: 0.68)
                 : Color(white: 1.0, opacity: 0.96)
         }
 
@@ -221,8 +241,8 @@ enum DS {
             if scheme == .dark {
                 return LinearGradient(
                     colors: [
-                        Color(red: 0.180, green: 0.185, blue: 0.204, opacity: 0.92),
-                        Color(red: 0.148, green: 0.152, blue: 0.168, opacity: 0.90)
+                        Color(red: 0.135, green: 0.168, blue: 0.252, opacity: 0.72),
+                        Color(red: 0.098, green: 0.122, blue: 0.188, opacity: 0.64)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -241,13 +261,13 @@ enum DS {
 
         static func cardHoverSurface(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color(red: 0.202, green: 0.208, blue: 0.228, opacity: 0.95)
+                ? Color(red: 0.160, green: 0.198, blue: 0.295, opacity: 0.82)
                 : Color(white: 1.0, opacity: 1.0)
         }
 
         static func cardBorder(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color.white.opacity(0.095)
+                ? Color.white.opacity(0.12)
                 : Color.black.opacity(0.065)
         }
 
@@ -255,8 +275,8 @@ enum DS {
             if scheme == .dark {
                 return LinearGradient(
                     colors: [
-                        Color.white.opacity(hovered ? 0.22 : 0.15),
-                        Color.white.opacity(hovered ? 0.09 : 0.05)
+                        Color.white.opacity(hovered ? 0.28 : 0.17),
+                        Color.white.opacity(hovered ? 0.12 : 0.06)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -275,19 +295,19 @@ enum DS {
 
         static func controlTrack(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color.black.opacity(0.28)
+                ? Color(red: 0.05, green: 0.075, blue: 0.135, opacity: 0.44)
                 : Color.black.opacity(0.055)
         }
 
         static func controlThumb(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color(red: 0.245, green: 0.252, blue: 0.278, opacity: 0.98)
+                ? Color(red: 0.21, green: 0.29, blue: 0.45, opacity: 0.94)
                 : Color.white
         }
 
         static func subtleFill(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color.white.opacity(0.058)
+                ? Color(red: 0.60, green: 0.76, blue: 1.0, opacity: 0.10)
                 : Color.black.opacity(0.042)
         }
 
@@ -305,7 +325,7 @@ enum DS {
 
         static func inspectorSurface(_ scheme: ColorScheme) -> Color {
             scheme == .dark
-                ? Color(white: 0.135, opacity: 1.0)
+                ? Color(red: 0.095, green: 0.120, blue: 0.185, opacity: 0.78)
                 : Color(white: 0.975, opacity: 1.0)
         }
 

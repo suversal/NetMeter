@@ -188,9 +188,20 @@ final class IPPrivacyAuditService: ObservableObject {
     // 14. 节点 A vs 节点 B 横向对比基准快照
     @Published var pinnedBaselineNode: AuditNodeSnapshot? = nil
 
+    // 15. 增强纯净度档案（5 源国内外地理比对 + 双 ISP 住宅鉴别 + 0-100% 风险光谱）
+    @Published var enhancedDossier: IPPurityEnhancedDossier = IPPurityEnhancedDossier()
+    @Published var isCheckingEnhancedDossier: Bool = false
+
+    // 16. 批量 IP / 节点并发体检（最多 20 条，按纯净度排序 + CSV 导出）
+    @Published var batchItems: [BatchIPAuditItem] = []
+    @Published var isRunningBatchAudit: Bool = false
+    @Published var batchCompletedCount: Int = 0
+
     private var activeWebRTCCollector: WebKitICECollector? = nil
     private var bufferbloatTask: Task<Void, Never>? = nil
     private var bufferbloatGeneration: UInt64 = 0
+    private var batchAuditTask: Task<Void, Never>? = nil
+    private var batchAuditGeneration: UInt64 = 0
     private(set) var auditGeneration: UInt64 = 0
 
     var hasAnyCompletedDimension: Bool {
@@ -428,6 +439,21 @@ final class IPPrivacyAuditService: ObservableObject {
         guard auditGeneration == gen else { return }
         deepIntelReport = deepRep
         isCheckingDeepIntel = false
+
+        // 并行拉取 5 源国内外地理比对 + 双 ISP 住宅鉴别 + 0-100% 风险光谱
+        let targetIP = (globalExitProfile ?? directProfile)?.ip ?? ""
+        if !targetIP.isEmpty {
+            isCheckingEnhancedDossier = true
+            let hitCount = blacklistReport.hitCount
+            let dossier = await IPBatchAndGeoEngine.evaluateEnhancedDossier(
+                targetIP: targetIP,
+                includeBilibiliCurrentExit: true,
+                dnsblHitCount: hitCount
+            )
+            guard auditGeneration == gen else { return }
+            enhancedDossier = dossier
+            isCheckingEnhancedDossier = false
+        }
     }
 
     func runBlacklistAndNativenessCheck(
@@ -580,18 +606,19 @@ final class IPPrivacyAuditService: ObservableObject {
     func queryCustomTargetIP(_ rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let cleaned = IPTargetParser.extractHost(from: trimmed) ?? trimmed
 
         var initial = CustomTargetIPReport()
-        initial.queryInput = trimmed
+        initial.queryInput = cleaned
         initial.isQuerying = true
         customTargetReport = initial
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard let resolvedIP = await IPDeepIntelligenceEngine.resolveInputToIP(trimmed) else {
+            guard let resolvedIP = await IPDeepIntelligenceEngine.resolveInputToIP(cleaned) else {
                 self.customTargetReport.isQuerying = false
                 self.customTargetReport.isCompleted = true
-                self.customTargetReport.errorMessage = "无法将「\(trimmed)」解析为合法 IPv4/IPv6 地址，请检查输入格式。"
+                self.customTargetReport.errorMessage = "无法将「\(cleaned)」解析为合法 IPv4/IPv6 地址，请检查输入格式。"
                 return
             }
             self.customTargetReport.resolvedIP = resolvedIP
@@ -624,6 +651,112 @@ final class IPPrivacyAuditService: ObservableObject {
 
     func clearCustomTargetReport() {
         customTargetReport = CustomTargetIPReport()
+    }
+
+    func runBatchAudit(rawText: String) {
+        let targets = IPTargetParser.parseBatchTargets(from: rawText)
+        guard !targets.isEmpty else { return }
+
+        batchAuditTask?.cancel()
+        batchAuditGeneration &+= 1
+        let gen = batchAuditGeneration
+
+        isRunningBatchAudit = true
+        batchCompletedCount = 0
+        batchItems = targets.map { BatchIPAuditItem(id: $0, rawTarget: $0) }
+
+        batchAuditTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let maxConcurrency = 5
+            var nextIdx = 0
+
+            await withTaskGroup(of: (Int, BatchIPAuditItem).self) { group in
+                while nextIdx < min(maxConcurrency, targets.count) {
+                    let i = nextIdx
+                    let target = targets[i]
+                    nextIdx += 1
+                    group.addTask {
+                        let res = await IPBatchAndGeoEngine.probeSingleBatchTarget(target)
+                        return (i, res)
+                    }
+                }
+
+                for await (idx, result) in group {
+                    if Task.isCancelled || self.batchAuditGeneration != gen { break }
+                    if idx < self.batchItems.count {
+                        self.batchItems[idx] = result
+                    }
+                    self.batchCompletedCount += 1
+
+                    if nextIdx < targets.count {
+                        let i = nextIdx
+                        let target = targets[i]
+                        nextIdx += 1
+                        group.addTask {
+                            let res = await IPBatchAndGeoEngine.probeSingleBatchTarget(target)
+                            return (i, res)
+                        }
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, self.batchAuditGeneration == gen else { return }
+            // 按风险值从低到高排序（失败项置底），最纯净节点排最前
+            self.batchItems.sort { lhs, rhs in
+                let lErr = lhs.errorMessage != nil
+                let rErr = rhs.errorMessage != nil
+                if lErr != rErr { return !lErr }
+                return lhs.riskScore < rhs.riskScore
+            }
+            self.isRunningBatchAudit = false
+        }
+    }
+
+    func cancelBatchAudit() {
+        batchAuditTask?.cancel()
+        batchAuditTask = nil
+        batchAuditGeneration &+= 1
+        isRunningBatchAudit = false
+    }
+
+    func exportBatchCSV(masked: Bool = false) -> String {
+        var lines = ["Rank,Target,ResolvedIP,Country,Location,ASN,Org,DualISP,NativeOrBroadcast,RiskScore,Grade,Error"]
+        for (idx, item) in batchItems.enumerated() {
+            let ipStr = masked ? Fmt.maskIP(item.resolvedIP, masked: true) : item.resolvedIP
+            let targetStr = masked ? Fmt.maskIP(item.rawTarget, masked: true) : item.rawTarget
+            let nativeStr: String = {
+                guard let n = item.isNativeIP else { return "未知" }
+                return n ? "原生IP" : "广播IP"
+            }()
+            let cols = [
+                "\(idx + 1)",
+                targetStr,
+                ipStr,
+                item.countryCode,
+                item.locationText,
+                item.asnText,
+                item.orgName,
+                item.dualISPClass.rawValue,
+                nativeStr,
+                "\(item.riskScore)%",
+                item.gradeShort,
+                item.errorMessage ?? ""
+            ].map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+            lines.append(cols.joined(separator: ","))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func exportCleanBatchSummary(masked: Bool = false) -> String {
+        let valid = batchItems.filter { $0.isCompleted && $0.errorMessage == nil }
+        guard !valid.isEmpty else { return "暂无批量体检结果" }
+        var lines: [String] = ["【NetMeter 批量节点纯净度体检（按风险从低到高）】"]
+        for (i, item) in valid.enumerated() {
+            let ipShown = masked ? Fmt.maskIP(item.resolvedIP, masked: true) : item.resolvedIP
+            let nat = item.isNativeIP == true ? "原生" : (item.isNativeIP == false ? "广播" : "未知")
+            lines.append("\(i + 1). [\(item.gradeShort) 级 · 风险 \(item.riskScore)%] \(item.flagEmoji) \(ipShown) | \(item.dualISPClass.rawValue) · \(nat) | \(item.locationText) (\(item.asnText))")
+        }
+        return lines.joined(separator: "\n")
     }
 
     func buildCurrentNodeSnapshot() -> AuditNodeSnapshot? {

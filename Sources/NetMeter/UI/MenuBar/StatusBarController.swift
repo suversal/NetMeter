@@ -1,8 +1,14 @@
 import AppKit
 import SwiftUI
 
+/// 驱动主浮窗 SwiftUI 层的入场/退场微缩放与位移动效（严格遵循减弱动态效果）
+@MainActor
+private final class MenuBarPanelMotionState: ObservableObject {
+    @Published var isPresented: Bool = false
+}
+
 /// 透明无边框悬浮面板（遵循 Duoasa/Liquid-Glass-Design-Spec §6.1）：
-/// - `isOpaque = false` + `backgroundColor = .clear` + `hasShadow = false`，不铺系统磨砂底，让每个独立 `.clear` 液态玻璃模块直接折射桌面壁纸
+/// - `isOpaque = false` + `backgroundColor = .clear` + `hasShadow = false`，不铺系统磨砂底，让液态玻璃直接折射桌面背景
 /// - 覆盖 `canBecomeKey` / `canBecomeMain` 返回 `true`（不使用 `.nonactivatingPanel`），支持点击聚焦与 Esc 快捷键收起
 private final class LiquidGlassMenuPanel: NSPanel {
     var onCancelRequested: (() -> Void)?
@@ -15,12 +21,33 @@ private final class LiquidGlassMenuPanel: NSPanel {
     }
 }
 
+private struct MenuBarPanelMotionContainer<Content: View>: View {
+    @ObservedObject var motion: MenuBarPanelMotionState
+    let content: Content
+
+    var body: some View {
+        let reduce = DS.Motion.shouldReduceMotion
+        content
+            .scaleEffect(
+                (motion.isPresented || reduce) ? 1.0 : 0.968,
+                anchor: .top
+            )
+            .offset(y: (motion.isPresented || reduce) ? 0 : -6)
+            .animation(
+                motion.isPresented ? DS.Motion.glassPopIn : (reduce ? nil : .easeIn(duration: 0.14)),
+                value: motion.isPresented
+            )
+    }
+}
+
 @MainActor
 final class StatusBarController: NSObject {
     private let appState: AppState
     private let statusItem: NSStatusItem
     private var menuPanel: LiquidGlassMenuPanel?
     private var hostingController: NSHostingController<AnyView>?
+    private let panelMotion = MenuBarPanelMotionState()
+    private var visibilityToken: Int = 0
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var appResignObserver: NSObjectProtocol?
@@ -94,10 +121,13 @@ final class StatusBarController: NSObject {
         }
 
         let rootView = AnyView(
-            PopoverView(
-                appState: appState,
-                hoverCoordinator: hoverCoordinator,
-                onDismissPopover: { [weak self] in self?.closePopover() }
+            MenuBarPanelMotionContainer(
+                motion: panelMotion,
+                content: PopoverView(
+                    appState: appState,
+                    hoverCoordinator: hoverCoordinator,
+                    onDismissPopover: { [weak self] in self?.closePopover() }
+                )
             )
             .environment(\.colorScheme, .dark)
             .environment(\.liquidGlassColorScheme, .dark)
@@ -133,7 +163,7 @@ final class StatusBarController: NSObject {
         return panel
     }
 
-    private func positionPanel(_ panel: NSPanel, anchorTop: Bool) {
+    private func positionPanel(_ panel: NSPanel, anchorTop: Bool, animated: Bool = false) {
         guard let hosting = hostingController else { return }
         hosting.view.invalidateIntrinsicContentSize()
         hosting.view.layoutSubtreeIfNeeded()
@@ -164,7 +194,17 @@ final class StatusBarController: NSObject {
         let clampedX = min(max(visible.minX + 8, targetOriginX), visible.maxX - targetW - 8)
         let clampedY = max(visible.minY + 8, targetTopY - clampedH)
         let frame = NSRect(x: clampedX, y: clampedY, width: targetW, height: clampedH)
-        panel.setFrame(frame, display: true)
+        guard panel.frame != frame else { return }
+
+        if animated && !DS.Motion.shouldReduceMotion && panel.isVisible {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = DS.Motion.smoothEaseOutTimingFunction
+                panel.animator().setFrame(frame, display: true)
+            }
+        } else {
+            panel.setFrame(frame, display: true)
+        }
     }
 
     private func installDismissMonitors() {
@@ -242,7 +282,7 @@ final class StatusBarController: NSObject {
         guard isPanelShown, menuPanel != nil else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isPanelShown, let panel = self.menuPanel else { return }
-            self.positionPanel(panel, anchorTop: true)
+            self.positionPanel(panel, anchorTop: true, animated: true)
             self.detailPanelController.repositionIfVisible()
         }
     }
@@ -361,45 +401,72 @@ final class StatusBarController: NSObject {
 
     func showPopover() {
         let panel = ensurePanelLoaded()
+        visibilityToken &+= 1
         appState.isPopoverVisible = true
         appState.applyLatestSnapshotToPublishedUI()
         isPanelShown = true
         statusItem.button?.highlight(true)
 
-        positionPanel(panel, anchorTop: false)
+        positionPanel(panel, anchorTop: false, animated: false)
         installDismissMonitors()
 
         if DS.Motion.shouldReduceMotion {
+            panelMotion.isPresented = true
             panel.alphaValue = 1
             panel.makeKeyAndOrderFront(nil)
         } else {
+            panelMotion.isPresented = false
             panel.alphaValue = 0
             panel.makeKeyAndOrderFront(nil)
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = 0.22
+                ctx.timingFunction = DS.Motion.smoothEaseOutTimingFunction
                 panel.animator().alphaValue = 1
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isPanelShown else { return }
+                self.panelMotion.isPresented = true
             }
         }
         NSApp.activate(ignoringOtherApps: true)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isPanelShown, let panel = self.menuPanel else { return }
-            self.positionPanel(panel, anchorTop: false)
+            self.positionPanel(panel, anchorTop: false, animated: false)
         }
     }
 
     func closePopover() {
+        visibilityToken &+= 1
+        let token = visibilityToken
         hoverCoordinator.dismissImmediately()
-        detailPanelController.hide()
+        detailPanelController.hide(animated: false)
         removeDismissMonitors()
         statusItem.button?.highlight(false)
-
-        if let panel = menuPanel, panel.isVisible {
-            panel.orderOut(nil)
-        }
         isPanelShown = false
         appState.isPopoverVisible = false
+
+        guard let panel = menuPanel, panel.isVisible else {
+            panelMotion.isPresented = false
+            return
+        }
+
+        if DS.Motion.shouldReduceMotion {
+            panelMotion.isPresented = false
+            panel.orderOut(nil)
+        } else {
+            panelMotion.isPresented = false
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                panel.animator().alphaValue = 0
+            }, completionHandler: { [weak self, weak panel] in
+                Task { @MainActor [weak self, weak panel] in
+                    guard let self, self.visibilityToken == token, !self.isPanelShown else { return }
+                    panel?.orderOut(nil)
+                }
+            })
+        }
     }
 
     func refreshStatusBarAppearance() {

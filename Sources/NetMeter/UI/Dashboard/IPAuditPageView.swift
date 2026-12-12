@@ -11,6 +11,7 @@ struct IPAuditPageView: View {
 
     enum AuditSectionFilter: String, CaseIterable, Identifiable {
         case all = "全部"
+        case batchScan = "批量体检"
         case vpsBench = "VPS 验机"
         case ipPurity = "纯净黑名单"
         case unlock = "流媒体解锁"
@@ -68,8 +69,16 @@ struct IPAuditPageView: View {
                             )
                         }
 
-                        if selectedFilter != .vpsBench {
+                        if selectedFilter != .vpsBench && selectedFilter != .batchScan {
                             heroScoreOverviewCard
+                        }
+
+                        if selectedFilter == .batchScan {
+                            BatchIPAuditCard(
+                                audit: audit,
+                                maskPublicIPs: appState.settings.maskPublicIPs,
+                                onToast: { showTransientShareToast($0) }
+                            )
                         }
 
                         if shouldShow(.vpsBench) {
@@ -259,46 +268,42 @@ struct IPAuditPageView: View {
             .fixedSize()
             .dsTooltip(isPinned ? "点击取消当前钉住的基准节点 A" : "钉住当前节点体检成绩，切换另一个代理节点后复测即可横向 PK", id: "ipaudit_pin_compare", preferredEdge: .bottom)
 
-            Menu {
-                Button {
+            let shareItems: [DSAuroraMenuItem] = [
+                DSAuroraMenuItem(id: "copy_png", title: "复制高清分享卡片图 (PNG)", icon: "photo.on.rectangle") {
                     if IPAuditShareExporter.copyShareCardImageToPasteboard(audit: audit, maskIPs: appState.settings.maskPublicIPs) {
                         showTransientShareToast("已复制图卡")
                     }
-                } label: {
-                    Label("复制高清分享卡片图 (PNG)", systemImage: "photo.on.rectangle")
-                }
-
-                Button {
+                },
+                DSAuroraMenuItem(id: "save_png", title: "保存分享卡片图到文件…", icon: "square.and.arrow.down") {
                     IPAuditShareExporter.saveShareCardImageInteractive(audit: audit, maskIPs: appState.settings.maskPublicIPs)
-                } label: {
-                    Label("保存分享卡片图到文件…", systemImage: "square.and.arrow.down")
-                }
-
-                Divider()
-
-                Button {
+                },
+                DSAuroraMenuItem(id: "copy_md", title: "复制 Markdown 文本报告", icon: "doc.on.doc", isDividerBefore: true) {
                     let md = audit.exportMarkdownSummary(masked: appState.settings.maskPublicIPs)
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(md, forType: .string)
                     showTransientShareToast("已复制报告")
-                } label: {
-                    Label("复制 Markdown 文本报告", systemImage: "doc.on.doc")
                 }
-            } label: {
+            ]
+
+            DSAuroraDropdownMenu(items: shareItems, width: 218, alignTrailing: true) { isOpen in
                 HStack(spacing: 4) {
                     Image(systemName: shareFeedbackToast != nil ? "checkmark.circle.fill" : "square.and.arrow.up")
                         .font(.system(size: 10.5, weight: .medium))
                     Text(verbatim: shareFeedbackToast ?? "分享报告")
                         .font(.system(size: 11, weight: .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .rotationEffect(.degrees(isOpen ? 180 : 0))
                 }
-                .foregroundStyle(shareFeedbackToast != nil ? DS.Colors.statusNormal : .secondary)
+                .foregroundStyle(shareFeedbackToast != nil ? DS.Colors.statusNormal : (isOpen ? DS.Glass.Accent.blue : .secondary))
                 .padding(.horizontal, 8.5)
                 .frame(height: 26)
-                .background(DS.Colors.subtleFill(colorScheme), in: Capsule())
-                .overlay(Capsule().strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
+                .background(
+                    isOpen ? DS.Glass.Accent.blue.opacity(0.18) : DS.Colors.subtleFill(colorScheme),
+                    in: Capsule()
+                )
+                .overlay(Capsule().strokeBorder(isOpen ? DS.Glass.Accent.blue.opacity(0.45) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8))
             }
-            .menuStyle(.borderlessButton)
-            .buttonStyle(.plain)
             .fixedSize()
             .dsTooltip("导出极客风高清分享长图 (PNG) 或复制 Markdown 报告（遵循打码开关）", id: "ipaudit_share_menu", preferredEdge: .bottom)
 
@@ -588,6 +593,13 @@ struct IPAuditPageView: View {
                         accent: DS.Colors.download
                     )
                 }
+
+                // 双 ISP 住宅鉴别 + 五段式风险光谱刻度条 + 5 源国内外地理交叉比对
+                IPPurityEnhancedDossierPanel(
+                    dossier: audit.enhancedDossier,
+                    isChecking: audit.isCheckingEnhancedDossier,
+                    maskPublicIPs: appState.settings.maskPublicIPs
+                )
 
                 // 深度血统指纹、防送中、Google 搜索风控、WARP 套娃与 BGP 上游精品线路面板
                 let deep = audit.deepIntelReport

@@ -22,6 +22,140 @@ struct DSVisualEffectView: NSViewRepresentable {
     }
 }
 
+/// 统一美化 SwiftUI Table 在深色微极光模式下的选中行样式（彻底消除 macOS 默认浑浊暖灰选中条，改用与侧边栏一致的透蓝圆角选中胶囊）
+private struct DSAuroraTableStyleBridge<SelectionKey: Equatable>: NSViewRepresentable {
+    let selectionKey: SelectionKey
+    let isDark: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        v.isHidden = true
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.isDark = isDark
+        DispatchQueue.main.async {
+            context.coordinator.attachIfNeeded(from: nsView)
+            context.coordinator.applyRowSelectionStyles()
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var isDark: Bool = true
+        private weak var tableView: NSTableView?
+        private var selectionObserver: NSObjectProtocol?
+        private var scrollObserver: NSObjectProtocol?
+
+        deinit {
+            if let obs = selectionObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = scrollObserver { NotificationCenter.default.removeObserver(obs) }
+        }
+
+        func attachIfNeeded(from anchor: NSView) {
+            if let existing = tableView, existing.window != nil {
+                return
+            }
+            guard let found = findEnclosingOrSiblingTableView(from: anchor) else { return }
+            tableView = found
+
+            if let obs = selectionObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = scrollObserver { NotificationCenter.default.removeObserver(obs) }
+
+            selectionObserver = NotificationCenter.default.addObserver(
+                forName: NSTableView.selectionDidChangeNotification,
+                object: found,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.applyRowSelectionStyles()
+                }
+            }
+
+            if let clipView = found.enclosingScrollView?.contentView {
+                clipView.postsBoundsChangedNotifications = true
+                scrollObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification,
+                    object: clipView,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.applyRowSelectionStyles()
+                    }
+                }
+            }
+        }
+
+        func applyRowSelectionStyles() {
+            guard let tv = tableView else { return }
+            if isDark {
+                if tv.selectionHighlightStyle != .none {
+                    tv.selectionHighlightStyle = .none
+                }
+                let fillCG = NSColor(srgbRed: 0.36, green: 0.58, blue: 0.98, alpha: 0.22).cgColor
+                let borderCG = NSColor(srgbRed: 0.36, green: 0.58, blue: 0.98, alpha: 0.42).cgColor
+                tv.enumerateAvailableRowViews { rowView, row in
+                    rowView.wantsLayer = true
+                    guard let layer = rowView.layer else { return }
+                    if tv.isRowSelected(row) {
+                        layer.backgroundColor = fillCG
+                        layer.cornerRadius = 10
+                        layer.cornerCurve = .continuous
+                        layer.borderWidth = 0.75
+                        layer.borderColor = borderCG
+                    } else {
+                        layer.backgroundColor = nil
+                        layer.borderWidth = 0
+                        layer.borderColor = nil
+                    }
+                }
+            } else {
+                if tv.selectionHighlightStyle != .regular {
+                    tv.selectionHighlightStyle = .regular
+                }
+                tv.enumerateAvailableRowViews { rowView, _ in
+                    rowView.layer?.backgroundColor = nil
+                    rowView.layer?.borderWidth = 0
+                    rowView.layer?.borderColor = nil
+                }
+            }
+        }
+
+        private func findEnclosingOrSiblingTableView(from view: NSView) -> NSTableView? {
+            var current: NSView? = view
+            for _ in 0..<6 {
+                guard let node = current else { break }
+                if let tv = findTableView(in: node) {
+                    return tv
+                }
+                current = node.superview
+            }
+            return nil
+        }
+
+        private func findTableView(in root: NSView) -> NSTableView? {
+            if let tv = root as? NSTableView { return tv }
+            for sub in root.subviews {
+                if let tv = findTableView(in: sub) { return tv }
+            }
+            return nil
+        }
+    }
+}
+
+extension View {
+    func dsAuroraTableStyle<SelectionKey: Equatable>(selectionKey: SelectionKey, colorScheme: ColorScheme) -> some View {
+        self.background(
+            DSAuroraTableStyleBridge(selectionKey: selectionKey, isDark: colorScheme == .dark)
+        )
+    }
+}
+
 /// 全局轻量滚动活跃态监测器（非 @Published，零广播开销；在触控板/滚轮滑动及惯性滚动期间静默悬停与重型表格刷新，保障 120Hz ProMotion 满帧顺滑）
 @MainActor
 final class DSScrollActivityMonitor {
@@ -189,10 +323,11 @@ struct DSCard<Content: View>: View {
     }
 
     var body: some View {
+        let cornerR: CGFloat = (colorScheme == .dark) ? DS.Glass.Radius.lg : DS.Radius.card
         content
             .padding(padding)
             .background(
-                RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerR, style: .continuous)
                     .fill(
                         hoverable && isHovered
                             ? AnyShapeStyle(DS.Colors.cardHoverSurface(colorScheme))
@@ -200,10 +335,10 @@ struct DSCard<Content: View>: View {
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerR, style: .continuous)
                     .strokeBorder(
                         DS.Colors.cardBorderGradient(colorScheme, hovered: hoverable && isHovered),
-                        lineWidth: 1
+                        lineWidth: colorScheme == .dark ? 0.75 : 1
                     )
             )
             .modifier(DSCardHoverModifier(enabled: hoverable, isHovered: $isHovered))

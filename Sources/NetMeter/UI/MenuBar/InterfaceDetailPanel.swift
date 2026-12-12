@@ -233,6 +233,8 @@ final class InterfaceDetailPanelController {
     private var lastSpeedRunning: Bool = false
     private var lastSpeedHasResult: Bool = false
     private var lastSpeedHasError: Bool = false
+    private var flyoutToken: Int = 0
+    private var isFlyoutShown: Bool = false
 
     fileprivate static let bodyWidth: CGFloat = 268
     fileprivate static let arrowWidth: CGFloat = 0
@@ -281,16 +283,25 @@ final class InterfaceDetailPanelController {
               let vc = popoverViewController,
               let popoverWindow = vc.view.window,
               popoverWindow.isVisible else {
-            hide()
+            hide(animated: true)
             return
         }
 
+        flyoutToken &+= 1
         let targetPanel = ensurePanel()
+        let wasHidden = !isFlyoutShown || !targetPanel.isVisible
+        isFlyoutShown = true
         targetPanel.appearance = popoverWindow.effectiveAppearance
         hostingView?.appearance = popoverWindow.effectiveAppearance
         attachedContentView = vc.view
 
-        layoutAndPosition(panel: targetPanel, contentView: vc.view, popoverWindow: popoverWindow, force: true)
+        layoutAndPosition(
+            panel: targetPanel,
+            contentView: vc.view,
+            popoverWindow: popoverWindow,
+            force: true,
+            animated: !wasHidden
+        )
         DispatchQueue.main.async { [weak self] in
             self?.repositionIfVisible()
         }
@@ -303,39 +314,88 @@ final class InterfaceDetailPanelController {
             attachedParentWindow = popoverWindow
         }
 
-        if !targetPanel.isVisible {
+        if wasHidden {
             if DS.Motion.shouldReduceMotion {
                 targetPanel.alphaValue = 1
                 targetPanel.orderFront(nil)
             } else {
+                let endFrame = targetPanel.frame
+                let slideOffset: CGFloat = (coordinator.arrowEdge == .trailing) ? 6 : -6
+                let startFrame = NSRect(
+                    x: endFrame.origin.x + slideOffset,
+                    y: endFrame.origin.y,
+                    width: endFrame.width,
+                    height: endFrame.height
+                )
+                targetPanel.setFrame(startFrame, display: false)
                 targetPanel.alphaValue = 0
                 targetPanel.orderFront(nil)
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.13
+                    ctx.duration = 0.20
+                    ctx.timingFunction = DS.Motion.smoothEaseOutTimingFunction
                     targetPanel.animator().alphaValue = 1
+                    targetPanel.animator().setFrame(endFrame, display: true)
                 }
+            }
+        } else if targetPanel.alphaValue < 0.99 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = DS.Motion.smoothEaseOutTimingFunction
+                targetPanel.animator().alphaValue = 1
             }
         }
     }
 
     func repositionIfVisible() {
-        guard coordinator.activeTarget != nil,
+        guard isFlyoutShown,
+              coordinator.activeTarget != nil,
               let panel, panel.isVisible,
               let parent = attachedParentWindow, parent.isVisible,
               let contentView = attachedContentView else { return }
-        layoutAndPosition(panel: panel, contentView: contentView, popoverWindow: parent, force: false)
+        layoutAndPosition(panel: panel, contentView: contentView, popoverWindow: parent, force: false, animated: true)
     }
 
-    func hide() {
+    func hide(animated: Bool = true) {
+        flyoutToken &+= 1
+        let token = flyoutToken
+        isFlyoutShown = false
         guard let panel else { return }
-        if let parent = attachedParentWindow {
-            parent.removeChildWindow(panel)
-            attachedParentWindow = nil
-        }
-        attachedContentView = nil
         lastTarget = nil
-        if panel.isVisible {
-            panel.orderOut(nil)
+
+        let finishHide: @MainActor () -> Void = { [weak self, weak panel] in
+            guard let self, let panel else { return }
+            if let parent = self.attachedParentWindow {
+                parent.removeChildWindow(panel)
+                self.attachedParentWindow = nil
+            }
+            self.attachedContentView = nil
+            if panel.isVisible {
+                panel.orderOut(nil)
+            }
+        }
+
+        if !animated || DS.Motion.shouldReduceMotion || !panel.isVisible {
+            finishHide()
+        } else {
+            let curFrame = panel.frame
+            let retractOffset: CGFloat = (coordinator.arrowEdge == .trailing) ? 4 : -4
+            let endFrame = NSRect(
+                x: curFrame.origin.x + retractOffset,
+                y: curFrame.origin.y,
+                width: curFrame.width,
+                height: curFrame.height
+            )
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 0
+                panel.animator().setFrame(endFrame, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.flyoutToken == token, !self.isFlyoutShown else { return }
+                    finishHide()
+                }
+            })
         }
     }
 
@@ -377,7 +437,7 @@ final class InterfaceDetailPanelController {
         return p
     }
 
-    private func layoutAndPosition(panel: NSPanel, contentView: NSView, popoverWindow: NSWindow, force: Bool = false) {
+    private func layoutAndPosition(panel: NSPanel, contentView: NSView, popoverWindow: NSWindow, force: Bool = false, animated: Bool = false) {
         guard let hv = hostingView else { return }
 
         // 计算主弹窗真实可见内容区在屏幕坐标系中的精确矩形（剥离 NSPopoverWindow 约 13pt 透明阴影外框，彻底消除割裂感间距）
@@ -486,7 +546,15 @@ final class InterfaceDetailPanelController {
 
         let newFrame = NSRect(origin: NSPoint(x: round(finalX), y: round(finalY)), size: targetSize)
         if panel.frame != newFrame || hv.frame.size != targetSize {
-            panel.setFrame(newFrame, display: true)
+            if animated && !DS.Motion.shouldReduceMotion && panel.isVisible {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.20
+                    ctx.timingFunction = DS.Motion.smoothEaseOutTimingFunction
+                    panel.animator().setFrame(newFrame, display: true)
+                }
+            } else {
+                panel.setFrame(newFrame, display: true)
+            }
             hv.frame = NSRect(origin: .zero, size: targetSize)
             hv.layoutSubtreeIfNeeded()
         }
@@ -571,6 +639,7 @@ struct PopoverSideFlyoutView: View {
             }
             .frame(width: InterfaceDetailPanelController.totalPanelWidth(for: activeTarget), alignment: .top)
             .liquidGlassModule(in: shellShape, curve: .unifiedShell)
+            .animation(DS.Motion.disclosure, value: activeTarget)
             .onHover { hovering in
                 coordinator.setSidePanelHover(hovering)
             }
@@ -1511,6 +1580,7 @@ private struct PopoverRateHistoryFlyoutView: View {
     @State private var historicalPoints: [OverviewTrendPoint] = []
     @State private var isLoading: Bool = false
     @State private var hoveredHistoricalIdx: Int? = nil
+    @State private var showWindowPicker: Bool = false
 
     private static let supportedWindows: [OverviewTrendWindow] = OverviewTrendWindow.allCases
 
@@ -1585,78 +1655,148 @@ private struct PopoverRateHistoryFlyoutView: View {
 
     var body: some View {
         let _ = envPalette
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("网络")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(DS.Colors.download)
+        ZStack(alignment: .topTrailing) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("网络")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(DS.Glass.Accent.blue)
 
-                Spacer()
+                    Spacer()
 
-                Menu {
-                    ForEach(Self.supportedWindows) { w in
-                        Button {
-                            selectedWindowRaw = w.rawValue
-                        } label: {
-                            HStack {
-                                Text(windowDisplayName(w))
-                                if w == selectedWindow {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
+                    Button {
+                        withAnimation(DS.Motion.disclosure) {
+                            showWindowPicker.toggle()
                         }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(verbatim: windowDisplayName(selectedWindow))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(DS.Glass.Ink.primary)
+                                .monospacedDigit()
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(DS.Glass.Ink.secondary)
+                                .rotationEffect(.degrees(showWindowPicker ? 180 : 0))
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .liquidGlassControl(
+                            in: Capsule(style: .continuous),
+                            tint: showWindowPicker ? DS.Glass.Accent.blue : .white,
+                            tintOpacity: showWindowPicker ? 0.24 : 0.09,
+                            isHovered: showWindowPicker
+                        )
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(verbatim: windowDisplayName(selectedWindow))
-                            .font(.system(size: 11, weight: .medium))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .dsPointingHand()
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .dsPointingHand()
+
+                if selectedWindow.isLiveRateWindow {
+                    DSCenteredMirroredRateChart(
+                        points: liveWindowPoints,
+                        windowSeconds: TimeInterval(selectedWindow.liveMinutes * 60),
+                        scope: scope,
+                        slotCount: 72,
+                        axisSide: .none,
+                        showBottomTimeAxis: false
+                    )
+                    .frame(height: 172)
+
+                    let peaks = livePeakRates
+                    footerRow(
+                        upLabel: Fmt.menuRate(peaks.up, unit: envUnit),
+                        downLabel: Fmt.menuRate(peaks.down, unit: envUnit),
+                        prefix: "峰值"
+                    )
+                } else {
+                    let series = historicalRateSeries
+                    if isLoading && series.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 172)
+                    } else {
+                        historicalMirroredSpectrum(series: series)
+                            .frame(height: 172)
+                    }
+
+                    let tot = historicalTotals
+                    footerRow(
+                        upLabel: "\(Fmt.menuRate(tot.upPeakRate, unit: envUnit)) · \(Fmt.bytes(tot.upBytes))",
+                        downLabel: "\(Fmt.menuRate(tot.downPeakRate, unit: envUnit)) · \(Fmt.bytes(tot.downBytes))",
+                        prefix: ""
+                    )
+                }
             }
 
-            if selectedWindow.isLiveRateWindow {
-                DSCenteredMirroredRateChart(
-                    points: liveWindowPoints,
-                    windowSeconds: TimeInterval(selectedWindow.liveMinutes * 60),
-                    scope: scope,
-                    slotCount: 72,
-                    axisSide: .none,
-                    showBottomTimeAxis: false
-                )
-                .frame(height: 172)
+            // 同源暗色微极光玻璃自定义时间范围弹出面板（替代风格割裂的系统原生 Menu）
+            if showWindowPicker {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(DS.Motion.disclosure) {
+                            showWindowPicker = false
+                        }
+                    }
 
-                let peaks = livePeakRates
-                footerRow(
-                    upLabel: Fmt.menuRate(peaks.up, unit: envUnit),
-                    downLabel: Fmt.menuRate(peaks.down, unit: envUnit),
-                    prefix: "峰值"
-                )
-            } else {
-                let series = historicalRateSeries
-                if isLoading && series.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 172)
-                } else {
-                    historicalMirroredSpectrum(series: series)
-                        .frame(height: 172)
+                let gridCols = [
+                    GridItem(.fixed(58), spacing: 4),
+                    GridItem(.fixed(58), spacing: 4),
+                    GridItem(.fixed(58), spacing: 4),
+                ]
+                let pickerShape = RoundedRectangle(cornerRadius: DS.Glass.Radius.lg, style: .continuous)
+
+                LazyVGrid(columns: gridCols, spacing: 4) {
+                    ForEach(Self.supportedWindows) { w in
+                        let isSelected = (w == selectedWindow)
+                        Button {
+                            withAnimation(DS.Motion.disclosure) {
+                                selectedWindowRaw = w.rawValue
+                                showWindowPicker = false
+                            }
+                        } label: {
+                            Text(verbatim: windowDisplayName(w))
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(isSelected ? DS.Glass.Ink.primary : DS.Glass.Ink.secondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DS.Glass.Radius.xs, style: .continuous)
+                                        .fill(isSelected ? DS.Glass.Accent.blue.opacity(0.28) : Color.white.opacity(0.05))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DS.Glass.Radius.xs, style: .continuous)
+                                        .strokeBorder(
+                                            isSelected ? DS.Glass.Accent.blue.opacity(0.65) : Color.white.opacity(0.07),
+                                            lineWidth: 0.5
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .dsPointingHand()
+                    }
                 }
-
-                let tot = historicalTotals
-                footerRow(
-                    upLabel: "\(Fmt.menuRate(tot.upPeakRate, unit: envUnit)) · \(Fmt.bytes(tot.upBytes))",
-                    downLabel: "\(Fmt.menuRate(tot.downPeakRate, unit: envUnit)) · \(Fmt.bytes(tot.downBytes))",
-                    prefix: ""
+                .frame(width: 182)
+                .padding(7)
+                .background(
+                    ZStack {
+                        pickerShape.fill(Color(red: 0.06, green: 0.08, blue: 0.14, opacity: 0.94))
+                        LiquidGlassAuroraBackdrop(intensity: 0.7)
+                            .clipShape(pickerShape)
+                    }
                 )
+                .overlay(
+                    pickerShape.strokeBorder(
+                        DS.Glass.Border.windowTopLitGradient(highContrast: false),
+                        lineWidth: 0.75
+                    )
+                )
+                .shadow(color: Color.black.opacity(0.45), radius: 14, x: 0, y: 6)
+                .padding(.top, 26)
+                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+                .zIndex(50)
             }
         }
         .onAppear { reloadIfNeeded() }

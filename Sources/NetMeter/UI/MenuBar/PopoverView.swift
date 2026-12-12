@@ -108,14 +108,17 @@ struct PopoverView: View {
 
                 if let dead = networkControl.deadProxyAlert {
                     popoverDeadProxyBanner(dead)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 if appState.isHotspotActive && appState.settings.hotspotGuardEnabled {
                     PopoverHotspotGuardBanner(appState: appState, live: appState.live)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 if !appState.nettopAvailable {
                     degradedBanner
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 insightSentenceStrip
@@ -142,10 +145,19 @@ struct PopoverView: View {
                 ZStack(alignment: .top) {
                     if appState.settings.popoverSelectedTab == .liveNetwork {
                         liveNetworkTabContent(metrics: metrics)
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .offset(y: 4)),
+                                removal: .opacity
+                            ))
                     } else {
                         reconcileTabContent(metrics: metrics)
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .offset(y: 4)),
+                                removal: .opacity
+                            ))
                     }
                 }
+                .animation(DS.Motion.stageTransition, value: appState.settings.popoverSelectedTab)
                 .frame(height: metrics.lowerHeight, alignment: .top)
                 .background(
                     GeometryReader { geo in
@@ -186,7 +198,7 @@ struct PopoverView: View {
                     }
                     .zIndex(60)
                     .allowsHitTesting(false)
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 }
 
                 if showAllIPsOverlay && !isInsightHovered {
@@ -200,7 +212,7 @@ struct PopoverView: View {
                                 .frame(width: geo.size.width, height: geo.size.height)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    withAnimation(DS.Motion.hoverMicro) {
+                                    withAnimation(DS.Motion.disclosure) {
                                         showAllIPsOverlay = false
                                     }
                                 }
@@ -219,7 +231,7 @@ struct PopoverView: View {
                         }
                     }
                     .zIndex(75)
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 }
 
                 if showTopCountPicker && !isInsightHovered {
@@ -231,7 +243,7 @@ struct PopoverView: View {
                                 .frame(width: geo.size.width, height: geo.size.height)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    withAnimation(DS.Motion.hoverMicro) {
+                                    withAnimation(DS.Motion.disclosure) {
                                         showTopCountPicker = false
                                     }
                                 }
@@ -242,7 +254,7 @@ struct PopoverView: View {
                         }
                     }
                     .zIndex(80)
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
                 }
             }
         }
@@ -477,7 +489,9 @@ struct PopoverView: View {
                 set: { newTab in
                     showTopCountPicker = false
                     hoverCoordinator.dismissImmediately()
-                    appState.settings.popoverSelectedTab = newTab
+                    withAnimation(DS.Motion.stageTransition) {
+                        appState.settings.popoverSelectedTab = newTab
+                    }
                 }
             ),
             options: PopoverTabSelection.allCases.map { tab in
@@ -1002,44 +1016,55 @@ struct PopoverView: View {
         let dnsFlushed = (copiedFieldTag == "pop_dns_flushed")
 
         return HStack(spacing: 5) {
-            // 1. DNS 快切下拉胶囊
-                Menu {
-                    ForEach(networkControl.allDNSPresets) { preset in
-                        Button {
-                            networkControl.applyDNSPreset(preset)
-                        } label: {
-                            Text(verbatim: "\(preset.name) (\(preset.servers.first ?? "自动"))")
-                        }
+            // 1. DNS 快切下拉胶囊（同源暗色微极光玻璃下拉面板）
+            let dnsItems: [DSAuroraMenuItem] = {
+                var list = networkControl.allDNSPresets.map { preset in
+                    DSAuroraMenuItem(
+                        id: preset.id,
+                        title: preset.name,
+                        subtitle: preset.servers.first ?? "自动",
+                        icon: "globe",
+                        isSelected: networkControl.activePresetLabel == preset.name
+                    ) {
+                        networkControl.applyDNSPreset(preset)
                     }
-                    Divider()
-                    Button("并发测速与管理 DNS…") {
+                }
+                list.append(
+                    DSAuroraMenuItem(id: "dns_manage", title: "并发测速与管理 DNS…", icon: "speedometer", isDividerBefore: true) {
                         onDismissPopover()
                         appState.openDashboard(section: .networkControl)
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(DS.Glass.Accent.blue)
-                        Text(verbatim: networkControl.activePresetLabel)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(DS.Glass.Ink.primary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 7.5, weight: .bold))
-                            .foregroundStyle(DS.Glass.Ink.secondary)
-                    }
-                    .liquidGlassTextShadow()
-                    .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 26)
-                    .liquidGlassControl(in: Capsule(style: .continuous), scaleOnInteract: false)
+                )
+                return list
+            }()
+
+            DSAuroraDropdownMenu(items: dnsItems, width: 224, alignTrailing: false) { isOpen in
+                HStack(spacing: 4) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DS.Glass.Accent.blue)
+                    Text(verbatim: networkControl.activePresetLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(DS.Glass.Ink.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(DS.Glass.Ink.secondary)
+                        .rotationEffect(.degrees(isOpen ? 180 : 0))
                 }
-                .menuStyle(.borderlessButton)
-                .buttonStyle(.plain)
+                .liquidGlassTextShadow()
+                .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity)
                 .frame(height: 26)
-                .dsPointingHand()
+                .liquidGlassControl(
+                    in: Capsule(style: .continuous),
+                    tint: isOpen ? DS.Glass.Accent.blue : .white,
+                    tintOpacity: isOpen ? 0.22 : DS.Glass.ButtonWhiteTint.secondaryRest,
+                    scaleOnInteract: false
+                )
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
 
                 // 2. 系统代理一键开关胶囊
                 Button {
@@ -1169,49 +1194,39 @@ struct PopoverView: View {
 
                     PopoverFooterRefreshButton(diagnostics: appState.diagnostics)
 
-                    Menu {
-                        Button {
+                    let moreItems: [DSAuroraMenuItem] = [
+                        DSAuroraMenuItem(id: "snap", title: "复制网络诊断快照", icon: "doc.on.clipboard") {
                             _ = NetworkDiagnosticsService.copyDiagnosticSnapshotToClipboard(appState: appState)
                             triggerCopiedFeedback(tag: "ft_snap", durationNs: 1_400_000_000)
-                        } label: {
-                            Label("复制网络诊断快照", systemImage: "doc.on.clipboard")
-                        }
-
-                        Button {
+                        },
+                        DSAuroraMenuItem(id: "ports", title: "查看本机监听端口", icon: "server.rack") {
                             onDismissPopover()
                             appState.connectionsViewMode = .listeningPorts
                             appState.openDashboard(section: .connections)
-                        } label: {
-                            Label("查看本机监听端口", systemImage: "server.rack")
-                        }
-
-                        Divider()
-
-                        Button {
+                        },
+                        DSAuroraMenuItem(id: "sysnet", title: "打开系统网络设置…", icon: "network", isDividerBefore: true) {
                             onDismissPopover()
                             NetworkDiagnosticsService.openSystemNetworkSettings()
-                        } label: {
-                            Label("打开系统网络设置…", systemImage: "network")
-                        }
-
-                        Button {
+                        },
+                        DSAuroraMenuItem(id: "term", title: "打开终端 (Terminal)…", icon: "apple.terminal") {
                             onDismissPopover()
                             NetworkDiagnosticsService.openTerminalApp()
-                        } label: {
-                            Label("打开终端 (Terminal)…", systemImage: "apple.terminal")
                         }
-                    } label: {
+                    ]
+
+                    DSAuroraDropdownMenu(items: moreItems, width: 196, alignTrailing: true) { isOpen in
                         Image(systemName: copiedFieldTag == "ft_snap" ? "checkmark.circle.fill" : "ellipsis.circle")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(copiedFieldTag == "ft_snap" ? DS.Glass.Accent.emerald : DS.Glass.Ink.primary)
                             .frame(width: 26, height: 26)
-                            .liquidGlassControl(in: Circle(), scaleOnInteract: false)
+                            .liquidGlassControl(
+                                in: Circle(),
+                                tint: isOpen ? DS.Glass.Accent.blue : .white,
+                                tintOpacity: isOpen ? 0.24 : DS.Glass.ButtonWhiteTint.secondaryRest,
+                                scaleOnInteract: false
+                            )
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .buttonStyle(.plain)
                     .fixedSize()
-                    .dsPointingHand()
                     .accessibilityLabel("更多网络快捷工具")
                     .dsTooltip(copiedFieldTag == "ft_snap" ? "已复制网络诊断快照" : "更多快捷工具", id: "pop_ft_more")
 

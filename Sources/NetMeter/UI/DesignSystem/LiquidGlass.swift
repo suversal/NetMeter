@@ -385,14 +385,16 @@ extension View {
 
 // MARK: - 3b. 暗色微极光氛围光层（遵循 tokens.json auroraPresets.brandBlue，静态径向光晕，零持续渲染开销）
 
-private struct LiquidGlassAuroraBackdrop: View {
+struct LiquidGlassAuroraBackdrop: View {
+    var intensity: Double = 1.0
+
     var body: some View {
         ZStack {
             // 顶部居中径向光晕（accent.blue @ 0.20）
             RadialGradient(
                 colors: [
-                    DS.Glass.Accent.blue.opacity(0.20),
-                    DS.Glass.Accent.blue.opacity(0.05),
+                    DS.Glass.Accent.blue.opacity(0.20 * intensity),
+                    DS.Glass.Accent.blue.opacity(0.05 * intensity),
                     Color.clear
                 ],
                 center: UnitPoint(x: 0.5, y: 0.0),
@@ -403,7 +405,7 @@ private struct LiquidGlassAuroraBackdrop: View {
             // 左上主光（brandBlue stop0: deep cobalt）
             RadialGradient(
                 colors: [
-                    Color(red: 0.15, green: 0.39, blue: 0.92).opacity(0.20),
+                    Color(red: 0.15, green: 0.39, blue: 0.92).opacity(0.20 * intensity),
                     Color.clear
                 ],
                 center: UnitPoint(x: 0.12, y: 0.16),
@@ -414,7 +416,7 @@ private struct LiquidGlassAuroraBackdrop: View {
             // 右上冰青高光（brandBlue stop1: ice cyan）
             RadialGradient(
                 colors: [
-                    Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.14),
+                    Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.14 * intensity),
                     Color.clear
                 ],
                 center: UnitPoint(x: 0.90, y: 0.22),
@@ -425,7 +427,7 @@ private struct LiquidGlassAuroraBackdrop: View {
             // 中下左侧钴蓝漫射（避免中下段内嵌卡发黑）
             RadialGradient(
                 colors: [
-                    Color(red: 0.15, green: 0.39, blue: 0.92).opacity(0.18),
+                    Color(red: 0.15, green: 0.39, blue: 0.92).opacity(0.18 * intensity),
                     Color.clear
                 ],
                 center: UnitPoint(x: 0.16, y: 0.64),
@@ -436,8 +438,8 @@ private struct LiquidGlassAuroraBackdrop: View {
             // 右下冰青-靛蓝柔光（托亮底部排行与操作栏）
             RadialGradient(
                 colors: [
-                    Color(red: 0.24, green: 0.54, blue: 0.96).opacity(0.20),
-                    Color(red: 0.31, green: 0.27, blue: 0.90).opacity(0.10),
+                    Color(red: 0.24, green: 0.54, blue: 0.96).opacity(0.20 * intensity),
+                    Color(red: 0.31, green: 0.27, blue: 0.90).opacity(0.10 * intensity),
                     Color.clear
                 ],
                 center: UnitPoint(x: 0.84, y: 0.86),
@@ -658,6 +660,344 @@ struct LiquidGlassSegmentedControl<Value: Hashable>: View {
         .overlay(
             outerShape.strokeBorder(DS.Glass.Border.cardSubtle, lineWidth: 0.5)
         )
+    }
+}
+
+// MARK: - 8. 通用暗色微极光玻璃下拉菜单（替代风格割裂的系统原生 Menu，支持自动避让屏幕边界与平滑展开/收起动效）
+
+struct DSAuroraMenuItem: Identifiable {
+    let id: String
+    let title: String
+    var subtitle: String? = nil
+    var icon: String? = nil
+    var isSelected: Bool = false
+    var isDividerBefore: Bool = false
+    let action: () -> Void
+}
+
+@MainActor
+final class DSAuroraDropdownPresenter {
+    static let shared = DSAuroraDropdownPresenter()
+
+    private var panel: NSPanel?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var activeOwnerID: UUID?
+    private var onCloseCallback: (() -> Void)?
+    private var token: Int = 0
+
+    func isOpen(for ownerID: UUID) -> Bool {
+        activeOwnerID == ownerID && (panel?.isVisible ?? false)
+    }
+
+    func toggle(
+        ownerID: UUID,
+        anchorView: NSView,
+        width: CGFloat,
+        alignTrailing: Bool,
+        items: [DSAuroraMenuItem],
+        onClose: @escaping () -> Void
+    ) {
+        if isOpen(for: ownerID) {
+            dismiss()
+            return
+        }
+        dismiss(immediate: true)
+        guard let anchorWin = anchorView.window else { return }
+
+        token &+= 1
+        activeOwnerID = ownerID
+        onCloseCallback = onClose
+
+        let anchorRectInWin = anchorView.convert(anchorView.bounds, to: nil)
+        let anchorScreenRect = anchorWin.convertToScreen(anchorRectInWin)
+        let screen = anchorWin.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let rowH: CGFloat = 28
+        let dividerCount = items.filter(\.isDividerBefore).count
+        let rawH = CGFloat(items.count) * rowH + CGFloat(dividerCount) * 9 + 16
+        let maxMenuH = min(320, max(120, visible.height - 40))
+        let contentH = min(rawH, maxMenuH)
+        let needsScroll = rawH > maxMenuH
+        let panelW = max(140, width)
+        let panelH = contentH + 20 // 留出柔和投影空间
+
+        let targetX: CGFloat = alignTrailing
+            ? (anchorScreenRect.maxX - panelW + 10)
+            : (anchorScreenRect.minX - 10)
+        let clampedX = min(max(visible.minX + 6, targetX), visible.maxX - panelW - 6)
+
+        let spaceBelow = anchorScreenRect.minY - visible.minY
+        let openAbove = (spaceBelow < panelH + 6) && (visible.maxY - anchorScreenRect.maxY > spaceBelow)
+        let targetY: CGFloat = openAbove
+            ? min(visible.maxY - panelH - 4, anchorScreenRect.maxY - 6)
+            : max(visible.minY + 4, anchorScreenRect.minY - panelH + 6)
+
+        let p = NSPanel(
+            contentRect: NSRect(x: round(clampedX), y: round(targetY), width: round(panelW), height: round(panelH)),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+        p.collectionBehavior = [.transient, .ignoresCycle, .moveToActiveSpace]
+        p.appearance = NSAppearance(named: .darkAqua)
+
+        let menuView = DSAuroraDropdownContentView(
+            items: items,
+            needsScroll: needsScroll,
+            contentHeight: contentH,
+            onSelect: { [weak self] item in
+                self?.dismiss()
+                item.action()
+            }
+        )
+        let hv = NSHostingView(rootView: menuView)
+        hv.wantsLayer = true
+        hv.layer?.backgroundColor = NSColor.clear.cgColor
+        p.contentView = hv
+        self.panel = p
+
+        installMonitors()
+
+        if DS.Motion.shouldReduceMotion {
+            p.alphaValue = 1
+            p.orderFront(nil)
+        } else {
+            let endFrame = p.frame
+            let startFrame = NSRect(
+                x: endFrame.origin.x,
+                y: endFrame.origin.y + (openAbove ? -5 : 5),
+                width: endFrame.width,
+                height: endFrame.height
+            )
+            p.setFrame(startFrame, display: false)
+            p.alphaValue = 0
+            p.orderFront(nil)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = DS.Motion.smoothEaseOutTimingFunction
+                p.animator().alphaValue = 1
+                p.animator().setFrame(endFrame, display: true)
+            }
+        }
+    }
+
+    func dismiss(immediate: Bool = false) {
+        token &+= 1
+        let curToken = token
+        removeMonitors()
+        let cb = onCloseCallback
+        onCloseCallback = nil
+        activeOwnerID = nil
+        cb?()
+
+        guard let p = panel else { return }
+        if immediate || DS.Motion.shouldReduceMotion || !p.isVisible {
+            p.orderOut(nil)
+            panel = nil
+        } else {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.11
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                p.animator().alphaValue = 0
+            }, completionHandler: { [weak self, weak p] in
+                Task { @MainActor [weak self, weak p] in
+                    guard let self, self.token == curToken else { return }
+                    p?.orderOut(nil)
+                    if self.panel === p {
+                        self.panel = nil
+                    }
+                }
+            })
+        }
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dismiss()
+            }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { // Esc
+                    self.dismiss()
+                    return nil
+                }
+                return event
+            }
+            let loc = NSEvent.mouseLocation
+            if let frame = self.panel?.frame, frame.contains(loc) {
+                return event
+            }
+            self.dismiss()
+            return event
+        }
+    }
+
+    private func removeMonitors() {
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+    }
+}
+
+private struct DSAuroraDropdownContentView: View {
+    let items: [DSAuroraMenuItem]
+    let needsScroll: Bool
+    let contentHeight: CGFloat
+    let onSelect: (DSAuroraMenuItem) -> Void
+    @State private var hoveredID: String? = nil
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DS.Glass.Radius.lg, style: .continuous)
+        let listBody = VStack(alignment: .leading, spacing: 2) {
+            ForEach(items) { item in
+                if item.isDividerBefore {
+                    LiquidGlassHairlineDivider(horizontalInset: 6)
+                        .padding(.vertical, 3)
+                }
+                let isHov = (hoveredID == item.id)
+                Button {
+                    onSelect(item)
+                } label: {
+                    HStack(spacing: 6) {
+                        if let icon = item.icon {
+                            Image(systemName: icon)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(item.isSelected ? DS.Glass.Accent.blue : DS.Glass.Ink.secondary)
+                                .frame(width: 14)
+                        }
+                        VStack(alignment: .leading, spacing: 0.5) {
+                            Text(verbatim: item.title)
+                                .font(.system(size: 11.5, weight: item.isSelected ? .semibold : .medium))
+                                .foregroundStyle(item.isSelected ? DS.Glass.Ink.primary : DS.Glass.Ink.primary.opacity(0.88))
+                                .lineLimit(1)
+                            if let sub = item.subtitle, !sub.isEmpty {
+                                Text(verbatim: sub)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(DS.Glass.Ink.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 6)
+                        if item.isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(DS.Glass.Accent.blue)
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: DS.Glass.Radius.xs, style: .continuous)
+                            .fill(
+                                item.isSelected
+                                    ? DS.Glass.Accent.blue.opacity(0.24)
+                                    : (isHov ? Color.white.opacity(0.09) : Color.clear)
+                            )
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .dsPointingHand()
+                .onHover { h in
+                    hoveredID = h ? item.id : (hoveredID == item.id ? nil : hoveredID)
+                }
+            }
+        }
+        .padding(6)
+
+        Group {
+            if needsScroll {
+                ScrollView(.vertical, showsIndicators: true) {
+                    listBody
+                }
+            } else {
+                listBody
+            }
+        }
+        .frame(height: contentHeight, alignment: .top)
+        .background(
+            ZStack {
+                shape.fill(Color(red: 0.068, green: 0.092, blue: 0.155, opacity: 0.96))
+                LiquidGlassAuroraBackdrop(intensity: 0.72)
+                    .clipShape(shape)
+            }
+        )
+        .overlay(
+            shape.strokeBorder(DS.Glass.Border.windowTopLitGradient(highContrast: false), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.45), radius: 10, x: 0, y: 5)
+        .padding(10)
+    }
+}
+
+private struct DSAuroraAnchorBridge: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        DispatchQueue.main.async { onResolve(v) }
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { onResolve(nsView) }
+    }
+}
+
+struct DSAuroraDropdownMenu<Label: View>: View {
+    let items: [DSAuroraMenuItem]
+    var width: CGFloat = 196
+    var alignTrailing: Bool = false
+    @ViewBuilder let label: (_ isOpen: Bool) -> Label
+
+    @State private var ownerID = UUID()
+    @State private var isOpen = false
+    @State private var anchorNSView: NSView? = nil
+
+    var body: some View {
+        Button {
+            guard let anchor = anchorNSView else { return }
+            DSAuroraDropdownPresenter.shared.toggle(
+                ownerID: ownerID,
+                anchorView: anchor,
+                width: width,
+                alignTrailing: alignTrailing,
+                items: items,
+                onClose: {
+                    withAnimation(DS.Motion.hoverMicro) {
+                        isOpen = false
+                    }
+                }
+            )
+            withAnimation(DS.Motion.hoverMicro) {
+                isOpen = DSAuroraDropdownPresenter.shared.isOpen(for: ownerID)
+            }
+        } label: {
+            label(isOpen)
+        }
+        .buttonStyle(.plain)
+        .dsPointingHand()
+        .background(
+            DSAuroraAnchorBridge { view in
+                if anchorNSView !== view {
+                    anchorNSView = view
+                }
+            }
+        )
+        .onDisappear {
+            if DSAuroraDropdownPresenter.shared.isOpen(for: ownerID) {
+                DSAuroraDropdownPresenter.shared.dismiss(immediate: true)
+            }
+        }
     }
 }
 

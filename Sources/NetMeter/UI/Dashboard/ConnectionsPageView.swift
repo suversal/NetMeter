@@ -221,47 +221,45 @@ struct ConnectionsPageView: View {
                     options: TypeFilter.allCases.map { DSSegmentedOption($0, $0.rawValue) }
                 )
 
-                Menu {
-                    Button {
-                        selectedAppProcess = "__ALL__"
-                    } label: {
-                        if selectedAppProcess == "__ALL__" {
-                            Label("全部应用", systemImage: "checkmark")
-                        } else {
-                            Text("全部应用")
+                let appFilterItems: [DSAuroraMenuItem] = {
+                    var list: [DSAuroraMenuItem] = [
+                        DSAuroraMenuItem(id: "__ALL__", title: "全部应用", icon: "square.grid.2x2", isSelected: selectedAppProcess == "__ALL__") {
+                            selectedAppProcess = "__ALL__"
                         }
-                    }
-                    if !curApps.isEmpty {
-                        Divider()
-                        ForEach(curApps, id: \.proc) { item in
-                            Button {
+                    ]
+                    for (idx, item) in curApps.enumerated() {
+                        list.append(
+                            DSAuroraMenuItem(
+                                id: item.proc,
+                                title: item.name,
+                                isSelected: selectedAppProcess == item.proc,
+                                isDividerBefore: idx == 0
+                            ) {
                                 selectedAppProcess = item.proc
-                            } label: {
-                                if selectedAppProcess == item.proc {
-                                    Label(item.name, systemImage: "checkmark")
-                                } else {
-                                    Text(verbatim: item.name)
-                                }
                             }
-                        }
+                        )
                     }
                     if sourceConnections.contains(where: \.viaProxy) {
-                        Divider()
-                        Button {
-                            showRawProxyCoreConns.toggle()
-                        } label: {
-                            if showRawProxyCoreConns {
-                                Label("同时显示代理内核底层连接", systemImage: "checkmark")
-                            } else {
-                                Text("同时显示代理内核底层连接")
+                        list.append(
+                            DSAuroraMenuItem(
+                                id: "__RAW_PROXY__",
+                                title: "同时显示代理内核底层连接",
+                                icon: "network.badge.shield.half.filled",
+                                isSelected: showRawProxyCoreConns,
+                                isDividerBefore: true
+                            ) {
+                                showRawProxyCoreConns.toggle()
                             }
-                        }
+                        )
                     }
-                } label: {
+                    return list
+                }()
+
+                DSAuroraDropdownMenu(items: appFilterItems, width: 220, alignTrailing: false) { isOpen in
                     HStack(spacing: 4) {
                         Image(systemName: "app.badge")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isOpen ? DS.Glass.Accent.blue : .secondary)
                         Text(verbatim: selectedAppDisplayLabel(curApps))
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
@@ -269,18 +267,19 @@ struct ConnectionsPageView: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isOpen ? 180 : 0))
                     }
                     .padding(.horizontal, 8.5)
                     .frame(height: 26)
-                    .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    .background(
+                        isOpen ? DS.Glass.Accent.blue.opacity(0.18) : DS.Colors.subtleFill(colorScheme),
+                        in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                            .strokeBorder(DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
+                            .strokeBorder(isOpen ? DS.Glass.Accent.blue.opacity(0.45) : DS.Colors.cardBorder(colorScheme), lineWidth: 0.8)
                     )
                 }
-                .menuStyle(.borderlessButton)
-                .buttonStyle(.plain)
-                .dsPointingHand()
                 .fixedSize(horizontal: true, vertical: false)
 
                 Text(verbatim: "\(filteredConnectionCount) 条")
@@ -542,6 +541,8 @@ struct ConnectionsPageView: View {
                 }
                 .width(min: 78, ideal: 90, max: 130)
             }
+            .scrollContentBackground(.hidden)
+            .alternatingRowBackgrounds(colorScheme == .dark ? .disabled : .enabled)
             .environment(\.defaultMinListRowHeight, 42)
         }
     }
@@ -711,6 +712,8 @@ struct ConnectionsPageView: View {
                 }
                 .width(min: 155, ideal: 175, max: 210)
             }
+            .scrollContentBackground(.hidden)
+            .alternatingRowBackgrounds(colorScheme == .dark ? .disabled : .enabled)
         }
     }
 

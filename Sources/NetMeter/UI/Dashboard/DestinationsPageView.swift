@@ -434,6 +434,9 @@ struct DestinationsPageView: View {
             }
             .width(min: 82, ideal: 88, max: 116)
         }
+        .scrollContentBackground(.hidden)
+        .alternatingRowBackgrounds(colorScheme == .dark ? .disabled : .enabled)
+        .dsAuroraTableStyle(selectionKey: selectedDestID, colorScheme: colorScheme)
     }
 
     private var groupedDimensionTable: some View {
@@ -496,6 +499,9 @@ struct DestinationsPageView: View {
             }
             .width(min: 130, ideal: 165, max: 240)
         }
+        .scrollContentBackground(.hidden)
+        .alternatingRowBackgrounds(colorScheme == .dark ? .disabled : .enabled)
+        .dsAuroraTableStyle(selectionKey: selectedGroupID, colorScheme: colorScheme)
     }
 
     private var filterSubbar: some View {
@@ -955,7 +961,16 @@ private struct SiteMonitorDetailSheet: View {
             }
         }
         .frame(width: 900, height: 640)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(
+            ZStack {
+                if colorScheme == .dark {
+                    Color(red: 0.082, green: 0.102, blue: 0.150)
+                    LiquidGlassAuroraBackdrop(intensity: 0.95)
+                } else {
+                    Color(nsColor: .windowBackgroundColor)
+                }
+            }
+        )
         .onAppear { reloadData(flushFirst: true) }
         .onChange(of: appState.dbFlushGeneration) { _, _ in reloadData(flushFirst: false) }
     }
