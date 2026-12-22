@@ -282,10 +282,12 @@ enum Fmt {
     }
 
     /// Wi‑Fi SSID 隐私打码辅助（如 "HomeWiFi_5G" -> "Ho•••5G"）
-    static func maskSSID(_ ssid: String, masked: Bool) -> String {
-        guard masked else { return ssid }
+    static func maskSSID(_ ssid: String, masked: Bool, preservePlaceholders: Bool = true) -> String {
+        guard masked, !ssid.isEmpty else { return ssid }
         let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != "—", trimmed != "Wi-Fi", trimmed != "Wi‑Fi", !trimmed.contains("未连接") else {
+        // 导出时即使名称恰好包含“未连接”等界面占位文案，也按真实 SSID 处理。
+        if preservePlaceholders && (trimmed.isEmpty || trimmed == "—" || trimmed == "Wi-Fi"
+            || trimmed == "Wi‑Fi" || trimmed.contains("未连接")) {
             return ssid
         }
         if trimmed.count <= 2 { return "•••" }
@@ -424,14 +426,11 @@ enum TimeBucket {
         return (t / 60) * 60
     }
 
-    /// 基于绝对纪元小时或半小时时区边界精确取整（避免夏令时秋季回拨日两个 01:xx 小时坍缩进同一小时键）
+    /// 从当地日界线按实际经过的秒数取整，和小时图使用同一起点，保留回拨的两个同名小时。
     static func startOfHour(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int {
-        let ts = Int(date.timeIntervalSince1970)
-        let tzOffset = calendar.timeZone.secondsFromGMT(for: date)
-        let subHourRemainder = ((tzOffset % 3600) + 3600) % 3600
-        let shifted = ts - subHourRemainder
-        let floored = shifted >= 0 ? (shifted / 3600) * 3600 : ((shifted - 3599) / 3600) * 3600
-        return floored + subHourRemainder
+        let start = startOfDay(date, calendar: calendar)
+        let elapsed = Int(date.timeIntervalSince1970 - Double(start))
+        return start + (elapsed / 3600) * 3600
     }
 
     static func startOfDay(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int {
@@ -439,9 +438,25 @@ enum TimeBucket {
     }
 
     static func endOfDay(_ date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int {
-        let start = calendar.startOfDay(for: date)
-        let next = calendar.date(byAdding: .day, value: 1, to: start) ?? date.addingTimeInterval(86400)
+        let next = calendar.dateInterval(of: .day, for: date)?.end ?? date.addingTimeInterval(86400)
         return Int(next.timeIntervalSince1970)
+    }
+
+    /// 从给定的小时边界开始。按当地日历查询时每天重新对齐，兼容只拨动半小时的夏令时。
+    static func hourStarts(from start: Int, to end: Int, calendar: Calendar = .autoupdatingCurrent) -> [Int] {
+        let date = Date(timeIntervalSince1970: TimeInterval(start))
+        guard start == startOfDay(date, calendar: calendar) else {
+            return Array(stride(from: start, to: end, by: 3600))
+        }
+        var result: [Int] = []
+        var cursor = start
+        while cursor < end {
+            let dayEnd = endOfDay(Date(timeIntervalSince1970: TimeInterval(cursor)), calendar: calendar)
+            let limit = dayEnd > cursor ? min(end, dayEnd) : end
+            result.append(contentsOf: stride(from: cursor, to: limit, by: 3600))
+            cursor = limit
+        }
+        return result
     }
 
     /// 枚举当日全部真实物理小时桶（平日在 24 个，夏令时春进 23 个、秋退 25 个且重复小时自动标注 `01:00+`）
@@ -455,12 +470,10 @@ enum TimeBucket {
 
         var seenLabels = Set<String>()
         var out: [(Int, String)] = []
-        var cur = dayStart
-        while cur < dayEnd {
+        for cur in hourStarts(from: dayStart, to: dayEnd, calendar: calendar) {
             let rawLabel = fmt.string(from: Date(timeIntervalSince1970: TimeInterval(cur)))
             let finalLabel = seenLabels.insert(rawLabel).inserted ? rawLabel : "\(rawLabel)+"
             out.append((cur, finalLabel))
-            cur += 3600
         }
         return out
     }

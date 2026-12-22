@@ -294,23 +294,27 @@ enum TrafficExporter {
             }
         }
 
-        let knownLocations = db.fetchAllLocationsForExport()
-        let filteredHours = db.queryAllTotalsHoursForExport(locationFilter: locationFilter)
-        let dailySummary = makeDailyRecords(from: filteredHours)
-        let appBreakdown = makeAppRecords(from: mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides))
+        let exportFullArchive = includeAllLocations || locationFilter == .allLocations
+        let detailScope: LocationFilterSelection = exportFullArchive ? .allLocations : locationFilter
+        guard let input = db.withReadSnapshot({
+            let locations = db.fetchAllLocationsForExport(locationFilter: detailScope)
+            let byLocation = db.queryAllTotalsByLocationAndHourForExport(locationFilter: detailScope)
+            let detailHours = byLocation.map { (hourTs: $0.hourTs, bucket: $0.bucket) }
+            let summaryHours = locationFilter == detailScope
+                ? detailHours : db.queryAllTotalsHoursForExport(locationFilter: locationFilter)
+            let apps = mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides)
+            let detailApps = locationFilter == detailScope
+                ? apps : mergedDailyAppUsage(db: db, locationFilter: detailScope, overrides: overrides)
+            return (locations: locations, byLocation: byLocation, summaryHours: summaryHours,
+                    detailHours: detailHours, apps: apps, detailApps: detailApps)
+        }) else { return nil }
 
-        let exportFullArchive = includeAllLocations || (locationFilter == .allLocations)
-        let allLocationsHours = exportFullArchive
-            ? ((locationFilter == .allLocations) ? filteredHours : db.queryAllTotalsHoursForExport(locationFilter: .allLocations))
-            : filteredHours
-        let allLocationsDaily = exportFullArchive
-            ? ((locationFilter == .allLocations) ? dailySummary : makeDailyRecords(from: allLocationsHours))
-            : dailySummary
-        let allLocationsApps = exportFullArchive
-            ? ((locationFilter == .allLocations) ? appBreakdown : makeAppRecords(from: mergedDailyAppUsage(db: db, locationFilter: .allLocations, overrides: overrides)))
-            : appBreakdown
-
-        let rawByLocAndHour = db.queryAllTotalsByLocationAndHourForExport()
+        let knownLocations = input.locations
+        let dailySummary = makeDailyRecords(from: input.summaryHours)
+        let appBreakdown = makeAppRecords(from: input.apps)
+        let allLocationsDaily = locationFilter == detailScope ? dailySummary : makeDailyRecords(from: input.detailHours)
+        let allLocationsApps = locationFilter == detailScope ? appBreakdown : makeAppRecords(from: input.detailApps)
+        let rawByLocAndHour = input.byLocation
         var hoursByLocId: [String: [(hourTs: Int, bucket: TrafficBucket)]] = [:]
         var totalsByLocId: [String: TrafficBucket] = [:]
         for (locId, hTs, b) in rawByLocAndHour {
@@ -323,57 +327,17 @@ enum TrafficExporter {
             locMetaMap[loc.locationId] = loc
         }
 
-        func locationMatchesCurrentFilter(_ locId: String) -> Bool {
-            switch locationFilter {
-            case .allLocations:
-                return true
-            case .ispCountedOnly:
-                return locMetaMap[locId]?.includeInISP == true
-            case .hotspotOnly:
-                return locMetaMap[locId]?.includeInISP == false
-            case .single(let targetId):
-                if locId == targetId { return true }
-                if let targetName = locMetaMap[targetId]?.name, !targetName.isEmpty {
-                    return locMetaMap[locId]?.name == targetName
-                }
-                return false
-            }
-        }
-
-        let candidateLocIds = Set(locMetaMap.keys).union(totalsByLocId.keys).sorted()
-        let scopedLocIds = exportFullArchive
-            ? candidateLocIds
-            : candidateLocIds.filter { locationMatchesCurrentFilter($0) }
-
-        func sanitizeLocationName(_ rawName: String, rawSSID: String) -> String {
-            guard maskSensitiveInfo else { return rawName }
-            var out = rawName
-            if !rawSSID.isEmpty && out.contains(rawSSID) {
-                out = out.replacingOccurrences(of: rawSSID, with: Fmt.maskSSID(rawSSID, masked: true))
-            }
-            // 处理诸如「热点 (My-iPhone)」等嵌套在括号内的热点/Wi-Fi 名称（修复 #5）
-            if rawSSID.isEmpty,
-               let open = out.firstIndex(of: "("),
-               let close = out.lastIndex(of: ")"),
-               open < close {
-                let inner = String(out[out.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
-                if !inner.isEmpty {
-                    let maskedInner = Fmt.maskSSID(inner, masked: true)
-                    out.replaceSubrange(out.index(after: open)..<close, with: maskedInner)
-                }
-            }
-            return Fmt.maskIP(out, masked: true)
-        }
+        // 两类数据已由数据库的同一位置谓词筛选，包括同名位置和内部补算桶。
+        let scopedLocIds = Set(locMetaMap.keys).union(totalsByLocId.keys).sorted()
 
         let locationRecords: [LocationBreakdownRecord] = scopedLocIds.map { locId in
             let meta = locMetaMap[locId]
             let tot = totalsByLocId[locId] ?? TrafficBucket()
             let locDaily = makeDailyRecords(from: hoursByLocId[locId] ?? [])
             let rawSSID = meta?.ssid ?? ""
-            let rawName = meta?.name ?? locId
-            let outSSID = maskSensitiveInfo ? Fmt.maskSSID(rawSSID, masked: true) : rawSSID
-            let outName = sanitizeLocationName(rawName, rawSSID: rawSSID)
-            let outLocId = (maskSensitiveInfo && locId.contains(":")) ? Fmt.maskMAC(locId, masked: true) : locId
+            let outSSID = Fmt.maskSSID(rawSSID, masked: maskSensitiveInfo, preservePlaceholders: false)
+            let outLocId = meta?.exportField(locId, masked: maskSensitiveInfo) ?? Fmt.maskIP(locId, masked: maskSensitiveInfo)
+            let outName = meta?.exportDisplayName(masked: maskSensitiveInfo) ?? outLocId
             return LocationBreakdownRecord(
                 locationId: outLocId,
                 name: outName,
@@ -394,13 +358,16 @@ enum TrafficExporter {
         }
 
         let rawScopeDesc = scopeLabel(for: locationFilter, locations: knownLocations)
-        let outScopeDesc = maskSensitiveInfo ? Fmt.maskIP(Fmt.maskSSID(rawScopeDesc, masked: true), masked: true) : rawScopeDesc
+        let lookupKey = locationFilter.storageKey
+        let outFilter = locMetaMap[lookupKey]?.exportField(lookupKey, masked: maskSensitiveInfo)
+            ?? Fmt.maskIP(lookupKey, masked: maskSensitiveInfo)
+        let outScopeDesc = Fmt.maskSSID(rawScopeDesc, masked: maskSensitiveInfo, preservePlaceholders: false)
 
         let payload = ExportPayload(
             app: "NetMeter",
             version: "3.5.0",
             exportedAt: Date(),
-            locationFilter: locationFilter.storageKey,
+            locationFilter: outFilter,
             exportScope: exportFullArchive ? "all_locations_archive" : "filtered_scope_only",
             privacyMasked: maskSensitiveInfo,
             locationScopeDescription: outScopeDesc,

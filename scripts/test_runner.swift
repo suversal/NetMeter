@@ -627,6 +627,8 @@ private func runCoreRegressionSuite() async {
         }
     }
 
+    await ExportAndTimeTests.run()
+
     // 21. CCMonitor Capabilities: Native 20B STUN Codec, Zero-Plaintext Env Masking, Multi-TZ Safeguard & Reversible Clash Netblock YAML
     do {
         // 21a. RFC 5389 STUN 20-byte request & XOR-MAPPED-ADDRESS IPv4 / IPv6 decoding

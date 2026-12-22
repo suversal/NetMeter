@@ -843,16 +843,21 @@ final class Database: @unchecked Sendable {
         sqlite3_step(stmt)
     }
 
-    func fetchAllLocationsForExport() -> [NetworkLocationRecord] {
-        queryAllLocationsRaw()
+    func fetchAllLocationsForExport(locationFilter: LocationFilterSelection = .allLocations) -> [NetworkLocationRecord] {
+        queryAllLocationsRaw(locationFilter: locationFilter)
     }
 
-    private func queryAllLocationsRaw() -> [NetworkLocationRecord] {
+    private func queryAllLocationsRaw(locationFilter: LocationFilterSelection = .allLocations) -> [NetworkLocationRecord] {
         withReadConnection([]) { db in
-            let sql = "SELECT location_id, name, ssid, gateway_mac, interface_name, include_in_isp, created_ts, last_seen_ts FROM locations ORDER BY last_seen_ts DESC;"
+            let filter = locationSQLClause(for: locationFilter, paramIndex: 1)
+            let sql = """
+            SELECT location_id, name, ssid, gateway_mac, interface_name, include_in_isp, created_ts, last_seen_ts
+            FROM locations WHERE \(filter.clause) ORDER BY last_seen_ts DESC;
+            """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
             defer { sqlite3_finalize(stmt) }
+            if let loc = filter.bindLoc { bindText(stmt, 1, loc) }
             var out: [NetworkLocationRecord] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 out.append(NetworkLocationRecord(
@@ -878,10 +883,9 @@ final class Database: @unchecked Sendable {
         switch filter {
         case .allLocations:
             return ("1=1", nil)
-        case .ispCountedOnly:
-            return ("\(columnName) IN (SELECT location_id FROM locations WHERE include_in_isp = 1 AND location_id != 'loc_unattributed_gap')", nil)
-        case .hotspotOnly:
-            return ("\(columnName) IN (SELECT location_id FROM locations WHERE include_in_isp = 0 AND location_id != 'loc_unattributed_gap')", nil)
+        case .ispCountedOnly, .hotspotOnly:
+            let included = filter == .ispCountedOnly ? 1 : 0
+            return ("\(columnName) IN (SELECT location_id FROM locations WHERE include_in_isp = \(included) AND location_id NOT IN ('loc_unattributed_gap', 'loc_offline'))", nil)
         case .single(let locId):
             // 自动聚合同名网络环境的所有历史拆分 location_id，既消除重复菜单项又不丢失任何一字节历史流量
             let normExpr = "TRIM(REPLACE(REPLACE(REPLACE(REPLACE(name, '（', '('), '）', ')'), ' (', '('), '(', ' ('))"
@@ -1750,6 +1754,7 @@ final class Database: @unchecked Sendable {
         from startTs: Int,
         to endTs: Int,
         locationFilter: LocationFilterSelection,
+        calendar: Calendar = .autoupdatingCurrent,
         completion: @escaping @MainActor @Sendable ([DestinationHourlyPoint], [DestinationAppSlice]) -> Void
     ) {
         let clean = domainPattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1759,8 +1764,13 @@ final class Database: @unchecked Sendable {
         }
         readQueue.async { [weak self] in
             guard let self else { return }
-            let points = self.queryDestinationHourlyRaw(domain: clean, from: startTs, to: endTs, locationFilter: locationFilter)
-            let apps = self.queryDestinationAppsRaw(domain: clean, from: startTs, to: endTs, locationFilter: locationFilter)
+            let through = min(endTs, Int(Date().timeIntervalSince1970) + 1)
+            let (points, apps): ([DestinationHourlyPoint], [DestinationAppSlice]) = self.withReadSnapshot {
+                let points = self.queryDestinationHourlyRaw(domain: clean, from: startTs, to: through,
+                                                            locationFilter: locationFilter, calendar: calendar)
+                let apps = self.queryDestinationAppsRaw(domain: clean, from: startTs, to: through, locationFilter: locationFilter)
+                return (points, apps)
+            } ?? ([], [])
             DispatchQueue.main.async { completion(points, apps) }
         }
     }
@@ -1769,7 +1779,8 @@ final class Database: @unchecked Sendable {
         domain: String,
         from startTs: Int,
         to endTs: Int,
-        locationFilter: LocationFilterSelection
+        locationFilter: LocationFilterSelection,
+        calendar: Calendar
     ) -> [DestinationHourlyPoint] {
         withReadConnection([]) { db in
             let locCond = locationSQLClause(for: locationFilter)
@@ -1796,19 +1807,18 @@ final class Database: @unchecked Sendable {
             bindText(stmt, paramWildIdx, "%.\(domain)")
             bindText(stmt, paramProxyIdx1, "\(domain) (代理节点)")
             bindText(stmt, paramProxyIdx2, "\(domain)(代理节点)")
-            var map: [Int: (up: UInt64, down: UInt64)] = [:]
+            var out = TimeBucket.hourStarts(from: startTs, to: endTs, calendar: calendar).map {
+                DestinationHourlyPoint(hourTs: $0, wanUp: 0, wanDown: 0)
+            }
+            guard !out.isEmpty else { return [] }
+            // SQL 已按时间升序。同一时间段内可能含有在其他时区写入的不同小时键。
+            var index = 0
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let h = Int(sqlite3_column_int64(stmt, 0))
-                map[h] = (colU64(stmt, 1), colU64(stmt, 2))
-            }
-            let alignedStart = (startTs / 3600) * 3600
-            let alignedEnd = min(endTs, ((Int(Date().timeIntervalSince1970) / 3600) + 1) * 3600)
-            var out: [DestinationHourlyPoint] = []
-            var h = alignedStart
-            while h < alignedEnd {
-                let vals = map[h] ?? (0, 0)
-                out.append(DestinationHourlyPoint(hourTs: h, wanUp: vals.up, wanDown: vals.down))
-                h += 3600
+                while index + 1 < out.count && out[index + 1].hourTs <= h { index += 1 }
+                let previous = out[index]
+                out[index] = DestinationHourlyPoint(hourTs: previous.hourTs,
+                    wanUp: previous.wanUp &+ colU64(stmt, 1), wanDown: previous.wanDown &+ colU64(stmt, 2))
             }
             return out
         }
@@ -2026,6 +2036,20 @@ final class Database: @unchecked Sendable {
             }
 
             DispatchQueue.main.async { completion(out) }
+        }
+    }
+
+    /// 让分次查询的汇总、应用和位置明细看到同一份 WAL 快照。
+    func withReadSnapshot<T>(_ work: () -> T) -> T? {
+        withReadConnection(nil) { db in
+            if sqlite3_get_autocommit(db) == 0 { return work() }
+            guard sqlite3_exec(db, "BEGIN DEFERRED;", nil, nil, nil) == SQLITE_OK else { return nil }
+            let result = work()
+            guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                return nil
+            }
+            return result
         }
     }
 
@@ -3171,16 +3195,20 @@ final class Database: @unchecked Sendable {
         }
     }
 
-    func queryAllTotalsByLocationAndHourForExport() -> [(locationId: String, hourTs: Int, bucket: TrafficBucket)] {
+    func queryAllTotalsByLocationAndHourForExport(
+        locationFilter: LocationFilterSelection = .allLocations
+    ) -> [(locationId: String, hourTs: Int, bucket: TrafficBucket)] {
         withReadConnection([]) { db in
+            let filter = locationSQLClause(for: locationFilter, paramIndex: 1)
             let sql = """
             SELECT location_id, hour_ts, wan_up, wan_down, lan_up, lan_down, total_up, total_down, idle_wan_up, idle_wan_down
-            FROM totals_hour
+            FROM totals_hour WHERE \(filter.clause)
             ORDER BY location_id ASC, hour_ts ASC;
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
             defer { sqlite3_finalize(stmt) }
+            if let loc = filter.bindLoc { bindText(stmt, 1, loc) }
             var list: [(String, Int, TrafficBucket)] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 list.append((
