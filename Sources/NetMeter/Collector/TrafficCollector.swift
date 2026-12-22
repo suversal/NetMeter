@@ -34,6 +34,7 @@ struct CollectorLiveSnapshot: Sendable {
     var sampledProcessRates: LiveProcessRates? = nil
     let discoveredProxyPorts: [Int]
     let nettopAvailable: Bool
+    var lastConnectionSampleAt: Date? = nil
     let networkSummary: NetworkSummary
     let cumulative64: [String: IfStat]
     let bootTime: Int
@@ -64,7 +65,13 @@ final class TrafficCollector: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.local.netmeter.collector", qos: .utility)
     private let flowQueue = DispatchQueue(label: "com.local.netmeter.flow", qos: .utility)
     private let envQueue = DispatchQueue(label: "com.local.netmeter.collector.env", qos: .utility)
+    #if NETMETER_TESTS
+    private let interfaceSampler = InterfaceSampler(
+        sysctlProvider: { [:] }, netstatProvider: { [:] }, bootTimeProvider: { 1000 }
+    )
+    #else
     private let interfaceSampler = InterfaceSampler()
+    #endif
     private let flowSampler = FlowSampler()
     private let eventDetector = UploadEventDetector()
 
@@ -123,7 +130,9 @@ final class TrafficCollector: @unchecked Sendable {
     private var cachedPendingAttrsByLoc: [String: [String: Database.ProxyAttributionRecord]] = [:]
 
     private var cachedConnections: [ActiveConnection] = []
+    private var lastConnectionSampleAt: Date?
     private var cachedLiveProxyRates: [LiveProcessRateItem] = []
+    private var cachedProcessRates: LiveProcessRates?
     private var cachedDiscoveredProxyPorts: [Int] = ProxyDetector.defaultProxyPorts.compactMap(Int.init).sorted()
     private var cachedNettopAvailable: Bool = true
     private var cachedNetwork: NetworkSummary = .placeholder
@@ -305,6 +314,11 @@ final class TrafficCollector: @unchecked Sendable {
         }
     }
 
+    /// 将查询回调排在已经开始的写库及其快照之后。读库本身仍在独立的读队列执行。
+    func afterPendingWrites(_ completion: @escaping @MainActor @Sendable () -> Void) {
+        queue.async { DispatchQueue.main.async { completion() } }
+    }
+
     func flushPendingAsync(finalizeEvents: Bool = false, completion: (@MainActor @Sendable () -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else {
@@ -318,7 +332,14 @@ final class TrafficCollector: @unchecked Sendable {
                     self.eventDetector.finalizeIfNeeded(db: self.db)
                     self.latestOngoingEvent = nil
                 }
-                _ = self.flushLocked()
+                let committed = self.flushLocked()
+                // 快照和 completion 顺序投递到主队列，刷新不会再读取已提交的待写批次。
+                self.emitSnapshotLocked(
+                    totalUpRate: self.rateRing.last?.totalUpRate ?? 0,
+                    totalDownRate: self.rateRing.last?.totalDownRate ?? 0,
+                    isIdle: IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds),
+                    didFlush: committed
+                )
             }
             if let completion {
                 DispatchQueue.main.async { completion() }
@@ -331,9 +352,9 @@ final class TrafficCollector: @unchecked Sendable {
             guard let self, !self.isShuttingDown else { return }
             let wakeRes = self.interfaceSampler.reconcileAfterWake()
             self.recordInterfaceDeltaLocked(wakeRes)
-            _ = self.flushLocked()
+            let committed = self.flushLocked()
             let idle = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
-            self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: idle, didFlush: true)
+            self.emitSnapshotLocked(totalUpRate: 0, totalDownRate: 0, isIdle: idle, didFlush: committed)
             self.triggerEnvironmentRefreshAsync(delay: 0.05)
         }
     }
@@ -401,17 +422,13 @@ final class TrafficCollector: @unchecked Sendable {
                 self.pendingTodayAttrsDirty = true
                 self.pendingDestHours.removeAll()
                 self.recentProxyClientSlices.removeAll()
-                self.cachedConnections.removeAll()
-                self.cachedLiveProxyRates.removeAll()
+                self.clearLiveFlowLocked()
+                self.lastConnectionSampleAt = nil
                 self.eventDetector.reset()
                 self.latestOngoingEvent = nil
                 self.windowIfUpBudget = 0
                 self.windowIfDownBudget = 0
                 self.windowSliceShares.removeAll()
-                self.latestWanUpRate = 0
-                self.latestWanDownRate = 0
-                self.latestLanUpRate = 0
-                self.latestLanDownRate = 0
 
                 let now = Date()
                 self.sinceDate = now
@@ -481,6 +498,16 @@ final class TrafficCollector: @unchecked Sendable {
         flushTimer = t2
     }
 
+    private func clearLiveFlowLocked() {
+        cachedConnections.removeAll()
+        cachedLiveProxyRates.removeAll()
+        cachedProcessRates = nil
+        latestWanUpRate = 0
+        latestWanDownRate = 0
+        latestLanUpRate = 0
+        latestLanDownRate = 0
+    }
+
     private func tickLocked() {
         guard !isShuttingDown else { return }
         let ifRes = interfaceSampler.sample()
@@ -504,8 +531,10 @@ final class TrafficCollector: @unchecked Sendable {
             targetFlowInterval = 2.0
         }
 
-        let hasMeaningfulTraffic = (windowIfUpBudget &+ windowIfDownBudget) >= 512 || (ifRes.deltaUp &+ ifRes.deltaDown) >= 512
-        if !skipBackgroundFlow && !isFlowSampling && hasMeaningfulTraffic && elapsedFlow >= (targetFlowInterval - 0.15) && flowSampler.prepareOrHasReadySample() {
+        let hasMeaningfulTraffic = (windowIfUpBudget &+ windowIfDownBudget) >= 512
+        // 最后一条连接关闭时可能没有新字节，仍需消费流中已经到达的空帧。
+        let needFlow = hasMeaningfulTraffic || !cachedConnections.isEmpty || !cachedLiveProxyRates.isEmpty
+        if !skipBackgroundFlow && !isFlowSampling && needFlow && elapsedFlow >= (targetFlowInterval - 0.15) && flowSampler.prepareOrHasReadySample() {
             isFlowSampling = true
             let snapBudgetUp = windowIfUpBudget
             let snapBudgetDown = windowIfDownBudget
@@ -535,7 +564,16 @@ final class TrafficCollector: @unchecked Sendable {
                         return
                     }
                     var flowRes = rawFlow
-                    self.cachedNettopAvailable = flowRes.nettopAvailable
+                    if flowRes.waitingForFrame {
+                        // 没有消费新帧，物理窗口也应留给下一次采样。
+                        self.windowIfUpBudget &+= snapBudgetUp
+                        self.windowIfDownBudget &+= snapBudgetDown
+                        var restoredSlices = snapSlices
+                        for slice in self.windowSliceShares { self.appendOrMergeSlice(slice, into: &restoredSlices) }
+                        self.windowSliceShares = restoredSlices
+                        self.isFlowSampling = false
+                        return
+                    }
                     if !flowRes.discoveredProxyPorts.isEmpty {
                         self.cachedDiscoveredProxyPorts = flowRes.discoveredProxyPorts
                     }
@@ -556,18 +594,6 @@ final class TrafficCollector: @unchecked Sendable {
                     self.clampFlowToInterfaceBudget(&flowRes, budgetUp: totalBudgetUp, budgetDown: totalBudgetDown)
                     self.lastFlowSampleAt = flowRes.now
                     let safeDt = max(0.25, flowRes.dt)
-                    self.cachedLiveProxyRates = flowRes.proxyClientDeltas.values.map { item in
-                        let disp = AppResolver.shared.displayName(for: item.process, bundleId: item.bundleId, path: item.path)
-                        return LiveProcessRateItem(
-                            process: item.process,
-                            displayName: disp,
-                            bundleId: item.bundleId,
-                            path: item.path,
-                            upRate: Double(item.upBytes) / safeDt,
-                            downRate: Double(item.downBytes) / safeDt,
-                            isProxied: true
-                        )
-                    }
                     let idleNow = IdleDetector.shared.isUserIdle(thresholdSeconds: self.settings.idleThresholdSeconds)
                     let (eventApps, eventDests) = self.recordFlowDeltaLocked(
                         flowRes,
@@ -605,6 +631,7 @@ final class TrafficCollector: @unchecked Sendable {
             lastActiveTrafficAt = ifRes.now
         } else if ifRes.now.timeIntervalSince(lastActiveTrafficAt) >= 30.0 {
             // 连续 30 秒无有效流量时自动休眠常驻 nettop 流进程，保持纯空载 0% 额外 CPU
+            clearLiveFlowLocked()
             flowQueue.async { [flowSampler] in
                 flowSampler.suspendStreaming()
             }
@@ -929,20 +956,32 @@ final class TrafficCollector: @unchecked Sendable {
         fallbackLocationId: String,
         isIdle: Bool
     ) -> (eventApps: [UploadEventAppSlice], eventDests: [UploadEventDestSlice]) {
-        if !res.activeConnections.isEmpty || (res.wanUpDelta == 0 && res.wanDownDelta == 0 && res.lanUpDelta == 0 && res.lanDownDelta == 0 && cachedConnections.isEmpty) {
-            cachedConnections = res.activeConnections
+        guard !res.waitingForFrame else { return ([], []) }
+        cachedNettopAvailable = res.nettopAvailable
+        guard res.nettopAvailable else {
+            clearLiveFlowLocked()
+            return ([], [])
         }
-        if res.nettopAvailable {
-            latestWanUpRate = Double(res.wanUpDelta) / res.dt
-            latestWanDownRate = Double(res.wanDownDelta) / res.dt
-            latestLanUpRate = Double(res.lanUpDelta) / res.dt
-            latestLanDownRate = Double(res.lanDownDelta) / res.dt
-        } else {
-            latestWanUpRate = 0
-            latestWanDownRate = 0
-            latestLanUpRate = 0
-            latestLanDownRate = 0
+        lastConnectionSampleAt = res.now
+        cachedConnections = res.activeConnections
+        let dt = max(0.2, res.dt)
+        cachedLiveProxyRates = res.proxyClientDeltas.values.map { item in
+            LiveProcessRateItem(
+                process: item.process,
+                displayName: AppResolver.shared.displayName(for: item.process, bundleId: item.bundleId, path: item.path),
+                bundleId: item.bundleId, path: item.path,
+                upRate: Double(item.upBytes) / dt, downRate: Double(item.downBytes) / dt,
+                isProxied: true
+            )
         }
+        latestWanUpRate = Double(res.wanUpDelta) / dt
+        latestWanDownRate = Double(res.wanDownDelta) / dt
+        latestLanUpRate = Double(res.lanUpDelta) / dt
+        latestLanDownRate = Double(res.lanDownDelta) / dt
+        cachedProcessRates = LiveProcessRates(
+            connections: cachedConnections, proxied: cachedLiveProxyRates,
+            wanUp: latestWanUpRate, wanDown: latestWanDownRate
+        )
 
         if !res.proxyClientDeltas.isEmpty {
             recentProxyClientSlices.append((res.now, res.proxyClientDeltas))
@@ -1547,8 +1586,36 @@ final class TrafficCollector: @unchecked Sendable {
         return committed
     }
 
-    private func emitSnapshotLocked(totalUpRate: Double, totalDownRate: Double, isIdle: Bool, didFlush: Bool) {
+    #if NETMETER_TESTS
+    /// 在真实采集队列上回放离线样本，复用正式的缓存、账本、设置同步和快照发布路径。
+    @discardableResult
+    func replaySample(
+        interface: InterfaceSampleResult? = nil, flow: FlowSampleOutput? = nil,
+        location: NetworkLocationRecord? = nil, history: [RatePoint]? = nil
+    ) -> CollectorLiveSnapshot {
+        queue.sync {
+            if let location { currentLocation = location }
+            if let history { rateRing = history }
+            if let interface { recordInterfaceDeltaLocked(interface) }
+            if let flow {
+                _ = recordFlowDeltaLocked(flow, slices: [], fallbackLocationId: currentLocation.locationId, isIdle: false)
+            }
+            return emitSnapshotLocked(
+                totalUpRate: interface?.totalUpRate ?? 0, totalDownRate: interface?.totalDownRate ?? 0,
+                isIdle: false, didFlush: false
+            )
+        }
+    }
+    #endif
+
+    @discardableResult
+    private func emitSnapshotLocked(totalUpRate: Double, totalDownRate: Double, isIdle: Bool, didFlush: Bool) -> CollectorLiveSnapshot {
         let now = Date()
+        // 自适应模式最长间隔为 20 秒。流停滞或进入后台极低功耗时不再发布旧连接。
+        if (!isUIVisible && settings.flowRefreshMode == .ultraLowPower)
+            || lastConnectionSampleAt.map({ now.timeIntervalSince($0) > 30 }) == true {
+            clearLiveFlowLocked()
+        }
         let dayStart = TimeBucket.startOfDay(now)
         let dayEnd = TimeBucket.endOfDay(now)
         if cachedPendingDayStart != dayStart {
@@ -1559,7 +1626,8 @@ final class TrafficCollector: @unchecked Sendable {
         }
 
         let includeFullUI = isUIVisible || didFlush
-        if pendingTodayHoursDirty && (includeFullUI || settings.alertsEnabled) {
+        let includePendingTotals = includeFullUI || settings.alertsEnabled || settings.alertIdleSummaryEnabled
+        if pendingTodayHoursDirty && includePendingTotals {
             cachedPendingTodayByLoc.removeAll(keepingCapacity: true)
             for (k, b) in pendingHours where k.hourTs >= dayStart && k.hourTs < dayEnd {
                 cachedPendingTodayByLoc[k.locationId, default: TrafficBucket()].add(b)
@@ -1610,7 +1678,7 @@ final class TrafficCollector: @unchecked Sendable {
             pendingTodayAttrsDirty = false
         }
 
-        let needRateRing = includeFullUI || settings.menuBarMode == .graphAndDualLine
+        let menuHistory = settings.menuBarMode == .graphAndDualLine && !includeFullUI
         let lastPt = rateRing.last
         let snap = CollectorLiveSnapshot(
             timestamp: now,
@@ -1622,15 +1690,18 @@ final class TrafficCollector: @unchecked Sendable {
             wanDownRate: lastPt?.wanDownRate ?? 0,
             lanUpRate: lastPt?.lanUpRate ?? 0,
             lanDownRate: lastPt?.lanDownRate ?? 0,
-            rateHistory: needRateRing ? rateRing : [],
-            pendingTodayByLoc: (includeFullUI || settings.alertsEnabled) ? cachedPendingTodayByLoc : [:],
+            rateHistory: includeFullUI ? rateRing : (menuHistory ? Array(rateRing.suffix(MenuBarDisplayMode.spectrumBarCount)) : []),
+            pendingTodayByLoc: includePendingTotals ? cachedPendingTodayByLoc : [:],
             pendingTodayProcsByLoc: includeFullUI ? cachedPendingProcsByLoc : [:],
             pendingTodayProxyAttrsByLoc: includeFullUI ? cachedPendingAttrsByLoc : [:],
             ongoingEvent: latestOngoingEvent,
             activeConnections: includeFullUI ? cachedConnections : [],
             liveProxiedClientRates: includeFullUI ? cachedLiveProxyRates : [],
+            sampledProcessRates: (includeFullUI || settings.alertNewProcessHeavyTrafficEnabled || settings.hotspotGuardEnabled)
+                ? cachedProcessRates : nil,
             discoveredProxyPorts: cachedDiscoveredProxyPorts,
             nettopAvailable: cachedNettopAvailable,
+            lastConnectionSampleAt: lastConnectionSampleAt,
             networkSummary: cachedNetwork,
             cumulative64: interfaceSampler.cumulative64,
             bootTime: interfaceSampler.bootTime,
@@ -1638,5 +1709,6 @@ final class TrafficCollector: @unchecked Sendable {
             sampledTraffic: sampledTraffic
         )
         onSnapshot?(snap, didFlush)
+        return snap
     }
 }

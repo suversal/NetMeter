@@ -266,8 +266,10 @@ final class AIGuardService: ObservableObject {
         self.isStickyIPLocked = UserDefaults.standard.bool(forKey: "nm.aiguard.stickyLocked")
         self.lockedStickyIP = UserDefaults.standard.string(forKey: "nm.aiguard.stickyIP") ?? ""
 
+        #if !NETMETER_TESTS
         startEventDrivenMonitors()
         refreshNotificationAuthStatus()
+        #endif
     }
 
     // MARK: - Default Gateways

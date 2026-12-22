@@ -4,6 +4,10 @@ import UserNotifications
 /// 流量告警与 A9 每日/每周摘要通知管理器（支持持续超速检测、每周期单次配额 80%/100% 持久化预警、独立热点看门狗、每日 09:00 昨日摘要与 ISO 周报）
 @MainActor
 final class AlertManager {
+    typealias NotificationSubmission = @MainActor (
+        _ identifier: String, _ title: String, _ body: String, _ completion: (@MainActor @Sendable (Bool) -> Void)?
+    ) -> Void
+    private let submitNotification: NotificationSubmission?
     private weak var appState: AppState?
     private var highUploadBeganAt: Date? = nil
     private var highUploadLastAboveAt: Date? = nil
@@ -11,6 +15,9 @@ final class AlertManager {
     private var lastHotspotHogName: String = ""
     private var lastSentByCategory: [String: Date] = [:]
     private var firedQuotaCategories: Set<String> = []
+    // 同一配额的 80% 和 100% 串行提交；重置统计后旧回调无法再写入新状态。
+    private var pendingQuotaRequests: [String: UUID] = [:]
+    private var quotaRetryAfter: [String: Date] = [:]
     private var lastDigestCheckAt: Date = .distantPast
     private var dailyDigestInFlight = false
     private var weeklyDigestInFlight = false
@@ -34,7 +41,8 @@ final class AlertManager {
     private var lastObservedProxyIP: String = ""
     private var knownAlertSSIDs: Set<String> = []
     private var ssidBaselineLoaded: Bool = false
-    private var notifiedHeavyNewProcs: Set<String> = []
+    private var notifiedHeavyNewProcs = TrafficAppHistory()
+    private var heavyAlertDay: Int?
     private var offlineBeganAt: Date? = nil
     private var cachedQuotaDayStart: Int = -1
     private var cachedQuotaDayEnd: Int = -1
@@ -46,7 +54,8 @@ final class AlertManager {
     private let debounceInterval: TimeInterval = 30 * 60   // 30 分钟去抖
     private let highUploadDipGraceSeconds: TimeInterval = 6.0  // 1-tick (6s) 瞬时波动容差
 
-    init(appState: AppState) {
+    init(appState: AppState, submitNotification: NotificationSubmission? = nil) {
+        self.submitNotification = submitNotification
         self.appState = appState
         self.firedQuotaCategories = appState.db.loadFiredQuotaCategories()
         appState.onAlertCheckRequested = { [weak self] wanUpRate, today, cycle in
@@ -67,6 +76,8 @@ final class AlertManager {
         lastHotspotHogName = ""
         lastSentByCategory.removeAll()
         firedQuotaCategories.removeAll()
+        pendingQuotaRequests.removeAll()
+        quotaRetryAfter.removeAll()
         dailyDigestInFlight = false
         weeklyDigestInFlight = false
         lastDigestCheckAt = .distantPast
@@ -78,13 +89,14 @@ final class AlertManager {
         upTransfer = TransferTracker()
         lastObservedProxyCountry = ""
         lastObservedProxyIP = ""
-        notifiedHeavyNewProcs.removeAll()
+        notifiedHeavyNewProcs = TrafficAppHistory()
+        heavyAlertDay = nil
         offlineBeganAt = nil
         appState?.db.clearFiredQuotaAlertsAsync()
     }
 
     func requestAuthorizationIfNeeded() {
-        guard !authRequested, canUseUserNotifications else { return }
+        guard submitNotification == nil, !authRequested, canUseUserNotifications else { return }
         authRequested = true
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
@@ -93,10 +105,18 @@ final class AlertManager {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
 
-    func evaluate(wanUpRate: Double, today: TrafficBucket, cycle: TrafficBucket) {
+    private func checkNotificationAuthorization(_ completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        if submitNotification != nil { completion(true); return }
+        guard canUseUserNotifications else { completion(false); return }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async { completion(allowed) }
+        }
+    }
+
+    func evaluate(wanUpRate: Double, today: TrafficBucket?, cycle: TrafficBucket?, now: Date = Date()) {
         guard let appState else { return }
         let cfg = appState.settings
-        let now = Date()
 
         if cfg.alertsEnabled || cfg.hotspotGuardEnabled || cfg.dailySummaryNotificationEnabled || cfg.weeklySummaryNotificationEnabled {
             requestAuthorizationIfNeeded()
@@ -151,10 +171,11 @@ final class AlertManager {
         }
 
         // 2. 日/月配额 80%、100% 通知（每自然日/每账单周期最多触发一次，SQLite meta 跨重启持久化去重）
-        if cfg.alertsEnabled && cfg.quotaAlertEnabled {
+        if cfg.alertsEnabled && cfg.quotaAlertEnabled, let today, let cycle {
             let tsSec = Int(now.timeIntervalSince1970)
             if tsSec < cachedQuotaDayStart || tsSec >= cachedQuotaDayEnd || cachedQuotaBillingDay != cfg.billingStartDay {
                 cachedQuotaDayStart = TimeBucket.startOfDay(now)
+                quotaRetryAfter = quotaRetryAfter.filter { $0.value > now }
                 cachedQuotaDayEnd = TimeBucket.endOfDay(now)
                 cachedQuotaTodayKey = Fmt.dayKeyFormatter.string(from: now)
                 cachedQuotaBillingDay = cfg.billingStartDay
@@ -211,10 +232,9 @@ final class AlertManager {
         let realDown = appState.currentSessionDownBytes
         let sessionTotal = realUp &+ realDown
         let alertBytes = max(20.0, cfg.hotspotSessionAlertMB) * 1_000_000.0
-        let sessionStamp = Int(appState.sessionStartedAt.timeIntervalSince1970)
         if Double(sessionTotal) >= alertBytes {
             sendDebounced(
-                categoryKey: "hotspot_cap_\(sessionStamp)",
+                categoryKey: "hotspot_cap_\(appState.sessionID)",
                 title: "个人热点用量提醒",
                 body: "本次热点连接已使用 \(Fmt.bytes(sessionTotal))（↑\(Fmt.bytes(realUp)) · ↓\(Fmt.bytes(realDown))），请留意套餐余量。",
                 now: now
@@ -253,7 +273,7 @@ final class AlertManager {
     }
 
     private func maybeSendDailyAndWeeklyDigests(now: Date, cfg: AppSettingsData) {
-        guard canUseUserNotifications, let appState else { return }
+        guard let appState else { return }
         let cal = Calendar.autoupdatingCurrent
         let hour = cal.component(.hour, from: now)
         guard hour >= 9 else { return }
@@ -265,79 +285,76 @@ final class AlertManager {
         let todayStartDate = cal.startOfDay(for: now)
         let todayStart = Int(todayStartDate.timeIntervalSince1970)
 
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
-            let isAuthorized = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+        checkNotificationAuthorization { [weak self] isAuthorized in
             guard isAuthorized else { return }
-            DispatchQueue.main.async {
-                guard let self, let appState = self.appState else { return }
+            guard let self, let appState = self.appState else { return }
 
-                if cfg.dailySummaryNotificationEnabled && !self.dailyDigestInFlight {
-                    self.dailyDigestInFlight = true
-                    appState.db.getMetaStringAsync("last_daily_digest_day") { [weak self] lastDay in
-                        guard let self, let appState = self.appState else { return }
-                        guard lastDay != todayKey else {
+            if cfg.dailySummaryNotificationEnabled && !self.dailyDigestInFlight {
+                self.dailyDigestInFlight = true
+                appState.db.getMetaStringAsync("last_daily_digest_day") { [weak self] lastDay in
+                    guard let self, let appState = self.appState else { return }
+                    guard lastDay != todayKey else {
+                        self.dailyDigestInFlight = false
+                        return
+                    }
+                    let yStartDate = cal.date(byAdding: .day, value: -1, to: todayStartDate) ?? todayStartDate.addingTimeInterval(-86400)
+                    let yStart = Int(yStartDate.timeIntervalSince1970)
+                    appState.db.runExportOnBackgroundQueue(work: { db -> (TrafficBucket, String, Int) in
+                        let tot = db.queryTotalsRaw(from: yStart, to: todayStart, locationFilter: locFilter)
+                        let rawApps = db.queryAppUsageRaw(from: yStart, to: todayStart, locationFilter: locFilter, categoryOverrides: overrides)
+                        let proxyAttrs = db.queryProxyAttributionRaw(from: yStart, to: todayStart, locationFilter: locFilter)
+                        let merged = ProxyAttributionEngine.merge(rawProcs: rawApps, proxyAttrs: proxyAttrs, overrides: overrides)
+                        let evs = db.queryUploadEventsRaw(from: yStart, to: todayStart, locationFilter: locFilter)
+                        let topName = merged.byUpload.first?.displayName ?? merged.allActive.first?.displayName ?? "无"
+                        return (tot, topName, evs.count)
+                    }, completion: { [weak self] res in
+                        guard let self else { return }
+                        self.deliverVerifiedNotification(
+                            identifier: "netmeter.daily.\(todayKey)",
+                            title: "昨日流量摘要",
+                            body: "昨日公网上传 \(Fmt.bytes(res.0.wanUp))（空闲 \(Fmt.bytes(res.0.idleWanUp))），主要应用：\(res.1)，高上传事件 \(res.2) 次。"
+                        ) { delivered in
+                            if delivered {
+                                self.appState?.db.setMetaStringAsync("last_daily_digest_day", todayKey)
+                            }
                             self.dailyDigestInFlight = false
-                            return
                         }
-                        let yStartDate = cal.date(byAdding: .day, value: -1, to: todayStartDate) ?? todayStartDate.addingTimeInterval(-86400)
-                        let yStart = Int(yStartDate.timeIntervalSince1970)
-                        appState.db.runExportOnBackgroundQueue(work: { db -> (TrafficBucket, String, Int) in
-                            let tot = db.queryTotalsRaw(from: yStart, to: todayStart, locationFilter: locFilter)
-                            let rawApps = db.queryAppUsageRaw(from: yStart, to: todayStart, locationFilter: locFilter, categoryOverrides: overrides)
-                            let proxyAttrs = db.queryProxyAttributionRaw(from: yStart, to: todayStart, locationFilter: locFilter)
-                            let merged = ProxyAttributionEngine.merge(rawProcs: rawApps, proxyAttrs: proxyAttrs, overrides: overrides)
-                            let evs = db.queryUploadEventsRaw(from: yStart, to: todayStart, locationFilter: locFilter)
-                            let topName = merged.byUpload.first?.displayName ?? merged.allActive.first?.displayName ?? "无"
-                            return (tot, topName, evs.count)
-                        }, completion: { [weak self] res in
-                            guard let self else { return }
-                            self.deliverVerifiedNotification(
-                                identifier: "netmeter.daily.\(todayKey)",
-                                title: "昨日流量摘要",
-                                body: "昨日公网上传 \(Fmt.bytes(res.0.wanUp))（空闲 \(Fmt.bytes(res.0.idleWanUp))），主要应用：\(res.1)，高上传事件 \(res.2) 次。"
-                            ) { delivered in
-                                if delivered {
-                                    self.appState?.db.setMetaStringAsync("last_daily_digest_day", todayKey)
-                                }
-                                self.dailyDigestInFlight = false
-                            }
-                        })
-                    }
+                    })
                 }
+            }
 
-                if cfg.weeklySummaryNotificationEnabled && !self.weeklyDigestInFlight {
-                    self.weeklyDigestInFlight = true
-                    appState.db.getMetaStringAsync("last_weekly_digest_day") { [weak self] lastWeekVal in
-                        guard let self, let appState = self.appState else { return }
-                        // 同时兼容旧版按周一日期键与新版 ISO 年周键（YYYY-Www），周二唤醒也能自动补发本周周报
-                        guard lastWeekVal != isoWeekKey && lastWeekVal != todayKey else {
-                            self.weeklyDigestInFlight = false
-                            return
-                        }
-                        let wStartDate = cal.date(byAdding: .day, value: -7, to: todayStartDate) ?? todayStartDate.addingTimeInterval(-7 * 86400)
-                        let wStart = Int(wStartDate.timeIntervalSince1970)
-                        appState.db.runExportOnBackgroundQueue(work: { db -> (TrafficBucket, String, Int) in
-                            let tot = db.queryTotalsRaw(from: wStart, to: todayStart, locationFilter: locFilter)
-                            let rawApps = db.queryAppUsageRaw(from: wStart, to: todayStart, locationFilter: locFilter, categoryOverrides: overrides)
-                            let proxyAttrs = db.queryProxyAttributionRaw(from: wStart, to: todayStart, locationFilter: locFilter)
-                            let merged = ProxyAttributionEngine.merge(rawProcs: rawApps, proxyAttrs: proxyAttrs, overrides: overrides)
-                            let evs = db.queryUploadEventsRaw(from: wStart, to: todayStart, locationFilter: locFilter)
-                            let topName = merged.byUpload.first?.displayName ?? merged.allActive.first?.displayName ?? "无"
-                            return (tot, topName, evs.count)
-                        }, completion: { [weak self] res in
-                            guard let self else { return }
-                            self.deliverVerifiedNotification(
-                                identifier: "netmeter.weekly.\(isoWeekKey)",
-                                title: "上周流量摘要",
-                                body: "近 7 日公网上传 \(Fmt.bytes(res.0.wanUp))、下载 \(Fmt.bytes(res.0.wanDown))，主要应用：\(res.1)，高上传事件 \(res.2) 次。"
-                            ) { delivered in
-                                if delivered {
-                                    self.appState?.db.setMetaStringAsync("last_weekly_digest_day", isoWeekKey)
-                                }
-                                self.weeklyDigestInFlight = false
-                            }
-                        })
+            if cfg.weeklySummaryNotificationEnabled && !self.weeklyDigestInFlight {
+                self.weeklyDigestInFlight = true
+                appState.db.getMetaStringAsync("last_weekly_digest_day") { [weak self] lastWeekVal in
+                    guard let self, let appState = self.appState else { return }
+                    // 同时兼容旧版按周一日期键与新版 ISO 年周键（YYYY-Www），周二唤醒也能自动补发本周周报
+                    guard lastWeekVal != isoWeekKey && lastWeekVal != todayKey else {
+                        self.weeklyDigestInFlight = false
+                        return
                     }
+                    let wStartDate = cal.date(byAdding: .day, value: -7, to: todayStartDate) ?? todayStartDate.addingTimeInterval(-7 * 86400)
+                    let wStart = Int(wStartDate.timeIntervalSince1970)
+                    appState.db.runExportOnBackgroundQueue(work: { db -> (TrafficBucket, String, Int) in
+                        let tot = db.queryTotalsRaw(from: wStart, to: todayStart, locationFilter: locFilter)
+                        let rawApps = db.queryAppUsageRaw(from: wStart, to: todayStart, locationFilter: locFilter, categoryOverrides: overrides)
+                        let proxyAttrs = db.queryProxyAttributionRaw(from: wStart, to: todayStart, locationFilter: locFilter)
+                        let merged = ProxyAttributionEngine.merge(rawProcs: rawApps, proxyAttrs: proxyAttrs, overrides: overrides)
+                        let evs = db.queryUploadEventsRaw(from: wStart, to: todayStart, locationFilter: locFilter)
+                        let topName = merged.byUpload.first?.displayName ?? merged.allActive.first?.displayName ?? "无"
+                        return (tot, topName, evs.count)
+                    }, completion: { [weak self] res in
+                        guard let self else { return }
+                        self.deliverVerifiedNotification(
+                            identifier: "netmeter.weekly.\(isoWeekKey)",
+                            title: "上周流量摘要",
+                            body: "近 7 日公网上传 \(Fmt.bytes(res.0.wanUp))、下载 \(Fmt.bytes(res.0.wanDown))，主要应用：\(res.1)，高上传事件 \(res.2) 次。"
+                        ) { delivered in
+                            if delivered {
+                                self.appState?.db.setMetaStringAsync("last_weekly_digest_day", isoWeekKey)
+                            }
+                            self.weeklyDigestInFlight = false
+                        }
+                    })
                 }
             }
         }
@@ -356,23 +373,28 @@ final class AlertManager {
         let key80 = "\(keyPrefix)_80"
         let key100 = "\(keyPrefix)_100"
 
-        if ratio >= 1.0 {
-            guard !hasQuotaAlertFired(key100) else { return }
-            markQuotaAlertFired(key80, now: now)
-            markQuotaAlertFired(key100, now: now)
-            deliverImmediateNotification(
-                identifier: "netmeter.\(key100)",
-                title: "\(scopeName)已达配额上限",
-                body: "已使用 \(Fmt.bytes(usedBytes))，达配额 \(String(format: "%.1f GB", quotaGB))（\(String(format: "%.0f%%", ratio * 100))）。"
-            )
-        } else if ratio >= 0.8 {
-            guard !hasQuotaAlertFired(key80) && !hasQuotaAlertFired(key100) else { return }
-            markQuotaAlertFired(key80, now: now)
-            deliverImmediateNotification(
-                identifier: "netmeter.\(key80)",
-                title: "\(scopeName)已达配额 80%",
-                body: "已使用 \(Fmt.bytes(usedBytes))，达配额 \(String(format: "%.1f GB", quotaGB)) 的 \(String(format: "%.0f%%", ratio * 100))。"
-            )
+        let atLimit = ratio >= 1
+        let key = atLimit ? key100 : key80
+        guard ratio >= 0.8, pendingQuotaRequests[keyPrefix] == nil,
+              now >= (quotaRetryAfter[key] ?? .distantPast),
+              !hasQuotaAlertFired(key), atLimit || !hasQuotaAlertFired(key100) else { return }
+
+        let requestID = UUID()
+        pendingQuotaRequests[keyPrefix] = requestID
+        deliverVerifiedNotification(
+            identifier: "netmeter.\(key)",
+            title: atLimit ? "\(scopeName)已达配额上限" : "\(scopeName)已达配额 80%",
+            body: "已使用 \(Fmt.bytes(usedBytes))，达配额 \(String(format: "%.1f GB", quotaGB)) 的 \(String(format: "%.0f%%", ratio * 100))。"
+        ) { [weak self] accepted in
+            guard let self, self.pendingQuotaRequests[keyPrefix] == requestID else { return }
+            self.pendingQuotaRequests[keyPrefix] = nil
+            guard accepted else {
+                self.quotaRetryAfter[key] = now.addingTimeInterval(60)
+                return
+            }
+            self.quotaRetryAfter[key] = nil
+            if atLimit { self.markQuotaAlertFired(key100, now: now) }
+            self.markQuotaAlertFired(key80, now: now)
         }
     }
 
@@ -601,21 +623,23 @@ final class AlertManager {
     }
 
     private func evaluateNewHeavyProcess(appState: AppState, snap: CollectorLiveSnapshot, now: Date) {
-        guard !appState.firstSeenUploadAppNames.isEmpty else { return }
-        for item in snap.liveProxiedClientRates {
-            guard appState.firstSeenUploadAppNames.contains(item.process),
-                  !notifiedHeavyNewProcs.contains(item.process),
-                  (item.upRate >= 1_000_000 || item.downRate >= 5_000_000) else {
-                continue
-            }
-            notifiedHeavyNewProcs.insert(item.process)
+        guard let history = appState.prior7DaysTrafficApps else { return }
+        let candidates = snap.processRates.heavyTransfers
+        guard !candidates.isEmpty else { return }
+        let day = TimeBucket.startOfDay(now)
+        if heavyAlertDay != day {
+            notifiedHeavyNewProcs = TrafficAppHistory()
+            heavyAlertDay = day
+        }
+        for item in candidates {
+            guard !history.contains(item), !notifiedHeavyNewProcs.contains(item) else { continue }
+            notifiedHeavyNewProcs.insert(process: item.process, bundleId: item.bundleId)
             sendDebounced(
-                categoryKey: "new_proc_heavy_\(item.process)",
+                categoryKey: "new_proc_heavy_\(item.applicationKey)",
                 title: "新应用产生大流量联网",
                 body: "首次发现「\(item.displayName)」正在高速传输（上传 \(Fmt.menuRate(item.upRate)) / 下载 \(Fmt.menuRate(item.downRate))）。",
                 now: now
             )
-            break
         }
     }
 
@@ -653,6 +677,10 @@ final class AlertManager {
         body: String,
         completion: (@MainActor @Sendable (Bool) -> Void)?
     ) {
+        if let submitNotification {
+            submitNotification(identifier, title, body, completion)
+            return
+        }
         NetworkActivityLogStore.shared.record(
             category: .notification,
             severity: .notice,
@@ -663,18 +691,23 @@ final class AlertManager {
             completion?(false)
             return
         }
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-
-        let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req) { error in
-            if let completion {
-                DispatchQueue.main.async {
-                    completion(error == nil)
+        let enqueue: @MainActor @Sendable (Bool) -> Void = { allowed in
+            guard allowed else {
+                completion?(false)
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(req) { error in
+                if let completion {
+                    DispatchQueue.main.async { completion(error == nil) }
                 }
             }
         }
+        if completion == nil { enqueue(true) }
+        else { checkNotificationAuthorization(enqueue) }
     }
 }

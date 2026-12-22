@@ -694,7 +694,7 @@ struct SettingsPageView: View {
                 )
                 smartAlertToggleRow(
                     title: "新应用首次大流量联网提醒",
-                    subtitle: "首次见到的进程出现 ≥ 1 MB/s 上传或 ≥ 5 MB/s 下载时通知",
+                    subtitle: "近 7 天无公网记录的应用，上传 ≥ 1 MB/s 或下载 ≥ 5 MB/s 时通知",
                     isOn: $appState.settings.alertNewProcessHeavyTrafficEnabled
                 )
                 smartAlertToggleRow(

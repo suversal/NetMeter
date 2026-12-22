@@ -536,7 +536,7 @@ final class StatusBarController: NSObject {
         case .graphAndDualLine:
             let upStr = Fmt.menuRate(appState.menuUpRate)
             let downStr = Fmt.menuRate(appState.menuDownRate)
-            let bars = buildMiniSpectrumBars(count: 11)
+            let bars = buildMiniSpectrumBars(count: MenuBarDisplayMode.spectrumBarCount)
             let barSig = bars.map { "\(Int($0.upNorm * 15)):\(Int($0.downNorm * 15))" }.joined(separator: ",")
             let key = "gdual|\(upStr)|\(downStr)|\(isAlert)|\(isDarkMenu)|\(extraBitsW)|\(appState.settings.accentPalette.rawValue)|\(barSig)"
             guard key != lastCacheKey else { return }
