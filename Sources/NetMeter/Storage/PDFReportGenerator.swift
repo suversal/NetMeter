@@ -27,19 +27,7 @@ enum PDFReportGenerator {
     static let a4Height: CGFloat = 841.89
 
     private static func maskedLocationDisplayName(_ loc: NetworkLocationRecord, masked: Bool) -> String {
-        let base = loc.canonicalDisplayName
-        guard masked else { return base }
-        var out = base
-        if !loc.ssid.isEmpty {
-            out = out.replacingOccurrences(of: loc.ssid, with: Fmt.maskSSID(loc.ssid, masked: true))
-        }
-        if !loc.gatewayMAC.isEmpty {
-            let shortMAC = String(loc.gatewayMAC.suffix(5))
-            if !shortMAC.isEmpty {
-                out = out.replacingOccurrences(of: shortMAC, with: "••:••")
-            }
-        }
-        return Fmt.maskIP(out, masked: true)
+        loc.exportDisplayName(masked: masked, canonical: true)
     }
 
     @MainActor
@@ -78,7 +66,7 @@ enum PDFReportGenerator {
         }()
         let netSummary = appState.networkSummary
         let maskedNetTitle = netSummary.isWiFi
-            ? Fmt.maskSSID(netSummary.networkTitle, masked: maskIPs)
+            ? Fmt.maskSSID(netSummary.networkTitle, masked: maskIPs, preservePlaceholders: false)
             : Fmt.maskIP(netSummary.networkTitle, masked: maskIPs)
         let maskedLocalIP = Fmt.maskIP(netSummary.localIP, masked: maskIPs)
         let netInfo = "\(maskedNetTitle) (\(netSummary.interfaceName) · \(maskedLocalIP))"
