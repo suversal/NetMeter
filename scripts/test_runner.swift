@@ -7,7 +7,7 @@ import SwiftUI
 private var passedAssertions = 0
 private var failedAssertions = 0
 
-private func expect(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #fileID, line: Int = #line) {
+func expect(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #fileID, line: Int = #line) {
     if condition() {
         passedAssertions += 1
     } else {
@@ -16,7 +16,8 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String, fil
     }
 }
 
-private func runCoreRegressionSuite() {
+@MainActor
+private func runCoreRegressionSuite() async {
     print("▶ Running NetMeter 3.5 Core Regression Suite...")
 
     // 1. 32-bit Counter Wrap vs USB/Dock NIC Reset
@@ -63,6 +64,8 @@ private func runCoreRegressionSuite() {
     let overMerged = ProxyAttributionEngine.merge(rawProcs: rawProcs, proxyAttrs: overAttrs, overrides: [:])
     let overTotalUp = overMerged.allActive.reduce(UInt64(0)) { $0 + $1.wanUp }
     expect(overTotalUp == 120_000_000, "Over-budget proxy attribution must clamp to core physical wanUp (expected 120M, got \(overTotalUp))")
+
+    LiveProcessRateTests.run()
 
     // 4. Formatter 999.5 Step-up & Month-end Billing Cycle (Day 31)
     let fmtBytesEdge = Fmt.bytes(UInt64(999_600_000))
@@ -386,7 +389,9 @@ private func runCoreRegressionSuite() {
             fdGroup.leave()
         }
     }
-    fdGroup.wait()
+    await withCheckedContinuation { done in
+        fdGroup.notify(queue: .main) { done.resume() }
+    }
     expect(socketFailureCount == 0, "Concurrent SafeProcessRunner timeouts must not corrupt or exhaust socket FDs")
 
     // 14. Hard Deadline SafeProcessRunner Timeout When Grandchild Holds Stdout (R2-P2-01)
@@ -880,7 +885,7 @@ private func runCoreRegressionSuite() {
         expect(resolvedFake.destKey == "anthropic.com" && resolvedFake.serviceName == "Anthropic", "Fake-IP with known hostname must normalize to anthropic.com / Anthropic instead of Fake-IP placeholder (got \(resolvedFake))")
 
         // 23d. PopoverSideFlyoutView must hug intrinsic content height (never inflate to tall Top-10 Popover maxAllowedHeight)
-        MainActor.assumeIsolated {
+        do {
             let flyDBURL = tmpDir.appendingPathComponent("nm_flyout_reg_\(ProcessInfo.processInfo.processIdentifier).sqlite")
             defer {
                 try? FileManager.default.removeItem(at: flyDBURL)
@@ -1063,25 +1068,13 @@ private func runCoreRegressionSuite() {
                 lastLocationId: "default"
             )
 
-            let sem = DispatchSemaphore(value: 0)
-            var gotPts: [DestinationHourlyPoint] = []
-            var gotApps: [DestinationAppSlice] = []
-            sdb.queryDestinationHourlySeriesAsync(
-                domainPattern: "play.googleapis.com",
-                from: prevHr,
-                to: curHr + 3600,
-                locationFilter: .allLocations
-            ) { pts, apps in
-                MainActor.assumeIsolated {
-                    gotPts = pts
-                    gotApps = apps
-                }
-                sem.signal()
-            }
-            // RunLoop spin so DispatchQueue.main.async completes on main thread
-            let deadline = Date().addingTimeInterval(2.0)
-            while Date() < deadline && sem.wait(timeout: .now()) != .success {
-                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            let (gotPts, gotApps): ([DestinationHourlyPoint], [DestinationAppSlice]) = await withCheckedContinuation { done in
+                sdb.queryDestinationHourlySeriesAsync(
+                    domainPattern: "play.googleapis.com",
+                    from: prevHr,
+                    to: curHr + 3600,
+                    locationFilter: .allLocations
+                ) { pts, apps in done.resume(returning: (pts, apps)) }
             }
             let totalSiteUp = gotPts.reduce(UInt64(0)) { $0 &+ $1.wanUp }
             expect(totalSiteUp == 350_000_000, "queryDestinationHourlySeriesAsync must sum exact domain hours (got \(totalSiteUp))")
@@ -1251,19 +1244,27 @@ private func runCoreRegressionSuite() {
 
         // 28. 本地 AI 用量与 5 小时窗口统计回归断言（Claude JSONL 去重 / Codex 解析 / 缓存命中率 / 5h 窗口倒计时）
         let isoNow = ISO8601DateFormatter()
-        let fixedNow = isoNow.date(from: "2026-12-14T13:30:00Z")!
+        // 用量按本地自然日和整点统计。固定本地 12:15、12:20 请求和 13:30 观测时刻，
+        // 避免固定 UTC 时间在部分时区跨日，或让 5 小时窗口恰好只剩 3 小时。
+        let localNoon = Calendar(identifier: .gregorian).date(
+            from: DateComponents(year: 2026, month: 12, day: 14, hour: 12)
+        )!
+        func usageTimestamp(_ minutes: Int, _ seconds: Int = 0) -> String {
+            isoNow.string(from: localNoon.addingTimeInterval(TimeInterval(minutes * 60 + seconds)))
+        }
+        let fixedNow = localNoon.addingTimeInterval(90 * 60)
         let claudeSample = """
-        {"timestamp":"2026-12-14T12:15:00Z","cwd":"/Users/sue/Developer/NetMeter","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":500,"cache_creation_input_tokens":200,"cache_read_input_tokens":8000}}}
-        {"timestamp":"2026-12-14T12:15:01Z","cwd":"/Users/sue/Developer/NetMeter","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":500,"cache_creation_input_tokens":200,"cache_read_input_tokens":8000}}}
+        {"timestamp":"\(usageTimestamp(15))","cwd":"/Users/sue/Developer/NetMeter","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":500,"cache_creation_input_tokens":200,"cache_read_input_tokens":8000}}}
+        {"timestamp":"\(usageTimestamp(15, 1))","cwd":"/Users/sue/Developer/NetMeter","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":500,"cache_creation_input_tokens":200,"cache_read_input_tokens":8000}}}
         """
         let claudeRecs = AIUsageTelemetryService.parseClaudeJSONLText(claudeSample, fallbackProjectAlias: "fallback")
         expect(claudeRecs.count == 2 && claudeRecs[0].dedupeKey == claudeRecs[1].dedupeKey, "Duplicate Claude requestId+msgId must produce identical dedupeKey")
         expect(claudeRecs[0].projectAlias == "NetMeter" && !claudeRecs[0].projectAlias.contains("Users"), "Project alias must only keep folder basename")
 
         let codexSample = """
-        {"timestamp":"2026-12-14T12:20:00Z","type":"session_meta","payload":{"cwd":"/Users/sue/Developer/BlogSite"}}
-        {"timestamp":"2026-12-14T12:20:01Z","type":"turn_context","payload":{"model":"gpt-5-codex"}}
-        {"timestamp":"2026-12-14T12:20:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":600}}}}
+        {"timestamp":"\(usageTimestamp(20))","type":"session_meta","payload":{"cwd":"/Users/sue/Developer/BlogSite"}}
+        {"timestamp":"\(usageTimestamp(20, 1))","type":"turn_context","payload":{"model":"gpt-5-codex"}}
+        {"timestamp":"\(usageTimestamp(20, 5))","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":600}}}}
         """
         let codexRecs = AIUsageTelemetryService.parseCodexJSONLText(codexSample, sessionFallbackId: "s1")
         expect(codexRecs.count == 1 && codexRecs[0].projectAlias == "BlogSite" && codexRecs[0].cacheReadTokens == 4000 && codexRecs[0].inputTokens == 1000, "Codex parser must split cached_input_tokens cleanly (got \(codexRecs))")
@@ -1407,6 +1408,8 @@ private func runCoreRegressionSuite() {
         expect(universalSnap.totalToolCalls == 4 && universalSnap.totalEditedLines == 6 && universalSnap.totalEditEvents == 2, "Universal tool activity and code output totals must match across all agents")
     }
 
+    await DashboardAndAlertTests.run()
+
     if failedAssertions == 0 {
         print("✅ All \(passedAssertions) assertions passed!")
     } else {
@@ -1417,7 +1420,8 @@ private func runCoreRegressionSuite() {
 
 @main
 enum NetMeterTestMain {
-    static func main() {
-        runCoreRegressionSuite()
+    @MainActor
+    static func main() async {
+        await runCoreRegressionSuite()
     }
 }

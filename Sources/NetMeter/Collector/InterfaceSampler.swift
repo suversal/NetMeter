@@ -8,6 +8,10 @@ struct InterfaceSampleResult: Sendable {
     let totalDownRate: Double
     let cumulative64: [String: IfStat]
     let bootTime: Int
+    /// delta 包含延后核实的停机补算。实时速率、进程分配和本次连接只使用采样期间的增量。
+    var startupGap = IfStat(ibytes: 0, obytes: 0)
+    var liveUp: UInt64 { deltaUp - startupGap.obytes }
+    var liveDown: UInt64 { deltaDown - startupGap.ibytes }
 }
 
 /// 物理网卡采样器（在 Collector 后台串行队列上运行）

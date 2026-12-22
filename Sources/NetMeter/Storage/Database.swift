@@ -68,6 +68,7 @@ final class Database: @unchecked Sendable {
 
     private struct HistoricalBaselineCacheKey: Equatable {
         let dayKey: String
+        let todayStart: Int
         let currentHourTs: Int
         let billingStartDay: Int
         let locationFilter: LocationFilterSelection
@@ -87,9 +88,18 @@ final class Database: @unchecked Sendable {
         let prior7DaysAvgWanDown: UInt64
         let prior7DaysActiveDays: Int
         let prior7DaysUploadAppNames: Set<String>
+        let prior7DaysTrafficApps: TrafficAppHistory?
     }
 
     private var baselineCache: HistoricalBaselineCacheValue? = nil
+    private var baselineRevision: UInt64 = 0
+
+    private func invalidateHistoricalBaseline() {
+        baselineCacheLock.lock()
+        baselineRevision &+= 1
+        baselineCache = nil
+        baselineCacheLock.unlock()
+    }
 
     init(customURL: URL? = nil) {
         queue.setSpecific(key: Self.onWriteQueueKey, value: true)
@@ -782,9 +792,7 @@ final class Database: @unchecked Sendable {
                 sqlite3_step(stmt)
                 sqlite3_finalize(stmt)
             }
-            self.baselineCacheLock.lock()
-            self.baselineCache = nil
-            self.baselineCacheLock.unlock()
+            self.invalidateHistoricalBaseline()
             if let completion { DispatchQueue.main.async { completion() } }
         }
     }
@@ -989,6 +997,13 @@ final class Database: @unchecked Sendable {
             }
 
             if ok && execCheckedRaw("COMMIT;") {
+                // 跨零点的采集窗口可能在新日第一次聚合之后才补写昨日记录。
+                let today = TimeBucket.startOfDay()
+                if hours.keys.contains(where: { $0.hourTs < today })
+                    || procHours.keys.contains(where: { $0.hourTs < today })
+                    || proxyAttrHours.keys.contains(where: { $0.hourTs < today }) {
+                    invalidateHistoricalBaseline()
+                }
                 return true
             } else {
                 execRaw("ROLLBACK;")
@@ -1442,9 +1457,7 @@ final class Database: @unchecked Sendable {
                 metaOK = setMetaCheckedRaw("if_last", s)
             }
             if metaOK && execCheckedRaw("COMMIT;") {
-                baselineCacheLock.lock()
-                baselineCache = nil
-                baselineCacheLock.unlock()
+                invalidateHistoricalBaseline()
                 execRaw("PRAGMA wal_checkpoint(TRUNCATE);")
                 return true
             } else {
@@ -1473,8 +1486,35 @@ final class Database: @unchecked Sendable {
         let prior7DaysAvgWanDown: UInt64
         let prior7DaysActiveDays: Int
         let prior7DaysUploadAppNames: Set<String>
+        let prior7DaysTrafficApps: TrafficAppHistory?
         let todayEventsCount: Int
         let todayDestinationsCount: Int
+    }
+
+    /// 智能提醒是全局开关，不随面板的网络筛选改变。历史包括仅下载及经代理联网的应用。
+    private func queryTrafficAppHistory(from start: Int, to end: Int) -> TrafficAppHistory? {
+        withReadConnection(nil) { db in
+            let sql = """
+            SELECT process, bundle_id FROM usage_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND (wan_up > 0 OR wan_down > 0)
+            UNION
+            SELECT app_process, bundle_id FROM proxy_attribution_hour
+            WHERE hour_ts >= ?1 AND hour_ts < ?2 AND (est_wan_up > 0 OR est_wan_down > 0)
+                AND app_process <> '__proxy_direct__';
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(start))
+            sqlite3_bind_int64(stmt, 2, Int64(end))
+            var history = TrafficAppHistory()
+            var rc = sqlite3_step(stmt)
+            while rc == SQLITE_ROW {
+                history.insert(process: colText(stmt, 0), bundleId: colText(stmt, 1))
+                rc = sqlite3_step(stmt)
+            }
+            return rc == SQLITE_DONE ? history : nil
+        }
     }
 
     func fetchDashboardSnapshotAsync(
@@ -1497,6 +1537,7 @@ final class Database: @unchecked Sendable {
 
                 let cacheKey = HistoricalBaselineCacheKey(
                     dayKey: dayKey,
+                    todayStart: todayStart,
                     currentHourTs: curHourTs,
                     billingStartDay: billingStartDay,
                     locationFilter: locationFilter,
@@ -1506,6 +1547,7 @@ final class Database: @unchecked Sendable {
 
                 self.baselineCacheLock.lock()
                 let existingCached = self.baselineCache
+                let revision = self.baselineRevision
                 self.baselineCacheLock.unlock()
 
                 let hist: HistoricalBaselineCacheValue
@@ -1599,6 +1641,9 @@ final class Database: @unchecked Sendable {
                         for mp in m.memberProcesses { knownNames.insert(mp) }
                     }
 
+                    // 全局应用历史只依赖日界线与历史写入，不必随昨日同期的分钟缓存反复查询。
+                    let cachedApps = existingCached?.key.todayStart == todayStart ? existingCached?.prior7DaysTrafficApps : nil
+                    let trafficApps = cachedApps ?? self.queryTrafficAppHistory(from: prior7Start, to: todayStart)
                     let computed = HistoricalBaselineCacheValue(
                         key: cacheKey,
                         yesterdaySamePeriod: ySame,
@@ -1610,10 +1655,11 @@ final class Database: @unchecked Sendable {
                         prior7DaysAvgWanUp: priorAvg,
                         prior7DaysAvgWanDown: priorAvgDown,
                         prior7DaysActiveDays: activePriorDays,
-                        prior7DaysUploadAppNames: knownNames
+                        prior7DaysUploadAppNames: knownNames,
+                        prior7DaysTrafficApps: trafficApps
                     )
                     self.baselineCacheLock.lock()
-                    self.baselineCache = computed
+                    if self.baselineRevision == revision { self.baselineCache = computed }
                     self.baselineCacheLock.unlock()
                     hist = computed
                 }
@@ -1662,6 +1708,7 @@ final class Database: @unchecked Sendable {
                     prior7DaysAvgWanDown: hist.prior7DaysAvgWanDown,
                     prior7DaysActiveDays: hist.prior7DaysActiveDays,
                     prior7DaysUploadAppNames: hist.prior7DaysUploadAppNames,
+                    prior7DaysTrafficApps: hist.prior7DaysTrafficApps,
                     todayEventsCount: todayEventsCount,
                     todayDestinationsCount: todayDestinationsCount
                 )

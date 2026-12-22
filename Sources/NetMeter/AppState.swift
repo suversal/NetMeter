@@ -100,6 +100,11 @@ final class AppState: ObservableObject {
                 || settings.eventMinDurationSeconds != oldValue.eventMinDurationSeconds
                 || settings.idleThresholdSeconds != oldValue.idleThresholdSeconds
                 || settings.customLANCIDRs != oldValue.customLANCIDRs
+                || settings.menuBarMode != oldValue.menuBarMode
+                || settings.alertsEnabled != oldValue.alertsEnabled
+                || settings.alertIdleSummaryEnabled != oldValue.alertIdleSummaryEnabled
+                || settings.alertNewProcessHeavyTrafficEnabled != oldValue.alertNewProcessHeavyTrafficEnabled
+                || settings.hotspotGuardEnabled != oldValue.hotspotGuardEnabled
             if collectorChanged {
                 collector.updateSettings(settings)
             }
@@ -111,6 +116,7 @@ final class AppState: ObservableObject {
                 refreshAggregatedStatsAsync()
             }
 
+            if settings.menuBarMode != oldValue.menuBarMode { menuRateHistory = [] }
             let menuBarChanged = settings.menuBarMode != oldValue.menuBarMode
                 || settings.rateScope != oldValue.rateScope
                 || paletteChanged
@@ -172,9 +178,7 @@ final class AppState: ObservableObject {
                     diagnostics.refreshHardwareStatusAsync()
                 }
                 networkControl.refreshAllAsync(preferredBSD: networkSummary.interfaceName)
-                collector.flushPendingAsync { [weak self] in
-                    self?.refreshAggregatedStatsAsync()
-                }
+                collector.flushPendingAsync()
             }
         }
     }
@@ -248,6 +252,7 @@ final class AppState: ObservableObject {
         return result
     }
     @Published var nettopAvailable: Bool = true
+    var lastConnectionSampleAt: Date? { latestSnapshot?.lastConnectionSampleAt }
     @Published var cumulative64: [String: IfStat] = [:]
     @Published var bootTime: Int = Counters.bootTime()
     @Published var sinceDate: Date = Date()
@@ -322,6 +327,8 @@ final class AppState: ObservableObject {
     // 手机热点防偷跑看门狗、单次连接会话记账与新外联标记
     @Published var isHotspotActive: Bool = false
     @Published var sessionStartedAt: Date = Date()
+    // 两次会话可在同一秒开始，提醒去重键应跟随会话切换和手动清零。
+    private(set) var sessionID: UInt64 = 0
     var sessionUpBytes: UInt64 {
         get { live.sessionUpBytes }
         set { guard live.sessionUpBytes != newValue else { return }; live.notifyManualMutation(); live.sessionUpBytes = newValue }
@@ -341,7 +348,7 @@ final class AppState: ObservableObject {
     var onMenuBarNeedsRefresh: (() -> Void)?
     var onPopoverSizeNeedsRefresh: (() -> Void)?
     var onOpenDashboardRequested: ((DashboardSection, String?) -> Void)?
-    var onAlertCheckRequested: ((Double, TrafficBucket, TrafficBucket) -> Void)?
+    var onAlertCheckRequested: ((Double, TrafficBucket?, TrafficBucket?) -> Void)?
     var onSmartAlertCheckRequested: ((CollectorLiveSnapshot, UInt64, UInt64) -> Void)?
     var onHotKeySettingsChanged: (() -> Void)?
 
@@ -356,12 +363,14 @@ final class AppState: ObservableObject {
     private var dbPrior7DaysAvgWanDown: UInt64 = 0
     private var dbPrior7DaysActive: Int = 0
     private var dbPrior7DaysUploadNames: Set<String> = []
+    private(set) var prior7DaysTrafficApps: TrafficAppHistory?
     private var latestSnapshot: CollectorLiveSnapshot?
     private var lastDBRefreshDayKey: String = ""
     private var cachedDayStartTs: Int = -1
     private var cachedDayEndTs: Int = -1
     private var cachedDayKeyString: String = ""
     private var aggQueryGeneration: UInt64 = 0
+    private var awaitingCommittedTotals = false
     private var dbSnapshotCapturedOngoingId: Int64? = nil
     private var lastDerivedPendingToday = TrafficBucket()
     private var lastDerivedOngoingEvent: UploadEventRecord? = nil
@@ -418,17 +427,19 @@ final class AppState: ObservableObject {
                 self.objectWillChange.send()
             }
 
+        #if !NETMETER_TESTS
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let info = NetworkInfoReader.current()
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 if self?.networkSummary == .placeholder {
                     self?.networkSummary = info
                 }
             }
         }
+        #endif
 
         ReverseDNSResolver.shared.onResolved = { [weak self] in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.isDashboardVisible,
                       (self.selectedDashboardSection == .connections || self.selectedDashboardSection == .destinations) else { return }
                 guard !self.rdnsDebouncePending else { return }
@@ -447,7 +458,7 @@ final class AppState: ObservableObject {
         }
 
         self.collector.onSnapshot = { [weak self] snap, didFlush in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 self?.handleSnapshot(snap, didFlush: didFlush)
             }
         }
@@ -682,11 +693,13 @@ final class AppState: ObservableObject {
         let curDayKey = cachedDayKeyString
         let isDayRollover = !lastDBRefreshDayKey.isEmpty && curDayKey != lastDBRefreshDayKey
         if isDayRollover {
+            prior7DaysTrafficApps = nil
             // 午夜跨日瞬间立即清零内存旧日基线，并在新日 DB 快照就绪前暂缓配额比对，杜绝 00:00:01 拿昨日/上周期流量误报超限
             dbTodayBase = TrafficBucket()
             dbTodayProcsBase = []
             dbTodayProxyAttrBase = []
         }
+        if didFlush { awaitingCommittedTotals = true }
         if didFlush || curDayKey != lastDBRefreshDayKey {
             refreshAggregatedStatsAsync(now: snap.timestamp)
         }
@@ -695,31 +708,20 @@ final class AppState: ObservableObject {
         let precomputedTopProcs: [LiveProcessRateItem]? = isPopoverVisible ? buildLiveTopProcesses(from: snap) : nil
         updateSessionAndHotspotState(from: snap, precomputedTopProcs: precomputedTopProcs)
 
-        var computedLiveToday: TrafficBucket? = nil
-        let anyAlertOrDigestEnabled = settings.alertsEnabled
-            || settings.hotspotGuardEnabled
-            || settings.dailySummaryNotificationEnabled
-            || settings.weeklySummaryNotificationEnabled
-        let needAlertBuckets = anyAlertOrDigestEnabled && !isDayRollover && !lastDBRefreshDayKey.isEmpty
-        if needAlertBuckets {
-            let pendToday = filteredPendingBucket(from: snap)
-            let liveToday = mergedBucket(base: dbTodayBase, pending: pendToday)
-            let liveCycle = mergedBucket(base: dbCycleBase, pending: pendToday)
-            computedLiveToday = liveToday
-            onAlertCheckRequested?(snap.wanUpRate, liveToday, liveCycle)
-        }
+        // 数据库换日只影响配额，热点、摘要与高上传状态清理必须每帧独立评估。
+        let quotaReady = settings.alertsEnabled && settings.quotaAlertEnabled
+            && !isDayRollover && !lastDBRefreshDayKey.isEmpty && !awaitingCommittedTotals
+        let needToday = quotaReady || settings.alertIdleSummaryEnabled
+        let pending = needToday ? filteredPendingBucket(from: snap) : TrafficBucket()
+        let liveToday = needToday ? mergedBucket(base: dbTodayBase, pending: pending) : dbTodayBase
+        onAlertCheckRequested?(
+            snap.wanUpRate,
+            quotaReady ? liveToday : nil,
+            quotaReady ? mergedBucket(base: dbCycleBase, pending: pending) : nil
+        )
 
         if let smartHandler = onSmartAlertCheckRequested {
-            let todayForIdle: TrafficBucket
-            if let existing = computedLiveToday {
-                todayForIdle = existing
-            } else if settings.alertIdleSummaryEnabled && snap.isUserIdle {
-                let pendToday = filteredPendingBucket(from: snap)
-                todayForIdle = mergedBucket(base: dbTodayBase, pending: pendToday)
-            } else {
-                todayForIdle = dbTodayBase
-            }
-            smartHandler(snap, todayForIdle.idleWanUp, todayForIdle.idleWanDown)
+            smartHandler(snap, liveToday.idleWanUp, liveToday.idleWanDown)
         }
 
         let aiPageVisible = isDashboardVisible && selectedDashboardSection == .aiGuard && !DSScrollActivityMonitor.shared.isLiveScrolling
@@ -804,7 +806,8 @@ final class AppState: ObservableObject {
         if bootTime != snap.bootTime { bootTime = snap.bootTime }
         if sinceDate != snap.sinceDate { sinceDate = snap.sinceDate }
         if ongoingEvent != snap.ongoingEvent { ongoingEvent = snap.ongoingEvent }
-        if (selectedDashboardSection == .connections && isDashboardVisible) || activeConnections.isEmpty {
+        if (isDashboardVisible && (selectedDashboardSection == .connections || selectedDashboardSection == .apps))
+            || activeConnections.isEmpty || snap.activeConnections.isEmpty {
             let capped = Array(snap.activeConnections.prefix(250))
             if activeConnections != capped {
                 activeConnections = capped
@@ -836,13 +839,9 @@ final class AppState: ObservableObject {
         let overrides = settings.appCategoryOverrides
         let ongoingIdAtQueryStart = ongoingEvent?.id
 
-        db.fetchDashboardSnapshotAsync(
-            now: now,
-            billingStartDay: startDay,
-            locationFilter: locFilter,
-            categoryOverrides: overrides
-        ) { [weak self] dbSnap in
+        let apply: @MainActor @Sendable (Database.AggregatedDashboardDBSnapshot) -> Void = { [weak self] dbSnap in
             guard let self, self.aggQueryGeneration == queryGen else { return }
+            self.awaitingCommittedTotals = false
             self.lastDBRefreshDayKey = dbSnap.dayKey
             self.knownLocations = dbSnap.locations
             self.dbTodayBase = dbSnap.todayBase
@@ -857,6 +856,7 @@ final class AppState: ObservableObject {
             self.dbPrior7DaysAvgWanDown = dbSnap.prior7DaysAvgWanDown
             self.dbPrior7DaysActive = dbSnap.prior7DaysActiveDays
             self.dbPrior7DaysUploadNames = dbSnap.prior7DaysUploadAppNames
+            self.prior7DaysTrafficApps = dbSnap.prior7DaysTrafficApps
             self.todayEventsCount = dbSnap.todayEventsCount
             self.dbSnapshotCapturedOngoingId = (dbSnap.todayEventsCount > 0) ? (ongoingIdAtQueryStart ?? self.ongoingEvent?.id) : nil
             self.todayDestinationsCount = dbSnap.todayDestinationsCount
@@ -913,9 +913,21 @@ final class AppState: ObservableObject {
 
             self.recomputeLiveDerivedPublishedState()
         }
+
+        db.fetchDashboardSnapshotAsync(
+            now: now,
+            billingStartDay: startDay,
+            locationFilter: locFilter,
+            categoryOverrides: overrides
+        ) { [collector] dbSnap in
+            // 并发提交若已发生，先处理其快照并推进查询代数，丢弃跨越提交的旧查询。
+            collector.afterPendingWrites { apply(dbSnap) }
+        }
     }
 
     private func recomputeLiveDerivedPublishedState(updateLiveTopProcesses: Bool = true) {
+        // 让上次完整的显示值保留到新基线到达，避免短暂遗漏刚清空的待写量。
+        guard !awaitingCommittedTotals else { return }
         let pendToday = filteredPendingBucket(from: latestSnapshot)
         let pendProcs = filteredPendingProcs(from: latestSnapshot)
         let pendAttrs = filteredPendingProxyAttrs(from: latestSnapshot)
@@ -1246,10 +1258,11 @@ final class AppState: ObservableObject {
 
     // MARK: - 单次网络连接会话流量计 & 手机热点防偷跑辅助
 
-    private static func sumCumulative64(_ map: [String: IfStat]) -> (up: UInt64, down: UInt64) {
+    private static func sessionCounters(_ snap: CollectorLiveSnapshot) -> (up: UInt64, down: UInt64) {
+        if let sampled = snap.sampledTraffic { return (sampled.obytes, sampled.ibytes) }
         var u: UInt64 = 0
         var d: UInt64 = 0
-        for (iface, st) in map where Counters.isCounted(iface) {
+        for (iface, st) in snap.cumulative64 where Counters.isCounted(iface) {
             u &+= st.obytes
             d &+= st.ibytes
         }
@@ -1276,7 +1289,7 @@ final class AppState: ObservableObject {
             isHotspotActive = hotspotDetected
         }
 
-        let cum = Self.sumCumulative64(snap.cumulative64)
+        let cum = Self.sessionCounters(snap)
         if loc.locationId == "loc_offline" {
             // 离线时分离清空连接触发状态，确保断开后重连同一 Wi-Fi 能再次触发自动化规则（修复 #20）
             if !lastConnectedAutoRuleLocationId.isEmpty {
@@ -1286,6 +1299,7 @@ final class AppState: ObservableObject {
         } else if loc.locationId != sessionLocationId {
             sessionLocationId = loc.locationId
             lastConnectedAutoRuleLocationId = loc.locationId
+            sessionID &+= 1
             sessionStartedAt = snap.timestamp
             sessionBaselineUp = cum.up
             sessionBaselineDown = cum.down
@@ -1362,7 +1376,7 @@ final class AppState: ObservableObject {
 
     func resetCurrentSessionMeter() {
         if let snap = latestSnapshot {
-            let cum = Self.sumCumulative64(snap.cumulative64)
+            let cum = Self.sessionCounters(snap)
             sessionBaselineUp = cum.up
             sessionBaselineDown = cum.down
             sessionLastRawUp = cum.up
@@ -1370,6 +1384,7 @@ final class AppState: ObservableObject {
         }
         sessionCarryUpBytes = 0
         sessionCarryDownBytes = 0
+        sessionID &+= 1
         sessionStartedAt = Date()
         pendingSessionUpBytes = 0
         pendingSessionDownBytes = 0
@@ -1388,6 +1403,7 @@ final class AppState: ObservableObject {
         dbSnapshotCapturedOngoingId = nil
         hotspotHogCandidate = nil
         firstSeenUploadAppNames = []
+        prior7DaysTrafficApps = nil
         activeConnections = []
         activeConnectionsCount = 0
         live.applyTick(

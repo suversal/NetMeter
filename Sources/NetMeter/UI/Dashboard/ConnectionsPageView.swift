@@ -404,7 +404,16 @@ struct ConnectionsPageView: View {
 
     @ViewBuilder
     private func activeSocketsBody(_ items: [ActiveConnection]) -> some View {
-        if items.isEmpty {
+        if !appState.nettopAvailable && !isPaused {
+            let last = appState.lastConnectionSampleAt?.formatted(date: .abbreviated, time: .standard)
+            DSEmptyStateView(
+                symbol: "exclamationmark.triangle",
+                title: "暂时无法获取实时连接",
+                message: last.map { "上次成功采样时间为 \($0)，恢复后会自动刷新。" }
+                    ?? "尚未成功采集连接，恢复后会自动刷新。"
+            )
+            .frame(maxHeight: .infinity)
+        } else if items.isEmpty {
             DSEmptyStateView(
                 symbol: "point.3.connected.trianglepath.dotted",
                 title: "暂无匹配的实时连接",

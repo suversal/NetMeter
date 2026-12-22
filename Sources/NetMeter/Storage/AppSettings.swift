@@ -1,6 +1,8 @@
 import Foundation
 
 enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    static let spectrumBarCount = 11
+
     case graphAndDualLine = "graphDualLine"
     case dualLine = "dualLine"
     case wanUploadOnly = "wanUpload"

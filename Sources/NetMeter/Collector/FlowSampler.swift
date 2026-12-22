@@ -40,6 +40,8 @@ struct FlowSampleOutput: Sendable {
     var proxyClientDeltas: [String: ProxyClientSampleDelta]
     var wanDestinationDeltas: [RawWanDestinationDelta]
     let activeConnections: [ActiveConnection]
+    // 有效空帧表示连接已关闭；等待流式帧时仅暂缓更新，采样失败由 nettopAvailable 表示。
+    var waitingForFrame = false
 }
 
 /// 常驻流式 nettop 帧缓冲器：有活跃流量时保持单一 `nettop -L 0 -s 2` CSV 管道长连接（零 2s fork/exec 风暴），按字节缓冲切分完整行防止多字节 UTF-8 截断，并分配单调递增帧序号
@@ -579,23 +581,19 @@ final class FlowSampler: @unchecked Sendable {
     ) -> FlowSampleOutput {
         let requestNow = Date()
         let fallbackDt = hasCapturedOnce ? max(0.2, requestNow.timeIntervalSince(lastSampleCapturedAt)) : 2.0
+        func noFrame(waiting: Bool) -> FlowSampleOutput {
+            FlowSampleOutput(
+                now: requestNow, dt: fallbackDt, nettopAvailable: waiting,
+                discoveredProxyPorts: currentProxyPorts,
+                wanUpDelta: 0, wanDownDelta: 0, lanUpDelta: 0, lanDownDelta: 0,
+                processRecords: [:], proxyClientDeltas: [:], wanDestinationDeltas: [],
+                activeConnections: [], waitingForFrame: waiting
+            )
+        }
 
         // 当 nettop 不可用（如沙箱受限 NStatManagerCreate failed 连续失败 ≥ 2 次）时，启用 15 秒退避冷却避免每 2s 派生无效子进程
         if !nettopAvailable && consecutiveFailures >= 2 && requestNow.timeIntervalSince(lastFailureAttemptAt) < 15.0 {
-            return FlowSampleOutput(
-                now: requestNow,
-                dt: fallbackDt,
-                nettopAvailable: false,
-                discoveredProxyPorts: currentProxyPorts,
-                wanUpDelta: 0,
-                wanDownDelta: 0,
-                lanUpDelta: 0,
-                lanDownDelta: 0,
-                processRecords: [:],
-                proxyClientDeltas: [:],
-                wanDestinationDeltas: [],
-                activeConnections: []
-            )
+            return noFrame(waiting: false)
         }
 
         // 优先消费常驻流新帧；仅当系统环境明确不支持常驻流（streamUnsupported）时才走单次 -L 1 兜底，彻底杜绝双 nettop 并发冷启动风暴！
@@ -604,10 +602,8 @@ final class FlowSampler: @unchecked Sendable {
 
         if let streamed = streamSession.fetchFreshFrame(afterFrameId: lastConsumedFrameId, maxAgeSeconds: 12.0) {
             lastConsumedFrameId = streamed.frameId
-            if !hasCapturedOnce || streamed.capturedAt > lastSampleCapturedAt {
-                rawText = streamed.text
-                frameCapturedAt = streamed.capturedAt
-            }
+            rawText = streamed.text
+            frameCapturedAt = streamed.capturedAt
         } else if streamSession.debugIsUnsupported() {
             if let out = SafeProcessRunner.run(
                 executable: "/usr/bin/nettop",
@@ -619,20 +615,7 @@ final class FlowSampler: @unchecked Sendable {
             }
         } else {
             // 常驻流仍在采集下一帧中：直接返回零增量空操作，等待流缓冲就绪，绝不额外 fork 新进程！
-            return FlowSampleOutput(
-                now: requestNow,
-                dt: fallbackDt,
-                nettopAvailable: true,
-                discoveredProxyPorts: currentProxyPorts,
-                wanUpDelta: 0,
-                wanDownDelta: 0,
-                lanUpDelta: 0,
-                lanDownDelta: 0,
-                processRecords: [:],
-                proxyClientDeltas: [:],
-                wanDestinationDeltas: [],
-                activeConnections: []
-            )
+            return noFrame(waiting: true)
         }
 
         guard let text = rawText else {
@@ -640,20 +623,7 @@ final class FlowSampler: @unchecked Sendable {
             consecutiveFailures += 1
             lastFailureAttemptAt = requestNow
             streamSession.stop()
-            return FlowSampleOutput(
-                now: requestNow,
-                dt: fallbackDt,
-                nettopAvailable: false,
-                discoveredProxyPorts: currentProxyPorts,
-                wanUpDelta: 0,
-                wanDownDelta: 0,
-                lanUpDelta: 0,
-                lanDownDelta: 0,
-                processRecords: [:],
-                proxyClientDeltas: [:],
-                wanDestinationDeltas: [],
-                activeConnections: []
-            )
+            return noFrame(waiting: false)
         }
 
         let lines = text.split(whereSeparator: \.isNewline)
@@ -664,40 +634,14 @@ final class FlowSampler: @unchecked Sendable {
             consecutiveFailures += 1
             lastFailureAttemptAt = requestNow
             streamSession.stop()
-            return FlowSampleOutput(
-                now: requestNow,
-                dt: fallbackDt,
-                nettopAvailable: false,
-                discoveredProxyPorts: currentProxyPorts,
-                wanUpDelta: 0,
-                wanDownDelta: 0,
-                lanUpDelta: 0,
-                lanDownDelta: 0,
-                processRecords: [:],
-                proxyClientDeltas: [:],
-                wanDestinationDeltas: [],
-                activeConnections: []
-            )
+            return noFrame(waiting: false)
         }
 
         nettopAvailable = true
         consecutiveFailures = 0
 
         if hasCapturedOnce && frameCapturedAt <= lastSampleCapturedAt {
-            return FlowSampleOutput(
-                now: requestNow,
-                dt: fallbackDt,
-                nettopAvailable: true,
-                discoveredProxyPorts: currentProxyPorts,
-                wanUpDelta: 0,
-                wanDownDelta: 0,
-                lanUpDelta: 0,
-                lanDownDelta: 0,
-                processRecords: [:],
-                proxyClientDeltas: [:],
-                wanDestinationDeltas: [],
-                activeConnections: []
-            )
+            return noFrame(waiting: true)
         }
 
         let dt = hasCapturedOnce ? max(0.2, frameCapturedAt.timeIntervalSince(lastSampleCapturedAt)) : 2.0
