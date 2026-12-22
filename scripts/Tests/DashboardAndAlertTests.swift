@@ -37,7 +37,7 @@ enum DashboardAndAlertTests {
     }
 
     private static func collectorAndDashboard() async {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("collector.sqlite")
+        let url = testDatabaseURL("collector")
         let db = Database(customURL: url)
         var settings = AppSettingsData()
         settings.selectedLocationFilterKey = LocationFilterSelection.allLocations.storageKey
@@ -233,6 +233,7 @@ enum DashboardAndAlertTests {
         expect(sent.count("new_proc_heavy_") == 1, "exclude duplicates, historical downloads and sub-threshold transfers")
         collector.replaySample(flow: flow([LiveProcessRateTests.connection("DownloadOnly", 0, 5_000_000)]))
         var proxied = flow([LiveProcessRateTests.connection("mihomo", 2_000_000), LiveProcessRateTests.connection("ProxyOnly", 2_000_000, viaProxy: true)])
+        proxied.wanUpDelta = 2_000_000
         proxied.proxyClientDeltas["ProxyOnly"] = ProxyClientSampleDelta(process: "ProxyOnly", bundleId: "", path: "", upBytes: 2_000_000)
         collector.replaySample(flow: proxied)
         collector.replaySample(flow: flow([LiveProcessRateTests.connection("ProxyOnly", 2_000_000)]))
@@ -247,6 +248,17 @@ enum DashboardAndAlertTests {
                                            LiveProcessRateTests.connection("Shared", 2_000_000, bundle: "app.two")]))
         await drainMain()
         expect(sent.count("new_proc_heavy_") == 5, "independent bundle IDs in a single frame must both alert")
+
+        // Hidden-window hotspot hog detection must work via sampledProcessRates even when activeConnections is empty.
+        state.settings.hotspotGuardEnabled = true
+        collector.replaySample(location: another)
+        collector.replaySample(interface: interface(1_000_000))
+        var hogFlow = flow([LiveProcessRateTests.connection("CloudBackup", 900_000, bundle: "com.example.backup")])
+        hogFlow.wanUpDelta = 900_000
+        let hogSnap = collector.replaySample(flow: hogFlow)
+        await drainMain()
+        expect(hogSnap.activeConnections.isEmpty && state.hotspotHogCandidate?.process == "CloudBackup",
+               "hidden-window hotspot guard must detect high-rate hog via sampledProcessRates")
 
         state.isUploadAlertActive = true
         state.settings.hotspotGuardEnabled = false

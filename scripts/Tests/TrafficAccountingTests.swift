@@ -96,6 +96,18 @@ enum TrafficAccountingTests {
         let partial = sampler.reconcileAfterWake()
         expect(partial.deltaDown == 1024 && sampler.cumulative64["en1"]?.ibytes == wrap + 2224,
                "partial verification must not discard a different adapter's high bits")
+
+        // When sysctl temporarily omits an interface (raw == nil) and netstat lags by <= 4 KiB
+        // due to sysctl 1 KiB quantization, reconcile must return 0 rather than a false reset.
+        src.low = ["en0": IfStat(ibytes: 100_000, obytes: 100_000)]
+        src.full = [:]
+        _ = sampler.initializeBaseline(savedBootTime: 0, savedIfLast: [:])
+        src.low = [:]
+        src.full = ["en0": IfStat(ibytes: 99_500, obytes: 99_500)]
+        let quant = sampler.reconcileAfterWake()
+        expect(quant.deltaDown == 0 && quant.deltaUp == 0,
+               "quantization lag with missing sysctl must not trigger false counter reset")
+        expect(quant.liveUp == 0 && quant.liveDown == 0, "liveUp/liveDown must never underflow")
     }
 
     private static func proxyConservation() {

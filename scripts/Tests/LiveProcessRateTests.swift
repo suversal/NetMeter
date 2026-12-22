@@ -49,5 +49,19 @@ enum LiveProcessRateTests {
         let many = (0..<25).map { connection("app\($0)", 1_000_000) }
         expect(LiveProcessRates(connections: many, proxied: [], wanUp: 25_000_000, wanDown: 0).heavyTransfers.count == 25,
                "the menu's 20-row limit must not constrain the alert engine")
+        let zeroWanStaleCore = LiveProcessRates(
+            connections: [connection("mihomo", 1_500_000, 0), via],
+            proxied: [proxy], wanUp: 0, wanDown: 0
+        )
+        expect(zeroWanStaleCore.ranked.isEmpty && zeroWanStaleCore.heavyTransfers.isEmpty,
+               "zero WAN rate must clamp stale proxy core rates to zero instead of leaking physical rate")
+        let coreOnlyZeroClients = LiveProcessRates(
+            connections: [connection("mihomo", 2_000_000, 0)],
+            proxied: [LiveProcessRateItem(process: "Tiny", displayName: "Tiny", bundleId: "", path: "",
+                                          upRate: 0.2, downRate: 0, isProxied: true)],
+            wanUp: 2_000_000, wanDown: 0
+        )
+        expect(coreOnlyZeroClients.ranked.first?.displayName == "Display mihomo",
+               "proxy core must not be labeled 代理自身 when no proxied clients were emitted")
     }
 }

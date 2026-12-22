@@ -100,6 +100,15 @@ enum ExportAndTimeTests {
             let text = String(decoding: data, as: UTF8.self)
             expect(payload["privacyMasked"] as? Bool == true && !text.contains("Guest"),
                    "no raw SSID in any field, including the filter key")
+            if let desc = payload["locationScopeDescription"] as? String {
+                if scope == .hotspotOnly {
+                    expect(desc == "仅手机热点", "preset hotspot scope description must not be mangled by SSID masking")
+                } else if scope == .ispCountedOnly {
+                    expect(desc.contains("仅固定宽带"), "preset ISP scope description must not be mangled by SSID masking")
+                } else if scope == .allLocations {
+                    expect(desc.contains("全部网络"), "preset all-locations scope description must not be mangled")
+                }
+            }
             if !archive && scope != .allLocations {
                 expect(!text.contains("loc_unattributed_gap"), "exclude offline reconciliation from filtered data")
             }

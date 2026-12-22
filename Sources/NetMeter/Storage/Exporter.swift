@@ -147,7 +147,9 @@ enum TrafficExporter {
         locationFilter: LocationFilterSelection = .ispCountedOnly,
         overrides: [String: AppCategory] = [:]
     ) -> String {
-        let mergedRows = mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides)
+        let mergedRows = db.withReadSnapshot {
+            mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides)
+        } ?? mergedDailyAppUsage(db: db, locationFilter: locationFilter, overrides: overrides)
 
         var lines: [String] = []
         lines.append([
@@ -361,7 +363,14 @@ enum TrafficExporter {
         let lookupKey = locationFilter.storageKey
         let outFilter = locMetaMap[lookupKey]?.exportField(lookupKey, masked: maskSensitiveInfo)
             ?? Fmt.maskIP(lookupKey, masked: maskSensitiveInfo)
-        let outScopeDesc = Fmt.maskSSID(rawScopeDesc, masked: maskSensitiveInfo, preservePlaceholders: false)
+        let outScopeDesc: String
+        switch locationFilter {
+        case .single:
+            outScopeDesc = locMetaMap[lookupKey]?.exportDisplayName(masked: maskSensitiveInfo, canonical: true)
+                ?? Fmt.maskIP(lookupKey, masked: maskSensitiveInfo)
+        case .allLocations, .ispCountedOnly, .hotspotOnly:
+            outScopeDesc = rawScopeDesc
+        }
 
         let payload = ExportPayload(
             app: "NetMeter",

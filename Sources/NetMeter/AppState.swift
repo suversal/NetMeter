@@ -371,6 +371,7 @@ final class AppState: ObservableObject {
     private var cachedDayKeyString: String = ""
     private var aggQueryGeneration: UInt64 = 0
     private var awaitingCommittedTotals = false
+    private var lastStableIdleTotals: (up: UInt64, down: UInt64) = (0, 0)
     private var dbSnapshotCapturedOngoingId: Int64? = nil
     private var lastDerivedPendingToday = TrafficBucket()
     private var lastDerivedOngoingEvent: UploadEventRecord? = nil
@@ -698,6 +699,7 @@ final class AppState: ObservableObject {
             dbTodayBase = TrafficBucket()
             dbTodayProcsBase = []
             dbTodayProxyAttrBase = []
+            lastStableIdleTotals = (0, 0)
         }
         if didFlush { awaitingCommittedTotals = true }
         if didFlush || curDayKey != lastDBRefreshDayKey {
@@ -709,11 +711,14 @@ final class AppState: ObservableObject {
         updateSessionAndHotspotState(from: snap, precomputedTopProcs: precomputedTopProcs)
 
         // 数据库换日只影响配额，热点、摘要与高上传状态清理必须每帧独立评估。
-        let quotaReady = settings.alertsEnabled && settings.quotaAlertEnabled
-            && !isDayRollover && !lastDBRefreshDayKey.isEmpty && !awaitingCommittedTotals
+        let totalsConsistent = !isDayRollover && !lastDBRefreshDayKey.isEmpty && !awaitingCommittedTotals
+        let quotaReady = settings.alertsEnabled && settings.quotaAlertEnabled && totalsConsistent
         let needToday = quotaReady || settings.alertIdleSummaryEnabled
         let pending = needToday ? filteredPendingBucket(from: snap) : TrafficBucket()
         let liveToday = needToday ? mergedBucket(base: dbTodayBase, pending: pending) : dbTodayBase
+        if totalsConsistent && settings.alertIdleSummaryEnabled {
+            lastStableIdleTotals = (liveToday.idleWanUp, liveToday.idleWanDown)
+        }
         onAlertCheckRequested?(
             snap.wanUpRate,
             quotaReady ? liveToday : nil,
@@ -721,7 +726,8 @@ final class AppState: ObservableObject {
         )
 
         if let smartHandler = onSmartAlertCheckRequested {
-            smartHandler(snap, liveToday.idleWanUp, liveToday.idleWanDown)
+            let idleTotals = totalsConsistent ? (up: liveToday.idleWanUp, down: liveToday.idleWanDown) : lastStableIdleTotals
+            smartHandler(snap, idleTotals.up, idleTotals.down)
         }
 
         let aiPageVisible = isDashboardVisible && selectedDashboardSection == .aiGuard && !DSScrollActivityMonitor.shared.isLiveScrolling
@@ -867,10 +873,17 @@ final class AppState: ObservableObject {
             let pendingToday = self.filteredPendingBucket(from: self.latestSnapshot)
 
             let dayHours = TimeBucket.hoursInDay(now, calendar: cal)
+            var foldedTodayHourly: [Int: TrafficBucket] = [:]
+            for (rawTs, b) in dbSnap.todayHourlyMap {
+                let alignedTs = TimeBucket.startOfHour(Date(timeIntervalSince1970: TimeInterval(rawTs)), calendar: cal)
+                var acc = foldedTodayHourly[alignedTs] ?? TrafficBucket()
+                acc.add(b)
+                foldedTodayHourly[alignedTs] = acc
+            }
             var hPoints: [HourlyTrafficPoint] = []
             hPoints.reserveCapacity(dayHours.count)
             for (hTs, label) in dayHours {
-                var b = dbSnap.todayHourlyMap[hTs] ?? TrafficBucket()
+                var b = foldedTodayHourly[hTs] ?? TrafficBucket()
                 if hTs == curHourTs {
                     b.add(pendingToday)
                 }
@@ -1326,6 +1339,7 @@ final class AppState: ObservableObject {
         resetCurrentSessionMeter()
         sinceDate = Date()
         isUploadAlertActive = false
+        lastStableIdleTotals = (0, 0)
         ongoingEvent = nil
         dbSnapshotCapturedOngoingId = nil
         hotspotHogCandidate = nil

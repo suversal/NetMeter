@@ -78,7 +78,7 @@ struct LiveProcessRates: Sendable {
         func budget(physical: Double, total: Double, direct: Double) -> Double {
             let remaining = max(0, total - direct)
             if cores.isEmpty { return remaining }
-            return total > 0 ? min(physical, remaining) : physical
+            return min(physical, remaining)
         }
         let physicalUp = cores.values.reduce(0) { $0 + $1.upRate }
         let physicalDown = cores.values.reduce(0) { $0 + $1.downRate }
@@ -88,11 +88,13 @@ struct LiveProcessRates: Sendable {
         let estDown = clients.values.reduce(0) { $0 + $1.downRate }
         let upScale = estUp > capUp ? capUp / estUp : 1
         let downScale = estDown > capDown ? capDown / estDown : 1
+        var emittedProxied = false
         for var item in clients.values {
             item.upRate *= upScale
             item.downRate *= downScale
             item.isProxied = true
-            guard item.totalRate > 0 else { continue }
+            guard item.totalRate > 0.5 else { continue }
+            emittedProxied = true
             addWAN(item)
         }
         for (process, key) in resolvedKeys where !key.isEmpty {
@@ -112,7 +114,7 @@ struct LiveProcessRates: Sendable {
             core.upRate *= physicalUp > 0 ? max(0, capUp - estUp) / physicalUp : 0
             core.downRate *= physicalDown > 0 ? max(0, capDown - estDown) / physicalDown : 0
             guard core.totalRate > 0.5 else { continue }
-            if !clients.isEmpty {
+            if emittedProxied {
                 core = LiveProcessRateItem(
                     process: core.process, displayName: "\(core.displayName)（代理自身）",
                     bundleId: core.bundleId, path: core.path, upRate: core.upRate, downRate: core.downRate,

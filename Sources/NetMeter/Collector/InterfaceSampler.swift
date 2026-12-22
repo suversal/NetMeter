@@ -10,8 +10,8 @@ struct InterfaceSampleResult: Sendable {
     let bootTime: Int
     /// delta 包含延后核实的停机补算。实时速率、进程分配和本次连接只使用采样期间的增量。
     var startupGap = IfStat(ibytes: 0, obytes: 0)
-    var liveUp: UInt64 { deltaUp - startupGap.obytes }
-    var liveDown: UInt64 { deltaDown - startupGap.ibytes }
+    var liveUp: UInt64 { deltaUp >= startupGap.obytes ? deltaUp - startupGap.obytes : 0 }
+    var liveDown: UInt64 { deltaDown >= startupGap.ibytes ? deltaDown - startupGap.ibytes : 0 }
 }
 
 /// 物理网卡采样器（在 Collector 后台串行队列上运行）
@@ -180,6 +180,7 @@ final class InterfaceSampler: @unchecked Sendable {
             func observedDelta() -> UInt64 {
                 guard let prev = previous?[keyPath: key] else { return 0 }
                 let now = raw?[keyPath: key] ?? (prev > UInt32.max ? value : value & 0xffff_ffff)
+                if prev > now && prev - now <= Self.sysctlQuantizationToleranceBytes { return 0 }
                 return Counters.delta(now, prev, dt: sampleInterval)
             }
             if case .unknown = pending { return (observedDelta(), value, 0) }

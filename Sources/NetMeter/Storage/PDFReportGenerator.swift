@@ -66,18 +66,23 @@ enum PDFReportGenerator {
         }()
         let netSummary = appState.networkSummary
         let maskedNetTitle = netSummary.isWiFi
-            ? Fmt.maskSSID(netSummary.networkTitle, masked: maskIPs, preservePlaceholders: false)
+            ? Fmt.maskSSID(netSummary.networkTitle, masked: maskIPs, preservePlaceholders: netSummary.ssid.isEmpty)
             : Fmt.maskIP(netSummary.networkTitle, masked: maskIPs)
         let maskedLocalIP = Fmt.maskIP(netSummary.localIP, masked: maskIPs)
         let netInfo = "\(maskedNetTitle) (\(netSummary.interfaceName) · \(maskedLocalIP))"
 
         let runQuery: @MainActor @Sendable () -> Void = {
             appState.db.runExportOnBackgroundQueue(work: { db in
-                let totals = db.queryTotalsRaw(from: startTs, to: endTs, locationFilter: locFilter)
-                let hourlyMap = db.queryHourlyTotalsRaw(from: startTs, to: endTs, locationFilter: locFilter)
-                let rawProcs = db.queryAppUsageRaw(from: startTs, to: endTs, locationFilter: locFilter, categoryOverrides: overrides)
-                let proxyAttrs = db.queryProxyAttributionRaw(from: startTs, to: endTs, locationFilter: locFilter)
-                let events = db.queryUploadEventsRaw(from: startTs, to: endTs, locationFilter: locFilter)
+                let readAll: () -> (TrafficBucket, [Int: TrafficBucket], [AppUsageRow], [ProxyAttributionRow], [UploadEventRecord]) = {
+                    (
+                        db.queryTotalsRaw(from: startTs, to: endTs, locationFilter: locFilter),
+                        db.queryHourlyTotalsRaw(from: startTs, to: endTs, locationFilter: locFilter),
+                        db.queryAppUsageRaw(from: startTs, to: endTs, locationFilter: locFilter, categoryOverrides: overrides),
+                        db.queryProxyAttributionRaw(from: startTs, to: endTs, locationFilter: locFilter),
+                        db.queryUploadEventsRaw(from: startTs, to: endTs, locationFilter: locFilter)
+                    )
+                }
+                let (totals, hourlyMap, rawProcs, proxyAttrs, events) = db.withReadSnapshot(readAll) ?? readAll()
 
                 // 按天聚合柱状图序列（锚定自然日零点，确保非零点 startTs 绝不漏掉末日）
                 let cal = Calendar.autoupdatingCurrent

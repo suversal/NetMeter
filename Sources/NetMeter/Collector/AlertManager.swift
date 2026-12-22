@@ -681,12 +681,6 @@ final class AlertManager {
             submitNotification(identifier, title, body, completion)
             return
         }
-        NetworkActivityLogStore.shared.record(
-            category: .notification,
-            severity: .notice,
-            title: title,
-            detail: body
-        )
         guard canUseUserNotifications else {
             completion?(false)
             return
@@ -696,6 +690,12 @@ final class AlertManager {
                 completion?(false)
                 return
             }
+            NetworkActivityLogStore.shared.record(
+                category: .notification,
+                severity: .notice,
+                title: title,
+                detail: body
+            )
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
