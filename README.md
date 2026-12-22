@@ -136,6 +136,8 @@ Sources/NetMeter/
 ./scripts/test.sh
 ```
 
+回归测试会在 `build/` 中创建临时用户目录和 SQLite 数据库，结束后自动清理。可用 `TZ=Asia/Kathmandu ./scripts/test.sh` 指定测试进程的时区。
+
 ### 编译打包
 
 ```bash

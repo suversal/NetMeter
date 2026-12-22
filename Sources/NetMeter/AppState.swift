@@ -1103,88 +1103,12 @@ final class AppState: ObservableObject {
     }
 
     private func buildLiveTopProcesses(from snap: CollectorLiveSnapshot) -> [LiveProcessRateItem] {
-        var byDisplay: [String: LiveProcessRateItem] = [:]
+        var activeList = snap.processRates.ranked
 
-        // 1. 统计代理内核自身的实时物理吞吐上限，防止异步采样的客户端速率总和超过物理出口
-        var proxyCoreUp: Double = 0
-        var proxyCoreDown: Double = 0
-        var sampleProxyConn: ActiveConnection? = nil
-        for conn in snap.activeConnections where ProxyDetector.isProxyCore(conn.process) {
-            proxyCoreUp += conn.upRate
-            proxyCoreDown += conn.downRate
-            if sampleProxyConn == nil { sampleProxyConn = conn }
-        }
-        let maxProxyCapUp = max(proxyCoreUp, snap.wanUpRate)
-        let maxProxyCapDown = max(proxyCoreDown, snap.wanDownRate)
-
-        // 2. 聚合非代理核心的直接物理连接实时速率
-        for conn in snap.activeConnections where !ProxyDetector.isProxyCore(conn.process) {
-            guard conn.upRate > 0.5 || conn.downRate > 0.5 else { continue }
-            if var cur = byDisplay[conn.displayName] {
-                cur.upRate += conn.upRate
-                cur.downRate += conn.downRate
-                byDisplay[conn.displayName] = cur
-            } else {
-                byDisplay[conn.displayName] = LiveProcessRateItem(
-                    process: conn.process,
-                    displayName: conn.displayName,
-                    bundleId: conn.bundleId,
-                    path: conn.path,
-                    upRate: conn.upRate,
-                    downRate: conn.downRate,
-                    isProxied: false
-                )
-            }
-        }
-
-        // 3. 合入经本地代理转发的客户端实时速率（按内核实际出口速率上限等比钳制，避免速率虚高）
-        let activeProxiedItems = snap.liveProxiedClientRates.filter { $0.upRate > 0.5 || $0.downRate > 0.5 }
-        let rawProxiedUpSum = activeProxiedItems.reduce(0.0) { $0 + $1.upRate }
-        let rawProxiedDownSum = activeProxiedItems.reduce(0.0) { $0 + $1.downRate }
-        let scaleUp = (rawProxiedUpSum > maxProxyCapUp && rawProxiedUpSum > 0 && maxProxyCapUp > 0) ? (maxProxyCapUp / rawProxiedUpSum) : 1.0
-        let scaleDown = (rawProxiedDownSum > maxProxyCapDown && rawProxiedDownSum > 0 && maxProxyCapDown > 0) ? (maxProxyCapDown / rawProxiedDownSum) : 1.0
-
-        var proxiedUpSum: Double = 0
-        var proxiedDownSum: Double = 0
-        for pItem in activeProxiedItems {
-            let effUp = pItem.upRate * scaleUp
-            let effDown = pItem.downRate * scaleDown
-            proxiedUpSum += effUp
-            proxiedDownSum += effDown
-            if var cur = byDisplay[pItem.displayName] {
-                cur.upRate += effUp
-                cur.downRate += effDown
-                cur.isProxied = true
-                byDisplay[pItem.displayName] = cur
-            } else {
-                var clamped = pItem
-                clamped.upRate = effUp
-                clamped.downRate = effDown
-                byDisplay[pItem.displayName] = clamped
-            }
-        }
-
-        // 4. 若代理核心自身有未被客户端覆盖的剩余实时速率，作为残差补充
-        let remUp = max(0, proxyCoreUp - proxiedUpSum)
-        let remDown = max(0, proxyCoreDown - proxiedDownSum)
-        if (remUp > 10 || remDown > 10), let pc = sampleProxyConn {
-            let disp = proxiedUpSum + proxiedDownSum > 10 ? "\(pc.displayName)（代理自身）" : pc.displayName
-            byDisplay["proxy::\(pc.process)"] = LiveProcessRateItem(
-                process: pc.process,
-                displayName: disp,
-                bundleId: pc.bundleId,
-                path: pc.path,
-                upRate: remUp,
-                downRate: remDown,
-                isProxied: false
-            )
-        }
-
-        var activeList = byDisplay.values.sorted { $0.totalRate > $1.totalRate }
-
-        // 4. 若当前瞬时活跃传输进程不足上限，像 iStat Menus 一样按活跃套接字与今日流量补齐驻留网络进程（0 B/s），避免多行模式下大片空白
+        // 用零速率的驻留进程补齐菜单，不参与实时告警。
         if activeList.count < 20 {
             var seenNames = Set(activeList.map(\.displayName))
+            var activeApps = Set(activeList.map(\.applicationKey))
             var standbyByDisplay: [String: (item: LiveProcessRateItem, weight: UInt64)] = [:]
 
             for conn in snap.activeConnections where !seenNames.contains(conn.displayName) {
@@ -1212,6 +1136,7 @@ final class AppState: ObservableObject {
             }
             for entry in sortedStandby {
                 guard activeList.count < 20 else { break }
+                guard activeApps.insert(entry.item.applicationKey).inserted else { continue }
                 seenNames.insert(entry.item.displayName)
                 activeList.append(entry.item)
             }
@@ -1219,8 +1144,7 @@ final class AppState: ObservableObject {
             if activeList.count < 20 {
                 for app in allTodayRealApps where !seenNames.contains(app.displayName) {
                     guard activeList.count < 20 else { break }
-                    seenNames.insert(app.displayName)
-                    activeList.append(LiveProcessRateItem(
+                    let item = LiveProcessRateItem(
                         process: app.process,
                         displayName: app.displayName,
                         bundleId: app.bundleId,
@@ -1228,7 +1152,10 @@ final class AppState: ObservableObject {
                         upRate: 0,
                         downRate: 0,
                         isProxied: app.isProxiedEstimate
-                    ))
+                    )
+                    guard activeApps.insert(item.applicationKey).inserted else { continue }
+                    seenNames.insert(app.displayName)
+                    activeList.append(item)
                 }
             }
         }
@@ -1246,10 +1173,11 @@ final class AppState: ObservableObject {
 
     // MARK: - 单次网络连接会话流量计 & 手机热点防偷跑辅助
 
-    private static func sumCumulative64(_ map: [String: IfStat]) -> (up: UInt64, down: UInt64) {
+    private static func sessionCounters(_ snap: CollectorLiveSnapshot) -> (up: UInt64, down: UInt64) {
+        if let sampled = snap.sampledTraffic { return (sampled.obytes, sampled.ibytes) }
         var u: UInt64 = 0
         var d: UInt64 = 0
-        for (iface, st) in map where Counters.isCounted(iface) {
+        for (iface, st) in snap.cumulative64 where Counters.isCounted(iface) {
             u &+= st.obytes
             d &+= st.ibytes
         }
@@ -1276,7 +1204,7 @@ final class AppState: ObservableObject {
             isHotspotActive = hotspotDetected
         }
 
-        let cum = Self.sumCumulative64(snap.cumulative64)
+        let cum = Self.sessionCounters(snap)
         if loc.locationId == "loc_offline" {
             // 离线时分离清空连接触发状态，确保断开后重连同一 Wi-Fi 能再次触发自动化规则（修复 #20）
             if !lastConnectedAutoRuleLocationId.isEmpty {
@@ -1362,7 +1290,7 @@ final class AppState: ObservableObject {
 
     func resetCurrentSessionMeter() {
         if let snap = latestSnapshot {
-            let cum = Self.sumCumulative64(snap.cumulative64)
+            let cum = Self.sessionCounters(snap)
             sessionBaselineUp = cum.up
             sessionBaselineDown = cum.down
             sessionLastRawUp = cum.up

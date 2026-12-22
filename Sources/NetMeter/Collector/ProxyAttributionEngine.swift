@@ -88,9 +88,11 @@ enum ProxyAttributionEngine {
         // 先统计各代理内核实际采集到的物理公网总量上限，防止极端情况下估算和超过内核物理公网字节
         var coreCapUp: [String: UInt64] = [:]
         var coreCapDown: [String: UInt64] = [:]
+        var remainingIdleUp: [String: UInt64] = [:]
         for p in proxyCores {
             coreCapUp[p.process, default: 0] &+= p.wanUp
             coreCapDown[p.process, default: 0] &+= p.wanDown
+            remainingIdleUp[p.process] = min(p.idleWanUp, p.wanUp)
         }
 
         var rawAttrUpSumByProxy: [String: UInt64] = [:]
@@ -137,9 +139,15 @@ enum ProxyAttributionEngine {
                 effDown = min(remainCapDown, attr.estWanDown)
             }
 
-            let effIdleUp = min(effUp, attr.estIdleWanUp)
             guard effUp > 0 || effDown > 0 else { continue }
 
+            // 空闲上传是已计公网的一部分。客户端和代理残差既要守恒，
+            // 又不能让任何一行的空闲量超过它实际分到的上传量。
+            let idleLeft = remainingIdleUp[attr.proxyProcess] ?? 0
+            let upAfter = remainCapUp - effUp
+            let minimumIdle = idleLeft > upAfter ? idleLeft - upAfter : 0
+            let effIdleUp = max(minimumIdle, min(effUp, idleLeft, attr.estIdleWanUp))
+            remainingIdleUp[attr.proxyProcess] = idleLeft - effIdleUp
             clientAttributedUpByProxy[attr.proxyProcess, default: 0] &+= effUp
             clientAttributedDownByProxy[attr.proxyProcess, default: 0] &+= effDown
 
@@ -206,7 +214,7 @@ enum ProxyAttributionEngine {
                 var r = proxyRow
                 r.wanUp = residualUp
                 r.wanDown = residualDown
-                r.idleWanUp = min(r.idleWanUp, residualUp)
+                r.idleWanUp = remainingIdleUp[proc] ?? 0
                 if realClientUp > 0 || realClientDown > 0 {
                     r.displayName = "\(proxyRow.displayName)（代理自身）"
                 }

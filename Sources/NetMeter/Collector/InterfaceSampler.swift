@@ -8,6 +8,10 @@ struct InterfaceSampleResult: Sendable {
     let totalDownRate: Double
     let cumulative64: [String: IfStat]
     let bootTime: Int
+    /// delta 包含延后核实的停机补算。实时速率、进程分配和本次连接只使用采样期间的增量。
+    var startupGap = IfStat(ibytes: 0, obytes: 0)
+    var liveUp: UInt64 { deltaUp - startupGap.obytes }
+    var liveDown: UInt64 { deltaDown - startupGap.ibytes }
 }
 
 /// 物理网卡采样器（在 Collector 后台串行队列上运行）
@@ -22,6 +26,12 @@ final class InterfaceSampler: @unchecked Sendable {
     private let nowProvider: @Sendable () -> Date
 
     private var prevSysctl: [String: IfStat] = [:]
+    // 同一次启动里，某块网卡的 netstat 行可能缺失。低 32 位只能用来计增量。
+    private enum ProvisionalBaseline {
+        case saved(IfStat)
+        case unknown
+    }
+    private var provisional: [String: ProvisionalBaseline] = [:]
     private(set) var cumulative64: [String: IfStat] = [:]
     private(set) var bootTime: Int
     private var lastSampleDate: Date
@@ -53,13 +63,7 @@ final class InterfaceSampler: @unchecked Sendable {
             }
             return (netstatVal - postSysctlVal <= sysctlQuantizationToleranceBytes) ? netstatVal : postSysctlVal
         }
-        if netstatVal < wrap {
-            if postSysctlVal >= netstatVal {
-                return postSysctlVal
-            }
-            return (netstatVal - postSysctlVal <= sysctlQuantizationToleranceBytes) ? netstatVal : postSysctlVal
-        }
-        // netstat >= 4 GiB 且 postSysctl 处于 32 位截断视图：仅对齐两次读取间新增的低 32 位正增量
+        // 包括第一次恰好在两次读取之间跨过 4 GiB 的情况。
         let lowNet = netstatVal & 0xFFFF_FFFF
         if postSysctlVal >= lowNet {
             return netstatVal &+ (postSysctlVal - lowNet)
@@ -67,22 +71,17 @@ final class InterfaceSampler: @unchecked Sendable {
         if lowNet - postSysctlVal <= sysctlQuantizationToleranceBytes {
             return netstatVal
         }
-        let wrapDelta = Counters.delta(postSysctlVal, lowNet, dt: 1.0)
-        if prevIsHighHalf32(lowNet), wrapDelta <= 256 * 1024 * 1024 {
+        let wrapDelta = wrap - lowNet + postSysctlVal
+        if wrapDelta <= 256 * 1024 * 1024 {
             return netstatVal &+ wrapDelta
         }
         return postSysctlVal
-    }
-
-    private static func prevIsHighHalf32(_ val: UInt64) -> Bool {
-        val >= ((1 << 32) / 2)
     }
 
     private static func alignTruthMap(
         rawTruth: [String: IfStat],
         postSysctl: [String: IfStat]
     ) -> [String: IfStat] {
-        if rawTruth.isEmpty { return postSysctl }
         var aligned = rawTruth
         for (name, sStat) in postSysctl {
             if let tStat = rawTruth[name] {
@@ -90,8 +89,6 @@ final class InterfaceSampler: @unchecked Sendable {
                     ibytes: align64ToPostSysctl(netstatVal: tStat.ibytes, postSysctlVal: sStat.ibytes),
                     obytes: align64ToPostSysctl(netstatVal: tStat.obytes, postSysctlVal: sStat.obytes)
                 )
-            } else {
-                aligned[name] = sStat
             }
         }
         return aligned
@@ -105,11 +102,24 @@ final class InterfaceSampler: @unchecked Sendable {
         let truth = Self.alignTruthMap(rawTruth: rawTruth, postSysctl: postSysctl)
         prevSysctl = postSysctl
         cumulative64 = truth
+        provisional.removeAll()
         lastSampleDate = nowProvider()
         hasSampledOnce = false
         ticksSinceNetstatSync = 0
 
         let sameBoot = savedBootTime > 0 && abs(bootTime - savedBootTime) < 120
+        if sameBoot {
+            // 两个来源都暂时缺行时同样保留原值，避免恢复后将旧网卡当作新插入的设备。
+            for (name, values) in savedIfLast where truth[name] == nil && values.count == 2 {
+                let saved = IfStat(ibytes: values[0], obytes: values[1])
+                cumulative64[name] = saved
+                provisional[name] = .saved(saved)
+            }
+        }
+        for (name, raw) in postSysctl where cumulative64[name] == nil {
+            cumulative64[name] = raw
+            provisional[name] = .unknown
+        }
         var gapUp: UInt64 = 0
         var gapDown: UInt64 = 0
         let tol = Self.coldBootToleranceBytes
@@ -153,6 +163,48 @@ final class InterfaceSampler: @unchecked Sendable {
         return (gapUp, gapDown)
     }
 
+    /// 首次拿到可信读数时，不把原本未知的高位计入流量。若确认设备重置，
+    /// 从重置后的累计量中扣除等待期间已由 sysctl 计入的部分。
+    private func reconcile(
+        _ name: String, truth: IfStat, raw: IfStat?, sampleInterval: TimeInterval, hotplugLimit: UInt64
+    ) -> (delta: IfStat, gap: IfStat) {
+        let pending = provisional.removeValue(forKey: name)
+        let old = cumulative64[name]
+        let previous = prevSysctl[name]
+        func component(_ key: KeyPath<IfStat, UInt64>) -> (delta: UInt64, next: UInt64, gap: UInt64) {
+            let value = truth[keyPath: key]
+            guard let original = old?[keyPath: key] else {
+                let isNew = hasSampledOnce && raw != nil && value <= hotplugLimit
+                return (isNew ? value : 0, value, 0)
+            }
+            func observedDelta() -> UInt64 {
+                guard let prev = previous?[keyPath: key] else { return 0 }
+                let now = raw?[keyPath: key] ?? (prev > UInt32.max ? value : value & 0xffff_ffff)
+                return Counters.delta(now, prev, dt: sampleInterval)
+            }
+            if case .unknown = pending { return (observedDelta(), value, 0) }
+            if case .saved(let base) = pending, original >= base[keyPath: key] {
+                let counted = original - base[keyPath: key]
+                let remaining: UInt64
+                if value >= original {
+                    remaining = value - original
+                } else if original - value <= Self.coldBootToleranceBytes {
+                    return (0, original, 0)
+                } else {
+                    remaining = value > counted ? value - counted : 0
+                }
+                return (remaining, value, remaining - min(remaining, observedDelta()))
+            }
+            if value >= original { return (value - original, value, 0) }
+            if original - value <= Self.liveSyncToleranceBytes { return (0, original, 0) }
+            return (value, value, 0)
+        }
+        let input = component(\.ibytes)
+        let output = component(\.obytes)
+        cumulative64[name] = IfStat(ibytes: input.next, obytes: output.next)
+        return (IfStat(ibytes: input.delta, obytes: output.delta), IfStat(ibytes: input.gap, obytes: output.gap))
+    }
+
     func sample() -> InterfaceSampleResult {
         let now = nowProvider()
         let dt = max(0.05, now.timeIntervalSince(lastSampleDate))
@@ -189,54 +241,26 @@ final class InterfaceSampler: @unchecked Sendable {
             }
         }
 
-        let tol = Self.liveSyncToleranceBytes
         let clampedDt = min(max(dt, 0.5), 15.0)
         let maxHotplugBytes = max(UInt64(256 * 1024 * 1024), UInt64(clampedDt * 3_125_000_000.0))
 
         var dUp: UInt64 = 0
         var dDown: UInt64 = 0
+        var gap = IfStat(ibytes: 0, obytes: 0)
 
-        for (name, stat) in cur {
-            if let t64 = truth64?[name] {
-                let di: UInt64
-                let dout: UInt64
-                let nextCumIn: UInt64
-                let nextCumOut: UInt64
+        if let truth64 {
+            for (name, truth) in truth64 {
+                let (delta, delayed) = reconcile(name, truth: truth, raw: cur[name], sampleInterval: dt, hotplugLimit: maxHotplugBytes)
+                gap.ibytes &+= delayed.ibytes
+                gap.obytes &+= delayed.obytes
+                dDown &+= delta.ibytes
+                dUp &+= delta.obytes
+            }
+        }
 
-                if let oldCum = cumulative64[name] {
-                    if t64.ibytes >= oldCum.ibytes {
-                        di = t64.ibytes - oldCum.ibytes
-                        nextCumIn = t64.ibytes
-                    } else if oldCum.ibytes - t64.ibytes <= tol {
-                        di = 0
-                        nextCumIn = oldCum.ibytes
-                    } else {
-                        // 物理网卡真实重置归零
-                        di = t64.ibytes
-                        nextCumIn = t64.ibytes
-                    }
-
-                    if t64.obytes >= oldCum.obytes {
-                        dout = t64.obytes - oldCum.obytes
-                        nextCumOut = t64.obytes
-                    } else if oldCum.obytes - t64.obytes <= tol {
-                        dout = 0
-                        nextCumOut = oldCum.obytes
-                    } else {
-                        dout = t64.obytes
-                        nextCumOut = t64.obytes
-                    }
-                } else {
-                    di = (hasSampledOnce && t64.ibytes <= maxHotplugBytes) ? t64.ibytes : 0
-                    dout = (hasSampledOnce && t64.obytes <= maxHotplugBytes) ? t64.obytes : 0
-                    nextCumIn = t64.ibytes
-                    nextCumOut = t64.obytes
-                }
-
-                dDown &+= di
-                dUp &+= dout
-                cumulative64[name] = IfStat(ibytes: nextCumIn, obytes: nextCumOut)
-            } else if let prev = prevSysctl[name] {
+        // 某个接口缺行时仍按增量推进，不能用低位替换其它接口已有的完整基线。
+        for (name, stat) in cur where truth64?[name] == nil {
+            if let prev = prevSysctl[name] {
                 let di = Counters.delta(stat.ibytes, prev.ibytes, dt: dt)
                 let dout = Counters.delta(stat.obytes, prev.obytes, dt: dt)
                 let oldCum = cumulative64[name] ?? prev
@@ -244,55 +268,14 @@ final class InterfaceSampler: @unchecked Sendable {
                 let isResetOut = stat.obytes < prev.obytes && dout == stat.obytes
                 let nextCumIn = isResetIn ? stat.ibytes : (oldCum.ibytes &+ di)
                 let nextCumOut = isResetOut ? stat.obytes : (oldCum.obytes &+ dout)
-
                 dDown &+= di
                 dUp &+= dout
                 cumulative64[name] = IfStat(ibytes: nextCumIn, obytes: nextCumOut)
-            } else {
-                let di = (hasSampledOnce && stat.ibytes <= maxHotplugBytes) ? stat.ibytes : 0
-                let dout = (hasSampledOnce && stat.obytes <= maxHotplugBytes) ? stat.obytes : 0
-                dDown &+= di
-                dUp &+= dout
+            } else if cumulative64[name] == nil {
+                dDown &+= (hasSampledOnce && stat.ibytes <= maxHotplugBytes) ? stat.ibytes : 0
+                dUp &+= (hasSampledOnce && stat.obytes <= maxHotplugBytes) ? stat.obytes : 0
                 cumulative64[name] = stat
-            }
-        }
-
-        // 若 truth64 中包含 sysctl 当拍尚未列出的已统计物理接口，同样严格按差额守恒同步
-        if let truth = truth64 {
-            for (name, t64) in truth where cur[name] == nil {
-                if let oldCum = cumulative64[name] {
-                    let di: UInt64
-                    let nextIn: UInt64
-                    if t64.ibytes >= oldCum.ibytes {
-                        di = t64.ibytes - oldCum.ibytes
-                        nextIn = t64.ibytes
-                    } else if oldCum.ibytes - t64.ibytes <= tol {
-                        di = 0
-                        nextIn = oldCum.ibytes
-                    } else {
-                        di = t64.ibytes
-                        nextIn = t64.ibytes
-                    }
-
-                    let dout: UInt64
-                    let nextOut: UInt64
-                    if t64.obytes >= oldCum.obytes {
-                        dout = t64.obytes - oldCum.obytes
-                        nextOut = t64.obytes
-                    } else if oldCum.obytes - t64.obytes <= tol {
-                        dout = 0
-                        nextOut = oldCum.obytes
-                    } else {
-                        dout = t64.obytes
-                        nextOut = t64.obytes
-                    }
-
-                    dDown &+= di
-                    dUp &+= dout
-                    cumulative64[name] = IfStat(ibytes: nextIn, obytes: nextOut)
-                } else {
-                    cumulative64[name] = t64
-                }
+                provisional[name] = .unknown
             }
         }
 
@@ -301,8 +284,8 @@ final class InterfaceSampler: @unchecked Sendable {
         var upRate = 0.0
         var downRate = 0.0
         if hasSampledOnce && dt >= 0.15 && dt <= 15.0 {
-            upRate = Double(dUp) / dt
-            downRate = Double(dDown) / dt
+            upRate = Double(dUp - gap.obytes) / dt
+            downRate = Double(dDown - gap.ibytes) / dt
         }
         hasSampledOnce = true
         lastSampleDate = now
@@ -314,17 +297,32 @@ final class InterfaceSampler: @unchecked Sendable {
             totalUpRate: upRate,
             totalDownRate: downRate,
             cumulative64: cumulative64,
-            bootTime: bootTime
+            bootTime: bootTime,
+            startupGap: gap
         )
     }
 
     /// 系统唤醒后立即同步 64 位网卡基线，并将唤醒期间的真实增量安全返回
     func reconcileAfterWake() -> InterfaceSampleResult {
         lastSampleDate = Date.distantPast
+        ticksSinceNetstatSync = 60
         return sample()
     }
 
+    func discardUnverifiedHistory() {
+        provisional = provisional.mapValues { _ in .unknown }
+    }
+
+    var verifiedBaselines: [String: [UInt64]] {
+        ifLastDictionary.filter { provisional[$0.key] == nil }
+    }
+
     var ifLastDictionary: [String: [UInt64]] {
-        cumulative64.mapValues { [$0.ibytes, $0.obytes] }
+        var result: [String: [UInt64]] = [:]
+        for (name, stat) in cumulative64 {
+            if case .unknown = provisional[name] { continue }
+            result[name] = [stat.ibytes, stat.obytes]
+        }
+        return result
     }
 }

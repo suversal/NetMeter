@@ -16,7 +16,17 @@ while IFS= read -r -d '' f; do
     fi
 done < <(find Sources/NetMeter -name "*.swift" -print0 | sort -z)
 
+for test_file in scripts/Tests/*.swift; do
+    if [ -f "$test_file" ]; then
+        SOURCES+=("$test_file")
+    fi
+done
+
+TEST_HOME="$(mktemp -d "$PWD/build/test-home.XXXXXXXX")"
+trap 'rm -rf "$TEST_HOME"' EXIT
+
 swiftc -disable-sandbox \
+    -D NETMETER_TESTS -j 4 \
     -module-cache-path "$MODCACHE" \
     -target "$SWIFT_TARGET" \
     -swift-version 5 \
@@ -26,7 +36,6 @@ swiftc -disable-sandbox \
     -lsqlite3 \
     "${SOURCES[@]}" \
     scripts/test_runner.swift \
-    -o build/netmeter_tests
+    -o "$TEST_HOME/netmeter_tests"
 
-./build/netmeter_tests
-rm -f build/netmeter_tests
+HOME="$TEST_HOME" CFFIXED_USER_HOME="$TEST_HOME" TMPDIR="$TEST_HOME/" "$TEST_HOME/netmeter_tests"
