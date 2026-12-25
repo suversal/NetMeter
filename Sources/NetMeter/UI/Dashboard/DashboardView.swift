@@ -53,11 +53,12 @@ struct DashboardView: View {
     }
 
     private var currentLocationFilterLabel: String {
+        let masked = appState.settings.maskPublicIPs
         switch appState.locationFilter {
         case .ispCountedOnly:
             let ispLocs = appState.visibleLocations.filter(\.includeInISP)
             if ispLocs.count == 1, let first = ispLocs.first {
-                return first.canonicalDisplayName
+                return first.exportDisplayName(masked: masked, canonical: true)
             }
             return "固定宽带"
         case .hotspotOnly:
@@ -65,7 +66,7 @@ struct DashboardView: View {
         case .allLocations:
             return "全部网络"
         case .single(let locId):
-            return appState.knownLocations.first(where: { $0.locationId == locId })?.canonicalDisplayName ?? "指定网络"
+            return appState.knownLocations.first(where: { $0.locationId == locId })?.exportDisplayName(masked: masked, canonical: true) ?? "指定网络"
         }
     }
 
@@ -283,18 +284,15 @@ struct DashboardView: View {
                     .frame(width: 6.5, height: 6.5)
                 VStack(alignment: .leading, spacing: 1) {
                     let sidebarLocTitle: String = {
-                        let raw: String
+                        let masked = appState.settings.maskPublicIPs
                         if let act = appState.activeLocation, !act.isInternalGapBucket {
-                            raw = act.canonicalDisplayName
-                        } else {
-                            raw = appState.networkSummary.networkTitle
+                            return act.exportDisplayName(masked: masked, canonical: true)
                         }
-                        if appState.settings.maskPublicIPs,
-                           !appState.networkSummary.ssid.isEmpty,
-                           raw == appState.networkSummary.ssid {
-                            return Fmt.maskSSID(raw, masked: true)
+                        let raw = appState.networkSummary.networkTitle
+                        if masked, appState.networkSummary.isWiFi {
+                            return Fmt.maskSSID(raw, masked: true, preservePlaceholders: appState.networkSummary.ssid.isEmpty)
                         }
-                        return raw
+                        return Fmt.maskIP(raw, masked: masked)
                     }()
                     Text(verbatim: sidebarLocTitle)
                         .font(.system(size: 11, weight: .medium))
@@ -394,7 +392,7 @@ struct DashboardView: View {
                         list.append(
                             DSAuroraMenuItem(
                                 id: "loc_\(loc.locationId)",
-                                title: "\(loc.canonicalDisplayName)\(suffix)",
+                                title: "\(loc.exportDisplayName(masked: appState.settings.maskPublicIPs, canonical: true))\(suffix)",
                                 icon: loc.includeInISP ? "network" : "iphone.radiowaves.left.and.right",
                                 isSelected: isSelectedSingle,
                                 isDividerBefore: idx == 0

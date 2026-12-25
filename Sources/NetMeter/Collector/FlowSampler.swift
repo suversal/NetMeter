@@ -727,10 +727,9 @@ final class FlowSampler: @unchecked Sendable {
                 let stateSub = fieldBuffer[stateCol]
                 let iface = String(ifaceSub)
                 let isCountedPhysical = Counters.isCounted(iface)
-                let isBridgeIface = iface.hasPrefix("bridge")
 
-                if isCountedPhysical || isBridgeIface {
-                    if isCountedPhysical && ProxyDetector.isProxyCore(curRawName) {
+                if isCountedPhysical {
+                    if ProxyDetector.isProxyCore(curRawName) {
                         hasAnyProxyCore = true
                         hasProxyCoreWanOrUtun = true
                     }

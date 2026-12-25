@@ -386,13 +386,21 @@ struct ReportPageView: View {
     }
 
     private var reportContextSummaryBar: some View {
+        let maskIPs = appState.settings.maskPublicIPs
         let locName: String = {
-            let key = appState.settings.selectedLocationFilterKey
-            if key == "all" { return "全部网络位置" }
-            if let hit = appState.knownLocations.first(where: { $0.locationId == key }) {
-                return hit.name
+            switch appState.locationFilter {
+            case .allLocations:
+                return "全部网络位置"
+            case .ispCountedOnly:
+                return "仅固定宽带"
+            case .hotspotOnly:
+                return "仅手机热点"
+            case .single(let id):
+                if let hit = appState.knownLocations.first(where: { $0.locationId == id }) {
+                    return hit.exportDisplayName(masked: maskIPs, canonical: true)
+                }
+                return Fmt.maskIP(id, masked: maskIPs)
             }
-            return appState.activeLocation?.name ?? "当前网络"
         }()
 
         return HStack(spacing: 12) {

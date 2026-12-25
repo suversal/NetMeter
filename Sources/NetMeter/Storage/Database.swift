@@ -114,18 +114,35 @@ final class Database: @unchecked Sendable {
         queue.sync {
             let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
             var openedOK = sqlite3_open_v2(targetURL.path, &db, flags, nil) == SQLITE_OK
+            if openedOK {
+                // 先设置 busy_timeout，避免多进程/并发启动瞬间锁冲突被 quick_check 误判为损坏
+                execRaw("PRAGMA busy_timeout=5000;")
+            }
             if openedOK && !verifyDatabaseIntegrityRaw() {
-                // 数据库文件损坏：保留取证副本后自动重建新库，杜绝静默全 0 丢数
+                // 数据库文件确实损坏：保留完整取证副本（含 -wal/-shm）后再重建新库，杜绝静默丢数
                 if let broken = db {
                     sqlite3_close_v2(broken)
                     db = nil
                 }
                 let ts = Int(Date().timeIntervalSince1970)
                 let corruptURL = targetURL.deletingPathExtension().appendingPathExtension("corrupt.\(ts).sqlite")
-                try? FileManager.default.moveItem(at: targetURL, to: corruptURL)
-                _ = Darwin.chmod(corruptURL.path, mode_t(0o600))
-                try? FileManager.default.removeItem(atPath: targetURL.path + "-wal")
-                try? FileManager.default.removeItem(atPath: targetURL.path + "-shm")
+                var movedMain = false
+                do {
+                    try FileManager.default.moveItem(at: targetURL, to: corruptURL)
+                    _ = Darwin.chmod(corruptURL.path, mode_t(0o600))
+                    movedMain = true
+                } catch {
+                    movedMain = false
+                }
+                if movedMain {
+                    for suffix in ["-wal", "-shm"] {
+                        let src = URL(fileURLWithPath: targetURL.path + suffix)
+                        let dst = URL(fileURLWithPath: corruptURL.path + suffix)
+                        if FileManager.default.fileExists(atPath: src.path) {
+                            try? FileManager.default.moveItem(at: src, to: dst)
+                        }
+                    }
+                }
                 openedOK = sqlite3_open_v2(targetURL.path, &db, flags, nil) == SQLITE_OK
             }
             if openedOK {
@@ -174,11 +191,16 @@ final class Database: @unchecked Sendable {
         }
         guard rc == SQLITE_OK else { return true }
         defer { sqlite3_finalize(stmt) }
-        if sqlite3_step(stmt) == SQLITE_ROW {
+        let stepRC = sqlite3_step(stmt)
+        if stepRC == SQLITE_CORRUPT || stepRC == SQLITE_NOTADB {
+            return false
+        }
+        if stepRC == SQLITE_ROW {
             let txt = colText(stmt, 0).lowercased()
             return txt == "ok"
         }
-        return false
+        // SQLITE_BUSY / SQLITE_LOCKED 等瞬时锁冲突不应误判为数据库损坏
+        return true
     }
 
     deinit {

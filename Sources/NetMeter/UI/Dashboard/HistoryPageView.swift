@@ -69,6 +69,7 @@ struct HistoryPageView: View {
     @State private var rows: [PeriodTrafficRow]
     @State private var previousPeriodBucket: TrafficBucket? = nil
     @State private var heatmapCells: [HeatmapCell]
+    @State private var currentHeatmapAnchor: Date = Date()
     @State private var hoveredRow: PeriodTrafficRow?
     @State private var hoveredHeatCell: HeatmapCell?
     @State private var heatmapGridWidth: CGFloat = 600
@@ -937,6 +938,7 @@ struct HistoryPageView: View {
 
                 // 热力图跟随当前翻页截止日期联动，不再写死当前系统时间
                 let heatAnchor = curOffset == 0 ? now : Date(timeIntervalSince1970: TimeInterval(endTs - 1))
+                currentHeatmapAnchor = heatAnchor
                 appState.db.query4WeekHeatmapAsync(now: heatAnchor, locationFilter: loc) { cells in
                     heatmapCells = cells
                 }
@@ -989,6 +991,7 @@ struct HistoryPageView: View {
                 let afterEndMonth = cal.date(byAdding: .month, value: 1, to: endMonth) ?? endMonth
 
                 let heatAnchor = curOffset == 0 ? now : afterEndMonth.addingTimeInterval(-1)
+                currentHeatmapAnchor = heatAnchor
                 appState.db.query4WeekHeatmapAsync(now: heatAnchor, locationFilter: loc) { cells in
                     heatmapCells = cells
                 }
@@ -1103,6 +1106,7 @@ struct HistoryPageView: View {
             weekday: cell.weekday,
             hour: cell.hour,
             weekdayName: wdName,
+            now: currentHeatmapAnchor,
             locationFilter: appState.locationFilter,
             categoryOverrides: appState.settings.appCategoryOverrides
         ) { snap in

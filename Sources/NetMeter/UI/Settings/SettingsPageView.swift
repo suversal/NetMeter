@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 /// v3 系统设置与管理页面（100% 采用 DS.* 设计系统 Token，涵盖通用/A10全局热键、A2/A3/A9检测与通知、计费配额、A7网络位置/A11路由器UPnP对账/A12局域网设备发现、A6报告与数据导出、三口径说明）
@@ -356,7 +357,27 @@ struct SettingsPageView: View {
                             launchAtLogin = LoginItemManager.isEnabled
                         }
                     ))
+                    .labelsHidden()
                     .toggleStyle(.switch)
+                }
+
+                if launchAtLogin && LoginItemManager.requiresSystemApproval {
+                    HStack(spacing: DS.Space.xs) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DS.Colors.statusNotice)
+                        Text("需在「系统设置 → 通用 → 登录项与扩展」中允许 NetMeter，登录自启才会生效。")
+                            .font(DS.Typography.secondary)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("打开登录项设置") {
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                        .buttonStyle(.aurora)
+                        .controlSize(.small)
+                    }
+                    .padding(DS.Space.xs)
+                    .background(DS.Colors.statusNotice.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                 }
 
                 Divider()
@@ -986,15 +1007,8 @@ struct SettingsPageView: View {
             return u.mayHave32BitRollover || u.totalBytesSent < cycleMacWanUp
         }()
 
-        let routerTotalBytes: UInt64? = {
-            if let m = manualRouterBytes {
-                return m
-            }
-            if let u = upnpResult, u.totalBytesSent > 0, !upnpRolloverSuspected {
-                return u.totalBytesSent
-            }
-            return nil
-        }()
+        // 仅基于用户手动输入的同账期运营商总上传计算全家占比；UPnP 返回的是路由器开机以来的累计字节，与账单周期不同步，不直接用来推断其他设备占比（修复 #28）
+        let routerTotalBytes: UInt64? = manualRouterBytes
 
         return settingsSectionCard(title: "路由器总流量核对", icon: "wifi.router.fill", subtitle: "自动读取支持 UPnP 的路由器外网累计流量，或手动输入宽带账单总量核对本机占比") {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
@@ -1073,6 +1087,18 @@ struct SettingsPageView: View {
                         }
                         .padding(DS.Space.xs)
                         .background(DS.Colors.statusNotice.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                    } else if manualRouterBytes == nil {
+                        HStack(alignment: .top, spacing: DS.Space.xs) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                            Text("UPnP 返回的是路由器自上次重启以来的累计字节，通常与运营商计费周期不一致，因此仅作参考；如需核算「本机占全家比例」，请在上方输入运营商同账期总上传量。")
+                                .font(DS.Typography.secondary)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(DS.Space.xs)
+                        .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
                     }
                 } else if let err = upnpErrorText {
                     Text(verbatim: err)

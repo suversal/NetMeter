@@ -1,5 +1,6 @@
 import AppKit
 import CoreWLAN
+import CryptoKit
 import Darwin
 import Foundation
 import SystemConfiguration
@@ -359,7 +360,7 @@ final class NetworkControlService: ObservableObject {
     @Published var statusBanner: (message: String, isError: Bool)? = nil
 
     private let workerQueue = DispatchQueue(label: "com.local.netmeter.netcontrol", qos: .userInitiated)
-    private let privilegedQueue = DispatchQueue(label: "com.local.netmeter.netcontrol.privileged", qos: .userInitiated, attributes: .concurrent)
+    private let privilegedQueue = DispatchQueue(label: "com.local.netmeter.netcontrol.privileged", qos: .userInitiated)
     private var lastAutoAppliedSSIDKey: String = ""
     private var statusClearTask: Task<Void, Never>? = nil
 
@@ -644,16 +645,18 @@ final class NetworkControlService: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         let p = port ?? preferredProxyPort
-        guard !h.isEmpty,
-              !h.hasPrefix("-"),
-              !h.contains(where: { $0.isWhitespace || $0.isNewline || ($0.asciiValue.map { $0 < 32 } ?? false) }),
-              p > 0 && p <= 65535 else {
-            showFeedback("代理地址或端口无效（端口范围 1 ~ 65535）", isError: true)
-            return
+        if enabled {
+            guard !h.isEmpty,
+                  !h.hasPrefix("-"),
+                  !h.contains(where: { $0.isWhitespace || $0.isNewline || ($0.asciiValue.map { $0 < 32 } ?? false) }),
+                  p > 0 && p <= 65535 else {
+                showFeedback("代理地址或端口无效（端口范围 1 ~ 65535）", isError: true)
+                return
+            }
+            preferredProxyHost = h
+            preferredProxyPort = p
+            savePersistedConfig()
         }
-        preferredProxyHost = h
-        preferredProxyPort = p
-        savePersistedConfig()
 
         isBusy = true
         privilegedQueue.async { [weak self] in
@@ -1138,10 +1141,14 @@ final class NetworkControlService: ObservableObject {
                 merged += "# === NetMeter Hosts Managed End ===\n"
             }
 
-            // 通过 Base64 直传并在 /etc 目录内由 root 先校验 [ ! -L /etc/hosts ] 再原子替换，且将写入状态与 DNS 刷新状态解耦汇报
+            // 计算读取时的 SHA-256，并在 root 提权后比对防 90s 授权等待期 TOCTOU 覆盖，同时保留 /etc/hosts.netmeter.bak 备份
+            let originalHash = SHA256.hash(data: Data(original.utf8)).map { String(format: "%02x", $0) }.joined()
             let b64 = Data(merged.utf8).base64EncodedString()
             let script = [
-                "if [ -L /etc/hosts ] || [ -L /etc/hosts.netmeter.tmp ]; then echo 'ERR_SYMLINK' >&2; exit 42; fi",
+                "if [ -L /etc/hosts ] || [ -L /etc/hosts.netmeter.tmp ] || [ -L /etc/hosts.netmeter.bak ]; then echo 'ERR_SYMLINK' >&2; exit 42; fi",
+                "CUR_HASH=$(/usr/bin/shasum -a 256 /etc/hosts | /usr/bin/awk '{print $1}')",
+                "if [ \"$CUR_HASH\" != '\(originalHash)' ]; then echo 'ERR_HOSTS_CHANGED' >&2; exit 43; fi",
+                "/bin/cp -p /etc/hosts /etc/hosts.netmeter.bak",
                 "printf '%s' '\(b64)' | /usr/bin/base64 -D > /etc/hosts.netmeter.tmp",
                 "/usr/sbin/chown root:wheel /etc/hosts.netmeter.tmp",
                 "/bin/chmod 0644 /etc/hosts.netmeter.tmp",
@@ -1156,13 +1163,15 @@ final class NetworkControlService: ObservableObject {
                 self.isBusy = false
                 if res.succeeded && res.output.contains("HOSTS_WRITE_OK") {
                     if res.output.contains("DNS_FLUSH_OK") {
-                        self.showFeedback("已将 \(activeProfiles.count) 个启用方案原子写入 /etc/hosts 并刷新 DNS 缓存")
+                        self.showFeedback("已将 \(activeProfiles.count) 个启用方案原子写入 /etc/hosts（已备份至 /etc/hosts.netmeter.bak）并刷新 DNS 缓存")
                     } else {
-                        self.showFeedback("已将 \(activeProfiles.count) 个启用方案写入 /etc/hosts（mDNSResponder 缓存刷新未响应，已执行用户态刷新）")
+                        self.showFeedback("已将 \(activeProfiles.count) 个启用方案写入 /etc/hosts（mDNSResponder 缓存刷新未响应，可稍后手动清理 DNS 缓存）")
                     }
                     self.refreshAllAsync()
                 } else if res.errorMessage?.contains("ERR_SYMLINK") == true {
                     self.showFeedback("检测到 /etc/hosts 为符号链接，出于安全保护已拒绝写入", isError: true)
+                } else if res.errorMessage?.contains("ERR_HOSTS_CHANGED") == true {
+                    self.showFeedback("授权等待期间 /etc/hosts 已被其他程序修改，为避免覆盖外部变更已中止写入，请重试", isError: true)
                 } else if let err = res.errorMessage {
                     self.showFeedback(err, isError: true)
                 }

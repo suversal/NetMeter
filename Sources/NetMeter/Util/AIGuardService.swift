@@ -216,6 +216,7 @@ final class AIGuardService: ObservableObject {
     var currentNetworkGeneration: UInt64 { networkGeneration }
 
     private var gatewayProbeGeneration: UInt64 = 0
+    private var exitCheckGeneration: UInt64 = 0
     private var sleepObserver: NSObjectProtocol? = nil
     private var wakeObserver: NSObjectProtocol? = nil
 
@@ -262,7 +263,7 @@ final class AIGuardService: ObservableObject {
             UserDefaults.standard.set("仅系统通知告警", forKey: "nm.aiguard.mode")
         }
         self.isShieldEnabled = UserDefaults.standard.bool(forKey: "nm.aiguard.enabled")
-        self.autoReprobeOnNetworkChange = (UserDefaults.standard.object(forKey: "nm.aiguard.autoReprobeV2") as? Bool) ?? true
+        self.autoReprobeOnNetworkChange = (UserDefaults.standard.object(forKey: "nm.aiguard.autoReprobeV2") as? Bool) ?? false
         self.isStickyIPLocked = UserDefaults.standard.bool(forKey: "nm.aiguard.stickyLocked")
         self.lockedStickyIP = UserDefaults.standard.string(forKey: "nm.aiguard.stickyIP") ?? ""
 
@@ -442,11 +443,11 @@ final class AIGuardService: ObservableObject {
             refreshPassiveLocalAuditAsync(diagnostics: cachedDiagnostics, ipAudit: cachedIPAudit)
         }
 
-        if autoReprobeOnNetworkChange {
+        if autoReprobeOnNetworkChange && (isPageCurrentlyVisible || isShieldEnabled) {
             lastObservationStatusText = "\(stamp) 检测到\(reason)，正在自动复测四路出口…"
             let work = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.autoReprobeOnNetworkChange else { return }
+                    guard let self, self.autoReprobeOnNetworkChange, (self.isPageCurrentlyVisible || self.isShieldEnabled) else { return }
                     self.runExitAndBypassCheck(
                         discoveredProxyPorts: self.cachedDiscoveredPorts,
                         diagnostics: self.cachedDiagnostics,
@@ -610,8 +611,9 @@ final class AIGuardService: ObservableObject {
         autoReprobeWorkItem?.cancel()
         autoReprobeWorkItem = nil
         activeCheckTask?.cancel()
-        networkGeneration &+= 1
-        let expectedGen = networkGeneration
+        exitCheckGeneration &+= 1
+        let expectedExitGen = exitCheckGeneration
+        let expectedNetGen = networkGeneration
         isVerifyingAIRoute = true
         splitExitComparison.markAllChecking()
 
@@ -637,7 +639,7 @@ final class AIGuardService: ObservableObject {
             let splitSnap = await AISplitExitProbeEngine.probeFourWaySystemRouteAsync(
                 discoveredLocalPorts: portsSnapshot,
                 hasSystemProxyOrTUN: hasSysProxy || hasTUN,
-                generation: expectedGen
+                generation: expectedNetGen
             )
             if Task.isCancelled { return }
 
@@ -652,11 +654,13 @@ final class AIGuardService: ObservableObject {
                 proxyExitIP: primaryAI.ip,
                 proxyCountryCode: primaryAI.countryCode,
                 hasProxyOrTUN: hasSysProxy || hasTUN || (!primaryAI.ip.isEmpty && primaryAI.countryCode != "CN"),
-                generation: expectedGen
+                generation: expectedNetGen
             )
             if Task.isCancelled { return }
 
-            guard let self, self.networkGeneration == expectedGen else { return }
+            guard let self,
+                  self.exitCheckGeneration == expectedExitGen,
+                  self.networkGeneration == expectedNetGen else { return }
             self.isVerifyingAIRoute = false
             self.splitExitComparison = splitSnap
             self.stunDualTrack = stunSnap
@@ -909,11 +913,11 @@ final class AIGuardService: ObservableObject {
                     ? "建立无 DIRECT 的「\(MihomoControllerClient.dedicatedCleanGroupName)」策略组并置顶防漏规则"
                     : "补齐 Clash / Mihomo AI 域名与 STUN 防穿透规则",
                 targetPath: "\(vergeDir)/profiles/Merge.yaml（及当前运行态配置）",
-                backupPath: "~/Library/Application Support/NetMeter/Backups/Merge.repair.bak",
+                backupPath: "~/Library/Application Support/NetMeter/clash_backups/Merge.repair.bak",
                 summary: needDedicatedGroup
                     ? "当前策略组「\(groupName)」包含 DIRECT 选项；将在 Merge.yaml 建立自动剔除 DIRECT 与受限地区的「\(MihomoControllerClient.dedicatedCleanGroupName)」策略组（自动继承您当前在用的海外节点），并置顶 AI 域名与 STUN UDP 拦截规则。"
                     : "将 OpenAI / Anthropic / Claude 遥测域名及 STUN UDP 穿透端口拦截置顶补充至「\(groupName)」，防止国内分流旁路泄露真实宽带 IP。",
-                impactNote: "会修改上述 Clash 配置文件并热重载 Mihomo（不影响国内网站与原有节点订阅列表）。",
+                impactNote: "会修改上述 Clash 配置文件并热重载 Mihomo；置顶拦截全局 UDP 3478/5349/19302 端口可能影响腾讯会议、飞书、Meet、Discord 等音视频会议或联机游戏的 NAT 穿透，请按需勾选。",
                 undoNote: "随时点击页面顶部的「还原 Clash 配置备份」即可精准移除新增策略组与规则。",
                 manualSnippet: snippet
             ))
@@ -1541,8 +1545,14 @@ final class AIGuardService: ObservableObject {
             }
             guard !Task.isCancelled,
                   let self,
-                  self.gatewayProbeGeneration == gGen,
-                  self.networkGeneration == nGen else {
+                  self.gatewayProbeGeneration == gGen else {
+                return
+            }
+            if self.networkGeneration != nGen {
+                for idx in self.gatewayItems.indices {
+                    self.gatewayItems[idx].isChecking = false
+                }
+                self.isProbingGateways = false
                 return
             }
             self.gatewayItems = results

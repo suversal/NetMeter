@@ -112,6 +112,7 @@ final class TrafficCollector: @unchecked Sendable {
     private var latestOngoingEvent: UploadEventRecord? = nil
     private var lastFlowSampleAt: Date = .distantPast
     private var isFlowSampling = false
+    private var wasSkippingBackgroundFlow = false
 
     private var rateRing: [RatePoint] = []
     private let maxRingPoints = 720
@@ -511,11 +512,28 @@ final class TrafficCollector: @unchecked Sendable {
     private func tickLocked() {
         guard !isShuttingDown else { return }
         let ifRes = interfaceSampler.sample()
-        recordInterfaceDeltaLocked(ifRes)
+        let skipBackgroundFlow = (settings.flowRefreshMode == .ultraLowPower && !isUIVisible)
+        if skipBackgroundFlow {
+            if !wasSkippingBackgroundFlow {
+                wasSkippingBackgroundFlow = true
+                windowIfUpBudget = 0
+                windowIfDownBudget = 0
+                windowSliceShares.removeAll(keepingCapacity: true)
+                clearLiveFlowLocked()
+            }
+        } else if wasSkippingBackgroundFlow {
+            wasSkippingBackgroundFlow = false
+            windowIfUpBudget = 0
+            windowIfDownBudget = 0
+            windowSliceShares.removeAll(keepingCapacity: true)
+            flowQueue.async { [weak self] in
+                self?.flowSampler.resetBaseline()
+            }
+        }
+        recordInterfaceDeltaLocked(ifRes, accumulateFlowBudget: !skipBackgroundFlow)
 
         let isIdle = IdleDetector.shared.isUserIdle(thresholdSeconds: settings.idleThresholdSeconds)
         let elapsedFlow = ifRes.now.timeIntervalSince(lastFlowSampleAt)
-        let skipBackgroundFlow = (settings.flowRefreshMode == .ultraLowPower && !isUIVisible)
         let targetFlowInterval: TimeInterval
         switch settings.flowRefreshMode {
         case .adaptive:
@@ -924,23 +942,25 @@ final class TrafficCollector: @unchecked Sendable {
         pendingTodayHoursDirty = true
     }
 
-    private func recordInterfaceDeltaLocked(_ res: InterfaceSampleResult) {
+    private func recordInterfaceDeltaLocked(_ res: InterfaceSampleResult, accumulateFlowBudget: Bool = true) {
         recordStartupGapLocked(up: res.startupGap.obytes, down: res.startupGap.ibytes)
         let up = res.liveUp, down = res.liveDown
         guard up > 0 || down > 0 else { return }
-        windowIfUpBudget &+= up
-        windowIfDownBudget &+= down
 
         let locId = currentLocation.locationId
         let minKey = Database.MinuteLocKey(ts: TimeBucket.startOfMinute(res.now), locationId: locId)
         let hrKey = Database.HourLocKey(hourTs: TimeBucket.startOfHour(res.now), locationId: locId)
-        if let lastIdx = windowSliceShares.indices.last,
-           windowSliceShares[lastIdx].minKey == minKey,
-           windowSliceShares[lastIdx].hrKey == hrKey {
-            windowSliceShares[lastIdx].up &+= up
-            windowSliceShares[lastIdx].down &+= down
-        } else {
-            windowSliceShares.append(WindowBudgetSlice(minKey: minKey, hrKey: hrKey, up: up, down: down))
+        if accumulateFlowBudget {
+            windowIfUpBudget &+= up
+            windowIfDownBudget &+= down
+            if let lastIdx = windowSliceShares.indices.last,
+               windowSliceShares[lastIdx].minKey == minKey,
+               windowSliceShares[lastIdx].hrKey == hrKey {
+                windowSliceShares[lastIdx].up &+= up
+                windowSliceShares[lastIdx].down &+= down
+            } else {
+                windowSliceShares.append(WindowBudgetSlice(minKey: minKey, hrKey: hrKey, up: up, down: down))
+            }
         }
         let b = TrafficBucket(totalUp: up, totalDown: down)
         pendingMinutes[minKey, default: TrafficBucket()].add(b)

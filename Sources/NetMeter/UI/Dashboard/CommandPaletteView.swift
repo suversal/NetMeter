@@ -89,7 +89,7 @@ struct CommandPaletteView: View {
                 icon: "gauge.with.dots.needle.67percent",
                 keywords: "speedtest 测速 带宽 bufferbloat rpm 延迟",
                 run: {
-                    appState.selectedDashboardSection = .overview
+                    appState.selectedDashboardSection = .toolbox
                     appState.speedTest.startTest(preferredPhysicalBSD: primaryBSD)
                 }
             ),

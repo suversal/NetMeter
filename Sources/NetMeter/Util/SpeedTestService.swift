@@ -323,7 +323,11 @@ final class SpeedTestService: ObservableObject {
                     throw URLError(.badURL)
                 }
                 let dlStart = CFAbsoluteTimeGetCurrent()
-                let (dlData, _) = try await session.data(from: dlURL)
+                let (dlData, dlResp) = try await session.data(from: dlURL)
+                guard let dlHTTP = dlResp as? HTTPURLResponse, (200..<300).contains(dlHTTP.statusCode), dlData.count >= 65_536 else {
+                    let code = (dlResp as? HTTPURLResponse)?.statusCode ?? -1
+                    throw NSError(domain: "NetMeter.SpeedTest", code: code, userInfo: [NSLocalizedDescriptionKey: "下载测速返回异常状态码 HTTP \(code)"])
+                }
                 let dlElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - dlStart)
                 let dlMbps = (Double(dlData.count) * 8.0 / dlElapsed) / 1_000_000.0
 
@@ -336,31 +340,35 @@ final class SpeedTestService: ObservableObject {
                 ulReq.httpMethod = "POST"
                 let payload = Data(repeating: 0x5A, count: 6_000_000)
                 let ulStart = CFAbsoluteTimeGetCurrent()
-                _ = try await session.upload(for: ulReq, from: payload)
+                let (_, ulResp) = try await session.upload(for: ulReq, from: payload)
+                guard let ulHTTP = ulResp as? HTTPURLResponse, (200..<300).contains(ulHTTP.statusCode) else {
+                    let code = (ulResp as? HTTPURLResponse)?.statusCode ?? -1
+                    throw NSError(domain: "NetMeter.SpeedTest", code: code, userInfo: [NSLocalizedDescriptionKey: "上传测速返回异常状态码 HTTP \(code)"])
+                }
                 let ulElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - ulStart)
                 let ulMbps = (Double(payload.count) * 8.0 / ulElapsed) / 1_000_000.0
 
-                let estRPM = medianRTT.map { max(60, Int(round(60_000.0 / max(15.0, $0)))) } ?? 0
+                // 此模式仅测空载 RTT 与带宽，未测满载延迟，不伪造 Bufferbloat RPM
                 let (grade, level, advice): (String, InsightLevel, String) = {
                     if let r = medianRTT {
-                        if r < 60 { return ("优秀 · 低延迟", .normal, "Cloudflare 边缘节点延迟极低，出海与日常访问流畅") }
-                        if r < 160 { return ("良好 · 稳定可用", .normal, "Cloudflare 边缘连接稳定，吞吐表现正常") }
-                        if r < 280 { return ("一般 · 延迟偏高", .notice, "跨洲或代理链路延迟较高，建议对比切换更近节点") }
-                        return ("较差 · 延迟明显", .anomaly, "当前到 Cloudflare 节点延迟较高，可检查线路拥塞情况")
+                        if r < 60 { return ("空载低延迟 · 未测缓冲膨胀", .normal, "Cloudflare 边缘节点空载延迟较低，吞吐表现正常（如需测满载缓冲膨胀请切换 Apple networkQuality）") }
+                        if r < 160 { return ("空载正常 · 未测缓冲膨胀", .normal, "Cloudflare 边缘连接稳定，吞吐表现正常（未测满载缓冲膨胀）") }
+                        if r < 280 { return ("空载延迟偏高 · 未测缓冲膨胀", .notice, "跨洲或代理链路空载延迟较高，建议对比切换更近节点") }
+                        return ("空载延迟明显偏高", .anomaly, "当前到 Cloudflare 节点空载延迟较高，可检查线路拥塞情况")
                     }
-                    return ("测试完成", .normal, "已完成 Cloudflare 全球边缘节点上下行带宽测试")
+                    return ("带宽测试完成", .normal, "已完成 Cloudflare 全球边缘节点上下行带宽测试")
                 }()
 
                 let result = SpeedTestResult(
                     timestamp: Date(),
-                    interfaceName: boundBSD.isEmpty ? "默认路由" : boundBSD,
-                    bypassProxyDirect: bypassDirect,
+                    interfaceName: bypassDirect ? "默认路由（仅清空系统代理，未绑网卡）" : "默认路由",
+                    bypassProxyDirect: false,
                     nodeOption: .proxyCloudflare,
                     testEndpoint: "speed.cloudflare.com",
                     downloadMbps: dlMbps,
                     uploadMbps: ulMbps,
                     baseRTTMs: medianRTT,
-                    responsivenessRPM: estRPM,
+                    responsivenessRPM: 0,
                     bufferbloatGrade: grade,
                     level: level,
                     adviceText: advice
@@ -420,7 +428,11 @@ final class SpeedTestService: ObservableObject {
                     throw URLError(.badURL)
                 }
                 let dlStart = CFAbsoluteTimeGetCurrent()
-                let (dlData, _) = try await session.data(from: dlURL)
+                let (dlData, dlResp) = try await session.data(from: dlURL)
+                guard let dlHTTP = dlResp as? HTTPURLResponse, (200..<300).contains(dlHTTP.statusCode), dlData.count >= 65_536 else {
+                    let code = (dlResp as? HTTPURLResponse)?.statusCode ?? -1
+                    throw NSError(domain: "NetMeter.SpeedTest", code: code, userInfo: [NSLocalizedDescriptionKey: "中科大下载测速返回异常状态码 HTTP \(code)"])
+                }
                 let dlElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - dlStart)
                 let dlMbps = (Double(dlData.count) * 8.0 / dlElapsed) / 1_000_000.0
 
@@ -433,30 +445,34 @@ final class SpeedTestService: ObservableObject {
                 ulReq.httpMethod = "POST"
                 let payload = Data(repeating: 0x5A, count: 6_000_000)
                 let ulStart = CFAbsoluteTimeGetCurrent()
-                _ = try await session.upload(for: ulReq, from: payload)
+                let (_, ulResp) = try await session.upload(for: ulReq, from: payload)
+                guard let ulHTTP = ulResp as? HTTPURLResponse, (200..<300).contains(ulHTTP.statusCode) else {
+                    let code = (ulResp as? HTTPURLResponse)?.statusCode ?? -1
+                    throw NSError(domain: "NetMeter.SpeedTest", code: code, userInfo: [NSLocalizedDescriptionKey: "中科大上传测速返回异常状态码 HTTP \(code)"])
+                }
                 let ulElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - ulStart)
                 let ulMbps = (Double(payload.count) * 8.0 / ulElapsed) / 1_000_000.0
 
-                let estRPM = medianRTT.map { max(60, Int(round(60_000.0 / max(15.0, $0)))) } ?? 0
+                // 此模式仅测空载 RTT 与带宽，未测满载延迟，不伪造 Bufferbloat RPM
                 let (grade, level, advice): (String, InsightLevel, String) = {
                     if let r = medianRTT {
-                        if r < 40 { return ("优秀 · 低延迟", .normal, "国内宽带直连延迟极低，日常浏览与语音视频流畅") }
-                        if r < 90 { return ("良好 · 稳定可用", .normal, "国内直连链路稳定，吞吐表现正常") }
-                        return ("一般 · 延迟偏高", .notice, "国内直连延迟略高，可检查路由器负载或 Wi-Fi 信号")
+                        if r < 40 { return ("空载低延迟 · 未测缓冲膨胀", .normal, "国内节点空载延迟较低，吞吐表现正常（未测满载缓冲膨胀）") }
+                        if r < 90 { return ("空载正常 · 未测缓冲膨胀", .normal, "国内节点连接稳定，吞吐表现正常（未测满载缓冲膨胀）") }
+                        return ("空载延迟偏高 · 未测缓冲膨胀", .notice, "国内节点空载延迟略高，可检查路由器负载或 Wi-Fi 信号")
                     }
-                    return ("测试完成", .normal, "已完成中科大国内直连节点上下行带宽测试")
+                    return ("带宽测试完成", .normal, "已完成中科大节点上下行带宽测试")
                 }()
 
                 let result = SpeedTestResult(
                     timestamp: Date(),
-                    interfaceName: boundBSD.isEmpty ? "物理网卡直连" : boundBSD,
-                    bypassProxyDirect: true,
+                    interfaceName: "默认路由（仅清空系统代理，未绕过 TUN）",
+                    bypassProxyDirect: false,
                     nodeOption: .directUSTC,
                     testEndpoint: "test.ustc.edu.cn",
                     downloadMbps: dlMbps,
                     uploadMbps: ulMbps,
                     baseRTTMs: medianRTT,
-                    responsivenessRPM: estRPM,
+                    responsivenessRPM: 0,
                     bufferbloatGrade: grade,
                     level: level,
                     adviceText: advice

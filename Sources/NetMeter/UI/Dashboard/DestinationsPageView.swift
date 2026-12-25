@@ -1227,7 +1227,6 @@ private struct SiteMonitorDetailSheet: View {
     }
 
     private var hourlyChartCard: some View {
-        let cal = Calendar.autoupdatingCurrent
         let displayPoints = hourlyPoints.suffix(48)
         return DSCard(padding: DS.Space.md) {
             VStack(alignment: .leading, spacing: DS.Space.sm) {
@@ -1270,16 +1269,12 @@ private struct SiteMonitorDetailSheet: View {
                     Chart {
                         ForEach(Array(displayPoints)) { pt in
                             let date = Date(timeIntervalSince1970: TimeInterval(pt.hourTs))
-                            let hr = cal.component(.hour, from: date)
-                            let isNight = hr >= 0 && hr < 7
                             let bytes = metric == .upload ? pt.wanUp : pt.wanDown
                             let val: Double = unitMode == .rate ? (Double(bytes) / 3600.0) : Double(bytes)
-                            let barColor: Color = metric == .upload
-                                ? (isNight ? DS.Colors.upload : DS.Colors.download)
-                                : DS.Colors.download
+                            let barColor: Color = metric == .upload ? DS.Colors.upload : DS.Colors.download
 
                             BarMark(
-                                x: .value("时段", Fmt.timeHMFormatter.string(from: date)),
+                                x: .value("时段", date, unit: .hour),
                                 y: .value("数值", val)
                             )
                             .foregroundStyle(barColor.opacity(hoveredHourTs == pt.hourTs ? 1.0 : 0.85))
@@ -1302,8 +1297,8 @@ private struct SiteMonitorDetailSheet: View {
                     .chartXAxis {
                         AxisMarks(values: .automatic(desiredCount: 8)) { value in
                             AxisValueLabel {
-                                if let s = value.as(String.self) {
-                                    Text(verbatim: s)
+                                if let d = value.as(Date.self) {
+                                    Text(verbatim: Fmt.timeHMFormatter.string(from: d))
                                         .font(DS.Typography.monoCaption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -1341,7 +1336,10 @@ private struct SiteMonitorDetailSheet: View {
                                     .font(DS.Typography.secondaryMedium)
                                     .lineLimit(1)
                                     .frame(width: 96, alignment: .leading)
-                                Text(verbatim: "\(conn.remoteHostname.isEmpty ? conn.remoteAddress : conn.remoteHostname):\(conn.remotePort)")
+                                let hostDisplay = conn.remoteHostname.isEmpty
+                                    ? Fmt.maskIP(conn.remoteAddress, masked: appState.settings.maskPublicIPs)
+                                    : conn.remoteHostname
+                                Text(verbatim: "\(hostDisplay):\(conn.remotePort)")
                                     .font(DS.Typography.monoCaption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
