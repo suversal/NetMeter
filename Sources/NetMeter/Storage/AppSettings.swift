@@ -210,8 +210,8 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var dailySummaryNotificationEnabled: Bool = false
     var weeklySummaryNotificationEnabled: Bool = false
 
-    // A10 全局快捷键打开 Popover（默认 ⌥⌘N：keyCode 45 = 'N'，modifiers option+command）
-    var globalHotKeyEnabled: Bool = true
+    // A10 全局快捷键打开 Popover（默认关闭，用户主动开启后使用 ⌥⌘N：keyCode 45 = 'N'，modifiers option+command）
+    var globalHotKeyEnabled: Bool = false
     var globalHotKeyCode: UInt32 = 45       // kVK_ANSI_N
     var globalHotKeyModifiers: UInt32 = 0x0900  // cmdKey (0x0100) | optionKey (0x0800)
 

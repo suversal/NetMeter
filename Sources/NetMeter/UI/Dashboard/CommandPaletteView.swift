@@ -25,9 +25,9 @@ struct CommandPaletteView: View {
             QuickActionItem(
                 id: "act_ai_guard",
                 title: "打开 AI 护航中心并检测五大 AI 网关 TTFB",
-                subtitle: "三跳链路透视、Claude/ChatGPT 6 维防封雷达、SIGSTOP 防漏盾与防跳 IP 规则生成",
+                subtitle: "三跳链路透视、Claude/ChatGPT 出口与防漏审计、换节点防漏保护与规则建议",
                 icon: "brain.head.profile",
-                keywords: "ai guard claude chatgpt cursor codex 防封 护航 冻结 sigstop 时区 ttfb",
+                keywords: "ai guard claude chatgpt cursor codex 防封 护航 防漏 时区 ttfb",
                 run: {
                     appState.selectedDashboardSection = .aiGuard
                     appState.refreshAIGuardNow(forceProcessRefresh: true)
@@ -454,6 +454,9 @@ struct CommandPaletteView: View {
                                     let cleanKey = DestinationAnalyzer.cleanDisplayKey(d.destKey)
                                     let shownKey = Fmt.maskIP(cleanKey, masked: appState.settings.maskPublicIPs)
                                     Button {
+                                        if appState.sharedTimeRange == .today || appState.sharedTimeRange == .yesterday {
+                                            appState.sharedTimeRange = .last7Days
+                                        }
                                         appState.sharedSearchText = cleanKey
                                         appState.selectedDashboardSection = .destinations
                                         dismiss()

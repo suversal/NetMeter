@@ -70,6 +70,8 @@ struct HistoryPageView: View {
     @State private var previousPeriodBucket: TrafficBucket? = nil
     @State private var heatmapCells: [HeatmapCell]
     @State private var currentHeatmapAnchor: Date = Date()
+    @State private var reloadSeq: UInt64 = 0
+    @State private var isLoadingHistory: Bool = false
     @State private var hoveredRow: PeriodTrafficRow?
     @State private var hoveredHeatCell: HeatmapCell?
     @State private var heatmapGridWidth: CGFloat = 600
@@ -920,11 +922,15 @@ struct HistoryPageView: View {
     }
 
     private func reloadHistory(flushFirst: Bool) {
+        reloadSeq &+= 1
+        let seq = reloadSeq
+        if rows.isEmpty { isLoadingHistory = true }
         let curGranularity = granularity
         let curOffset = pageOffset
         let loc = appState.locationFilter
 
         let runQuery: @MainActor @Sendable () -> Void = {
+            guard reloadSeq == seq else { return }
             let cal = Calendar.current
             let now = Date()
 
@@ -940,6 +946,7 @@ struct HistoryPageView: View {
                 let heatAnchor = curOffset == 0 ? now : Date(timeIntervalSince1970: TimeInterval(endTs - 1))
                 currentHeatmapAnchor = heatAnchor
                 appState.db.query4WeekHeatmapAsync(now: heatAnchor, locationFilter: loc) { cells in
+                    guard reloadSeq == seq else { return }
                     heatmapCells = cells
                 }
 
@@ -947,12 +954,15 @@ struct HistoryPageView: View {
                 let prevEndDay = cal.date(byAdding: .day, value: -1, to: startDay) ?? startDay
                 let prevStartDay = cal.date(byAdding: .day, value: -(pageDays - 1), to: prevEndDay) ?? prevEndDay
                 appState.db.queryHourlyTotalsAsync(from: TimeBucket.startOfDay(prevStartDay), to: TimeBucket.endOfDay(prevEndDay), locationFilter: loc) { prevHourly in
+                    guard reloadSeq == seq else { return }
                     var total = TrafficBucket()
                     for b in prevHourly.values { total.add(b) }
                     previousPeriodBucket = total
                 }
 
                 appState.db.queryHourlyTotalsAsync(from: startTs, to: endTs, locationFilter: loc) { hourlyMap in
+                    guard reloadSeq == seq else { return }
+                    isLoadingHistory = false
                     var map: [String: (ts: Int, b: TrafficBucket)] = [:]
                     var ordered: [String] = []
                     var cur = startDay
@@ -993,6 +1003,7 @@ struct HistoryPageView: View {
                 let heatAnchor = curOffset == 0 ? now : afterEndMonth.addingTimeInterval(-1)
                 currentHeatmapAnchor = heatAnchor
                 appState.db.query4WeekHeatmapAsync(now: heatAnchor, locationFilter: loc) { cells in
+                    guard reloadSeq == seq else { return }
                     heatmapCells = cells
                 }
 
@@ -1002,6 +1013,7 @@ struct HistoryPageView: View {
                     to: Int(startMonth.timeIntervalSince1970),
                     locationFilter: loc
                 ) { prevHourly in
+                    guard reloadSeq == seq else { return }
                     var total = TrafficBucket()
                     for b in prevHourly.values { total.add(b) }
                     previousPeriodBucket = total
@@ -1012,6 +1024,8 @@ struct HistoryPageView: View {
                     to: Int(afterEndMonth.timeIntervalSince1970),
                     locationFilter: loc
                 ) { hourlyMap in
+                    guard reloadSeq == seq else { return }
+                    isLoadingHistory = false
                     var map: [String: (ts: Int, b: TrafficBucket)] = [:]
                     var ordered: [String] = []
                     var cur = startMonth

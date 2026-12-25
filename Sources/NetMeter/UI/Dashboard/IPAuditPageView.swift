@@ -210,6 +210,7 @@ struct IPAuditPageView: View {
             }
         }
         .onDisappear {
+            audit.cancelFullAudit()
             appState.vpsBenchmark.cancelBenchmark()
         }
         // 默认静默保护隐私与热点流量：进入页面仅展示上次缓存结果或待检提示，由用户点击「一键全面体检」或命令面板显式触发扫描
@@ -372,25 +373,34 @@ struct IPAuditPageView: View {
             .dsTooltip("隐藏公网 IP 中间段，方便安全截图分享", id: "ipaudit_mask_toggle", preferredEdge: .bottom)
 
             Button {
-                audit.runFullAudit(diagnostics: appState.diagnostics)
+                if audit.isRunningFullAudit {
+                    audit.cancelFullAudit()
+                } else {
+                    audit.runFullAudit(diagnostics: appState.diagnostics)
+                }
             } label: {
                 HStack(spacing: 5) {
                     if audit.isRunningFullAudit {
-                        ProgressView().controlSize(.mini)
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 11))
                     } else {
                         Image(systemName: "bolt.shield.fill")
                             .font(.system(size: 11))
                     }
-                    Text(audit.isRunningFullAudit ? "全面检测中…" : "一键全面体检")
+                    Text(audit.isRunningFullAudit ? "停止体检" : "一键全面体检")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 11)
                 .frame(height: 26)
-                .background(DS.Colors.downloadGradient, in: Capsule())
+                .background(
+                    audit.isRunningFullAudit
+                        ? AnyShapeStyle(DS.Colors.statusAnomaly)
+                        : AnyShapeStyle(DS.Colors.downloadGradient),
+                    in: Capsule()
+                )
             }
             .buttonStyle(.plain)
-            .disabled(audit.isRunningFullAudit)
             .fixedSize()
         }
         .padding(.horizontal, DS.Space.md)

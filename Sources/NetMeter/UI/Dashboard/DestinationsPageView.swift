@@ -48,6 +48,7 @@ struct DestinationsPageView: View {
     @State private var showInspector: Bool
     @State private var userToggledInspector: Bool = false
     @State private var isLoading: Bool = true
+    @State private var reloadSeq: UInt64 = 0
     @State private var siteDetailSelection: SiteDetailSelection? = nil
     @State private var sortOrder: [KeyPathComparator<DestinationSummaryRow>] = [
         .init(\.wanUp, order: .reverse)
@@ -975,6 +976,8 @@ struct DestinationsPageView: View {
     }
 
     private func reloadDestinations(flushFirst: Bool) {
+        reloadSeq &+= 1
+        let seq = reloadSeq
         let range = activeRangeTimestamps
         let loc = appState.locationFilter
 
@@ -984,6 +987,7 @@ struct DestinationsPageView: View {
                 to: range.end,
                 locationFilter: loc
             ) { fetched in
+                guard reloadSeq == seq else { return }
                 rows = fetched
                 recomputeVisibleData()
                 isLoading = false
@@ -1028,6 +1032,7 @@ private struct SiteMonitorDetailSheet: View {
     @State private var hourlyPoints: [DestinationHourlyPoint] = []
     @State private var appSlices: [DestinationAppSlice] = []
     @State private var isLoading: Bool = true
+    @State private var reloadSeq: UInt64 = 0
     @State private var metric: ChartMetric = .upload
     @State private var unitMode: ChartUnitMode = .rate
     @State private var hoveredHourTs: Int? = nil

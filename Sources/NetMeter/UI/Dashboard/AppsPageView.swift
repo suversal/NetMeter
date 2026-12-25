@@ -26,6 +26,7 @@ struct AppsPageView: View {
     @State private var showInspector: Bool
     @State private var userToggledInspector: Bool = false
     @State private var isLoading: Bool
+    @State private var reloadSeq: UInt64 = 0
     @State private var showTerminateConfirm: Bool = false
     @State private var actionFeedbackMessage: String? = nil
 
@@ -1113,6 +1114,8 @@ struct AppsPageView: View {
     // MARK: - 数据加载
 
     private func reloadAppRows(flushFirst: Bool) {
+        reloadSeq &+= 1
+        let seq = reloadSeq
         let range = activeRangeTimestamps
         let loc = appState.locationFilter
         let overrides = appState.settings.appCategoryOverrides
@@ -1124,6 +1127,7 @@ struct AppsPageView: View {
                 locationFilter: loc,
                 categoryOverrides: overrides
             ) { rows, attrs in
+                guard reloadSeq == seq else { return }
                 allRows = rows
                 proxyAttrRows = attrs
                 isLoading = false

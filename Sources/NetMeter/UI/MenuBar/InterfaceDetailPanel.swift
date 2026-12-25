@@ -81,7 +81,7 @@ final class InterfaceHoverCoordinator: ObservableObject {
                 }
             } else {
                 pendingTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    try? await Task.sleep(nanoseconds: 320_000_000)
                     guard let self, !Task.isCancelled, self.hoveringTriggerAnchor == anchor else { return }
                     self.activeAnchor = anchor
                     self.activeTarget = target
@@ -1050,6 +1050,13 @@ struct PopoverSideFlyoutView: View {
                             .padding(.vertical, 2)
                             .background(DS.Colors.statusAnomaly.opacity(0.14), in: Capsule())
                             .dsPointingHand()
+                        } else if appState.isHotspotActive {
+                            Text("热点已禁用快捷测速")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(DS.Colors.statusNotice)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(DS.Colors.statusNotice.opacity(0.14), in: Capsule())
                         } else {
                             Button {
                                 st.startTest(preferredPhysicalBSD: primaryBSD)

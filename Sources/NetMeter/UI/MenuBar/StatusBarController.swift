@@ -51,6 +51,7 @@ final class StatusBarController: NSObject {
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var appResignObserver: NSObjectProtocol?
+    private var previousFrontmostApp: NSRunningApplication?
     private var isPanelShown: Bool = false
     private let hoverCoordinator = InterfaceHoverCoordinator()
     private lazy var detailPanelController = InterfaceDetailPanelController(
@@ -428,6 +429,10 @@ final class StatusBarController: NSObject {
                 self.panelMotion.isPresented = true
             }
         }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != NSRunningApplication.current.processIdentifier {
+            previousFrontmostApp = front
+        }
         NSApp.activate(ignoringOtherApps: true)
 
         DispatchQueue.main.async { [weak self] in
@@ -445,6 +450,12 @@ final class StatusBarController: NSObject {
         statusItem.button?.highlight(false)
         isPanelShown = false
         appState.isPopoverVisible = false
+
+        let restoreTarget = previousFrontmostApp
+        previousFrontmostApp = nil
+        if NSApp.isActive, !appState.isDashboardVisible, let prev = restoreTarget, !prev.isTerminated {
+            prev.activate(options: [])
+        }
 
         guard let panel = menuPanel, panel.isVisible else {
             panelMotion.isPresented = false

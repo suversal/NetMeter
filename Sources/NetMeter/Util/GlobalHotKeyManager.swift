@@ -14,7 +14,7 @@ final class GlobalHotKeyManager: ObservableObject {
     static let presets: [Preset] = [
         Preset(label: "⌥⌘N（默认）", keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(cmdKey | optionKey)),
         Preset(label: "⌃⌥N", keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(controlKey | optionKey)),
-        Preset(label: "⇧⌘N", keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(cmdKey | shiftKey)),
+        Preset(label: "⌃⌥M", keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | optionKey)),
         Preset(label: "⌥⌘M", keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(cmdKey | optionKey)),
     ]
 

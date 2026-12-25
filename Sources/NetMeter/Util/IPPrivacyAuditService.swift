@@ -284,13 +284,33 @@ final class IPPrivacyAuditService: ObservableObject {
         return max(15, min(100, score))
     }
 
-    func invalidateAuditGeneration() {
+    private var fullAuditTask: Task<Void, Never>? = nil
+
+    func cancelFullAudit() {
+        fullAuditTask?.cancel()
+        fullAuditTask = nil
         auditGeneration &+= 1
         isRunningFullAudit = false
+        isCheckingIPProfile = false
+        isCheckingBlacklist = false
+        isCheckingDeepIntel = false
+        isCheckingMultiSources = false
+        isCheckingSplitMatrix = false
+        isCheckingStreaming = false
+        isCheckingProtocolStack = false
+        isCheckingDNSLeak = false
+        isCheckingWebRTC = false
+        isCheckingNAT = false
+        isCheckingIPv6 = false
+    }
+
+    func invalidateAuditGeneration() {
+        cancelFullAudit()
     }
 
     func runFullAudit(diagnostics: NetworkDiagnosticsService) {
         guard !isRunningFullAudit else { return }
+        fullAuditTask?.cancel()
         auditGeneration &+= 1
         let gen = auditGeneration
         isRunningFullAudit = true
@@ -308,14 +328,14 @@ final class IPPrivacyAuditService: ObservableObject {
         isCheckingNAT = true
         isCheckingIPv6 = true
 
-        Task { @MainActor [weak self] in
-            guard let self, self.auditGeneration == gen else { return }
+        fullAuditTask = Task { @MainActor [weak self] in
+            guard let self, self.auditGeneration == gen, !Task.isCancelled else { return }
             // 先并发启动不依赖直连 IP 预热的探针，同时预热本机物理网卡直连公网 IP
             async let pMulti: Void = self.runMultiSourceWaterfallCheck(expectedGen: gen)
             async let pStream: Void = self.runStreamingUnlockCheck(expectedGen: gen)
             async let pProto: Void = self.runProtocolAndPortStackCheck(expectedGen: gen)
             await diagnostics.ensurePublicIPsReady()
-            guard self.auditGeneration == gen else { return }
+            guard self.auditGeneration == gen, !Task.isCancelled else { return }
 
             async let p1: Void = self.runIPAndAIRiskCheck(diagnostics: diagnostics, expectedGen: gen)
             async let p3: Void = self.runSplitAndConnectivityCheck(diagnostics: diagnostics, expectedGen: gen)
@@ -325,6 +345,7 @@ final class IPPrivacyAuditService: ObservableObject {
             _ = await (pMulti, pStream, pProto, p1, p3, p5, p6, p7)
             if self.auditGeneration == gen {
                 self.isRunningFullAudit = false
+                self.fullAuditTask = nil
             }
         }
     }

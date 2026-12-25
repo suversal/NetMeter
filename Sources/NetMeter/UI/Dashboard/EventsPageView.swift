@@ -24,6 +24,7 @@ struct EventsPageView: View {
     @State private var showInspector: Bool
     @State private var userToggledInspector: Bool = false
     @State private var isLoading: Bool
+    @State private var reloadSeq: UInt64 = 0
     @State private var hoveredSampleIndex: Int?
     private let hasInitialHoverInjection: Bool
 
@@ -282,7 +283,7 @@ struct EventsPageView: View {
         .onChange(of: appState.sharedCustomStart) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
         .onChange(of: appState.sharedCustomEnd) { _, _ in if appState.sharedTimeRange == .custom { reloadEvents(flushFirst: false) } }
         .onChange(of: appState.todayEventsCount) { _, _ in reloadEvents(flushFirst: false) }
-        .onChange(of: appState.ongoingEvent) { _, _ in reloadEvents(flushFirst: false) }
+        .onChange(of: appState.ongoingEvent?.id) { _, _ in reloadEvents(flushFirst: false) }
     }
 
     private var topConditionBar: some View {
@@ -816,10 +817,13 @@ struct EventsPageView: View {
     }
 
     private func reloadEvents(flushFirst: Bool) {
+        reloadSeq &+= 1
+        let seq = reloadSeq
         let range = activeRangeTimestamps
         let loc = appState.locationFilter
         let work: @MainActor @Sendable () -> Void = {
             appState.db.queryUploadEventsAsync(from: range.start, to: range.end, locationFilter: loc) { list in
+                guard reloadSeq == seq else { return }
                 dbEvents = list
                 isLoading = false
                 if selectedEventID == nil || !mergedEvents.contains(where: { $0.id == selectedEventID }) {
