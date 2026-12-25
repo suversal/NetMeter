@@ -382,10 +382,10 @@ final class NetworkControlService: ObservableObject {
             return "DHCP 默认"
         }
         let curSet = Set(svc.configuredDNS)
-        if let matched = allDNSPresets.first(where: { !$0.servers.isEmpty && !Set($0.servers).isDisjoint(with: curSet) }) {
+        if let matched = allDNSPresets.first(where: { !$0.servers.isEmpty && ($0.servers == svc.configuredDNS || Set($0.servers) == curSet) }) {
             return matched.name
         }
-        return svc.configuredDNS.first ?? "自定义 DNS"
+        return svc.configuredDNS.count > 1 ? "自定义混合 DNS (\(svc.configuredDNS.count))" : (svc.configuredDNS.first ?? "自定义 DNS")
     }
 
     init() {

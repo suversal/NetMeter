@@ -1201,9 +1201,9 @@ enum IPAllInOneProbesEngine {
                 if apiRes.statusCode == 403 {
                     let isCliChallenge = aBody.contains("just a moment") || aBody.contains("cf-chl") || aBody.contains("challenge-platform")
                     if isCliChallenge && !loc.isEmpty {
-                        item.state = .unlocked
+                        item.state = .partial
                         item.regionCode = loc
-                        item.detailNote = "Claude 区域可用 (\(flag(loc)) \(loc)，命令行非浏览器指纹触发常规保护)"
+                        item.detailNote = "出口地区 (\(flag(loc)) \(loc)) 触发 Cloudflare 质询 (HTTP 403)，命令行探针无法确认完整解锁"
                     } else {
                         item.state = .blocked
                         item.regionCode = loc
@@ -1214,12 +1214,12 @@ enum IPAllInOneProbesEngine {
             }
 
             if !loc.isEmpty {
-                item.state = .unlocked
+                item.state = .partial
                 item.regionCode = loc
-                item.detailNote = "Claude 区域边缘正常解锁 (\(flag(loc)) \(loc))"
+                item.detailNote = "仅边缘 trace 可达 (\(flag(loc)) \(loc))，官方接口超时未确认完整解锁"
             } else {
                 item.state = .partial
-                item.detailNote = "边缘可达"
+                item.detailNote = "边缘可达，接口未确认"
             }
             return item
 
@@ -1571,10 +1571,19 @@ enum IPAllInOneProbesEngine {
                     level: .normal
                 )
             }
-        } else if observations.count >= 2 && (distinctPorts.count > 1 || distinctIPs.count > 1) {
-            let reason = distinctIPs.count > 1
-                ? "不同 STUN 走了不同出口 IP（存在 UDP 分流或多线负载均衡）"
-                : "同一本地端口发往不同目标时被网关分配了不同公网端口"
+        } else if observations.count >= 2 && distinctIPs.count > 1 {
+            return NATTypeAuditReport(
+                isCompleted: true,
+                natTypeTitle: "多出口分流 · NAT 类型未确认",
+                mappingBehavior: "不同 STUN 走了不同出口 IP",
+                filteringBehavior: "存在代理分流或多线出口",
+                localBoundPort: localPort,
+                mappedEndpoints: endpointStrings,
+                consoleGrade: "需关闭分流/单出口下重测",
+                p2pVerdict: "国内外 STUN 请求落在了不同公网出口 IP 上（通常由代理 UDP 分流或多线负载均衡引起），无法据此判定单一宽带 NAT 类型。",
+                level: .notice
+            )
+        } else if observations.count >= 2 && distinctPorts.count > 1 {
             return NATTypeAuditReport(
                 isCompleted: true,
                 natTypeTitle: "NAT 4 · 对称型 (Symmetric NAT)",
@@ -1583,20 +1592,20 @@ enum IPAllInOneProbesEngine {
                 localBoundPort: localPort,
                 mappedEndpoints: endpointStrings,
                 consoleGrade: "Switch: NAT D · PS5: Type 3 (受限)",
-                p2pVerdict: "\(reason)。对称型 NAT 会导致联机游戏难以 P2P 建连、异地组网退化为高延迟 DERP 中继，建议检查光猫多层大内网 (CGNAT) 或路由器开启 FullCone/UPnP。",
+                p2pVerdict: "同一本地端口发往不同目标时被网关分配了不同公网端口。对称型 NAT 会导致联机游戏难以 P2P 建连、异地组网退化为高延迟 DERP 中继，建议检查光猫多层大内网 (CGNAT) 或路由器开启 FullCone/UPnP。",
                 level: .notice
             )
         } else {
             return NATTypeAuditReport(
                 isCompleted: true,
-                natTypeTitle: "单节点可达 · 锥形/常规 NAT",
-                mappingBehavior: "公网映射 :\(first.mappedPort)",
-                filteringBehavior: "常规状态防火墙",
+                natTypeTitle: "样本不足 · 仅单 STUN 节点响应",
+                mappingBehavior: "公网映射 :\(first.mappedPort)（缺少第二节点对照）",
+                filteringBehavior: "未确认",
                 localBoundPort: localPort,
                 mappedEndpoints: endpointStrings,
-                consoleGrade: "Switch: NAT B · PS5: Type 2",
-                p2pVerdict: "基础 UDP STUN 穿透正常，仅单个公共 STUN 节点在时限内响应。",
-                level: .normal
+                consoleGrade: "待确认（至少需 2 个同出口节点）",
+                p2pVerdict: "仅 1 个 STUN 节点在时限内响应，无法区分锥形 NAT 与对称型 NAT，请稍后重试或检查 UDP 防火墙策略。",
+                level: .notice
             )
         }
     }

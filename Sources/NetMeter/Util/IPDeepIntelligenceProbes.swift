@@ -540,8 +540,8 @@ enum IPDeepIntelligenceEngine {
             rep.echSupported = true
             rep.echDetail = "已启用 ECH 加密 SNI"
         } else if dohRes.hasECHRecord {
-            rep.echSupported = true
-            rep.echDetail = "DNS HTTPS 记录含 ECH 公钥（现代浏览器可用）"
+            rep.echSupported = false
+            rep.echDetail = "仅 DNS HTTPS 记录含 ECH 公钥（未完成实际 ECH TLS 握手验证）"
         } else {
             rep.echSupported = false
             rep.echDetail = dohRes.dohOK ? "DNS 未返回 ECH 参数（明文 SNI）" : "DoH 通道受阻"

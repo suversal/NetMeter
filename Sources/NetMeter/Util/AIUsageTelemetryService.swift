@@ -562,7 +562,8 @@ final class AIUsageTelemetryService: ObservableObject {
     private let cacheBox = FileCacheBox()
 
     init() {
-        self.isEnabled = (UserDefaults.standard.object(forKey: "nm.aiguard.usage.enabled") as? Bool) ?? true
+        // 默认关闭本地会话日志遥测，保护用户隐私，需由用户主动开启后再扫描外部 AI 工具日志
+        self.isEnabled = (UserDefaults.standard.object(forKey: "nm.aiguard.usage.enabled") as? Bool) ?? false
         let savedDays = UserDefaults.standard.integer(forKey: "nm.aiguard.usage.rangeDays")
         self.selectedRange = AIUsageRangeDays(rawValue: savedDays) ?? .fourteen
     }

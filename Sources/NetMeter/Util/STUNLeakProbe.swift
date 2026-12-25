@@ -350,6 +350,12 @@ enum STUNLeakProbe {
             )
         }
 
+        let respondedCount = nodes.filter { $0.reflexiveIP != nil }.count
+        let totalCount = nodes.count
+        let partialTimeout = respondedCount < totalCount
+        let detail = partialTimeout
+            ? "NetMeter 发起的 IPv4 UDP STUN 探测共有 \(respondedCount)/\(totalCount) 个节点响应且均未返回宽带直连地址（其余 \(totalCount - respondedCount) 个节点超时未确认；浏览器内核 ICE/IPv6 可在「IP 体检」页交叉验证）。"
+            : "NetMeter 进程发起的 \(totalCount)/\(totalCount) 个国内外 IPv4 UDP STUN 探测均未返回本机宽带直连地址（浏览器内核 ICE/IPv6 可在「IP 体检」页进一步交叉验证）。"
         return STUNDualTrackSummary(
             outcome: .noLeakObserved,
             isCompleted: true,
@@ -358,9 +364,9 @@ enum STUNLeakProbe {
             globalReflexiveIP: globalIP,
             leakedRealIPs: [],
             fastestRTTMs: fastest,
-            level: .normal,
-            badgeText: "未发现宽带 IP 暴露",
-            detailText: "NetMeter 进程发起的国内外 IPv4 UDP STUN 探测均未返回本机宽带直连地址（浏览器内核 ICE/IPv6 可在「IP 体检」页进一步交叉验证）。",
+            level: (partialTimeout && respondedCount < 2) ? .notice : .normal,
+            badgeText: partialTimeout ? "已响应节点未见暴露 (\(respondedCount)/\(totalCount))" : "未发现宽带 IP 暴露",
+            detailText: detail,
             nodes: nodes,
             generation: generation
         )
@@ -404,10 +410,10 @@ enum STUNLeakProbe {
                     if Task.isCancelled {
                         return (idx, srv.isDomestic, STUNProbeNodeResult(stunName: srv.name, stunServer: "\(srv.host):\(srv.port)", reflexiveIP: nil, latencyMs: nil, isRealISPLeak: false))
                     }
-                    let allowV6 = !knownDirectIPv6.isEmpty
+                    // 始终对 STUN 列表执行 IPv4 UDP 探测，避免双栈环境下将全部节点（含 IPv4 字面量）切到 IPv6 导致 IPv4 漏测
                     let probe = await withCheckedContinuation { (cont: CheckedContinuation<(reflexiveIP: String?, rttMs: Double?), Never>) in
                         DispatchQueue.global(qos: .utility).async {
-                            cont.resume(returning: Self.queryServer(host: srv.host, port: srv.port, timeoutMs: 1450, allowIPv6: allowV6))
+                            cont.resume(returning: Self.queryServer(host: srv.host, port: srv.port, timeoutMs: 1450, allowIPv6: false))
                         }
                     }
                     let leaked = probe.reflexiveIP.map(isRealLeak) ?? false

@@ -565,7 +565,6 @@ struct SettingsPageView: View {
 
                 settingRow(label: "电脑空闲状态判定时长") {
                     let idleOptions: [(Int, String)] = [
-                        (5, "无操作满 5 秒（测试）"),
                         (60, "无操作满 1 分钟"),
                         (300, "无操作满 5 分钟（默认）"),
                         (600, "无操作满 10 分钟"),
@@ -612,6 +611,7 @@ struct SettingsPageView: View {
                     }
                     Spacer()
                     Toggle("", isOn: $appState.settings.weeklySummaryNotificationEnabled)
+                        .labelsHidden()
                         .toggleStyle(.switch)
                 }
 
@@ -627,6 +627,7 @@ struct SettingsPageView: View {
                     }
                     Spacer()
                     Toggle("", isOn: $appState.settings.alertsEnabled)
+                        .labelsHidden()
                         .toggleStyle(.switch)
                 }
 
@@ -634,7 +635,13 @@ struct SettingsPageView: View {
                     HStack(spacing: 8) {
                         Text("当公网上传超过")
                             .font(DS.Typography.body)
-                        TextField("Mbps", value: $appState.settings.uploadAlertThresholdMbps, format: .number)
+                        TextField("Mbps", value: Binding(
+                            get: { appState.settings.uploadAlertThresholdMbps },
+                            set: { newVal in
+                                guard newVal.isFinite else { return }
+                                appState.settings.uploadAlertThresholdMbps = min(10_000, max(0.5, newVal))
+                            }
+                        ), format: .number)
                             .textFieldStyle(.roundedBorder)
                             .font(DS.Typography.monoSmall)
                             .frame(width: 68)
@@ -1135,75 +1142,6 @@ struct SettingsPageView: View {
         }
     }
 
-    // MARK: - 6. A12 局域网同网设备发现（ARP + Bonjour，只展示不抓包）
-
-    private var lanDiscoveryCard: some View {
-        settingsSectionCard(title: "局域网在线设备", icon: "desktopcomputer.and.arrow.down", subtitle: "扫描当前局域网内的活跃设备（仅读取设备列表，不抓包）；宽带总上传偏高时可辅助排查 NAS、摄像头等设备") {
-            VStack(alignment: .leading, spacing: DS.Space.sm) {
-                HStack {
-                    Text("其他局域网设备的流量不经过本机，若账单总量远高于本机记录，可重点核查以下联网设备。")
-                        .font(DS.Typography.secondary)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        isScanningLAN = true
-                        LANScanner.scanAsync(localIP: appState.networkSummary.localIP) { list in
-                            lanDevices = list
-                            isScanningLAN = false
-                            hasScannedLAN = true
-                        }
-                    } label: {
-                        Label(isScanningLAN ? "正在扫描…" : "扫描局域网设备", systemImage: "dot.radiowaves.left.and.right")
-                    }
-                    .buttonStyle(.aurora)
-                    .fixedSize()
-                    .disabled(isScanningLAN)
-                }
-
-                if hasScannedLAN {
-                    if lanDevices.isEmpty {
-                        Text("ARP 表中暂未发现其他活跃同网设备。")
-                            .font(DS.Typography.secondary)
-                            .foregroundStyle(.tertiary)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
-                            ForEach(lanDevices) { dev in
-                                HStack(spacing: DS.Space.xs) {
-                                    Image(systemName: dev.isGatewayOrSelfHint == "网关" ? "wifi.router" : (dev.isGatewayOrSelfHint == "本机" ? "laptopcomputer" : "network"))
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(DS.Colors.lan)
-                                        .frame(width: 18)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 4) {
-                                            Text(verbatim: dev.displayName)
-                                                .font(DS.Typography.secondaryMedium)
-                                                .lineLimit(1)
-                                            if !dev.isGatewayOrSelfHint.isEmpty {
-                                                Text(verbatim: dev.isGatewayOrSelfHint)
-                                                    .font(.system(size: 8.5, weight: .semibold))
-                                                    .foregroundStyle(DS.Colors.download)
-                                                    .padding(.horizontal, 4)
-                                                    .padding(.vertical, 0.5)
-                                                    .background(DS.Colors.download.opacity(0.14), in: Capsule())
-                                            }
-                                        }
-                                        Text(verbatim: "\(Fmt.maskIP(dev.ipAddress, masked: appState.settings.maskPublicIPs)) · \(Fmt.maskMAC(dev.macAddress, masked: appState.settings.maskPublicIPs))")
-                                            .font(DS.Typography.monoCaption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(DS.Space.xs)
-                                .background(DS.Colors.subtleFill(colorScheme), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - 7. 自定义局域网网段 CIDR
 
     private var networkCIDRCard: some View {
@@ -1391,7 +1329,8 @@ struct SettingsPageView: View {
 
     private var aboutCard: some View {
         let sortedIfaces = appState.cumulative64.keys.sorted()
-        return settingsSectionCard(title: "关于 NetMeter 与统计口径", icon: "info.circle.fill", subtitle: "版本 3.5.0 · 原生轻量、数据仅存于本机的全能流量监控与 AI 网络护航工具") {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.0"
+        return settingsSectionCard(title: "关于 NetMeter 与统计口径", icon: "info.circle.fill", subtitle: "版本 \(appVersion) · 原生轻量、数据仅存于本机的全能流量监控与 AI 网络护航工具") {
             VStack(alignment: .leading, spacing: DS.Space.xs) {
                 Text("• 公网流量：访问外部互联网的真实连接流量合计；经本地代理（Clash / Mihomo / Surge 等）中转的应用流量按活跃比例归因展示，不重复计入总计。")
                     .font(DS.Typography.secondary)

@@ -22,7 +22,7 @@ struct AIGuardPageView: View {
     let appState: AppState
     @ObservedObject private var guardSvc: AIGuardService
     @Environment(\.colorScheme) private var colorScheme
-    @State private var selectedTab: SubTab = .usage
+    @State private var selectedTab: SubTab = .exitAndDiagnosis
     @State private var showLogsExpanded: Bool = false
     @State private var showRepairSheet: Bool = false
 

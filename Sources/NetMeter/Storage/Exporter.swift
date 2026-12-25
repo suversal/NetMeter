@@ -372,9 +372,10 @@ enum TrafficExporter {
             outScopeDesc = rawScopeDesc
         }
 
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.0"
         let payload = ExportPayload(
             app: "NetMeter",
-            version: "3.5.0",
+            version: appVersion,
             exportedAt: Date(),
             locationFilter: outFilter,
             exportScope: exportFullArchive ? "all_locations_archive" : "filtered_scope_only",
