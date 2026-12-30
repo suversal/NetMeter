@@ -716,7 +716,7 @@ enum MihomoControllerClient {
             defer { sem.signal() }
             guard err == nil,
                   let http = resp as? HTTPURLResponse,
-                  let data, data.count <= 512_000 else { return }
+                  let data, data.count <= 8_000_000 else { return }
             outcome = (http.statusCode, data)
         }
         task.resume()
@@ -821,8 +821,9 @@ enum MihomoControllerClient {
         guard sentOk else { return nil }
 
         var respData = Data()
-        var buf = [UInt8](repeating: 0, count: 8192)
-        while respData.count < 512_000 {
+        var buf = [UInt8](repeating: 0, count: 16384)
+        let maxResponseBytes = 8_000_000
+        while respData.count < maxResponseBytes {
             let waitMs = remainingMs(until: deadlineNs)
             guard waitMs > 0 else { return nil }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -837,11 +838,14 @@ enum MihomoControllerClient {
                 respData.append(buf, count: n)
             } else if n == 0 {
                 break
-            } else if errno == EAGAIN || errno == EINTR {
+            } else if errno == EINTR || errno == EAGAIN {
                 continue
             } else {
                 return nil
             }
+        }
+        if respData.count >= maxResponseBytes {
+            return nil
         }
         return parseStrictHTTPResponse(respData)
     }

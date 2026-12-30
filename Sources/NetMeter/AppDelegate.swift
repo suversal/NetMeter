@@ -142,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isTerminatingAfterFlush = true
         GlobalHotKeyManager.shared.unregister()
         appState.toolbox.stopAllActiveOperations()
+        appState.aiGuard.loopbackProxy.stop()
         appState.speedTest.cancelTest()
         appState.vpsBenchmark.cancelBenchmark()
 

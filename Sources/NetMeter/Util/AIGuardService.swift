@@ -209,6 +209,23 @@ final class AIGuardService: ObservableObject {
     @Published var isRunningFullCheckup: Bool = false
     @Published var lastObservationStatusText: String = "开启自动复测时会在打开页面或切网时核验出口；关闭后仅在点击「检查当前出口」时探测"
 
+    // MARK: - Fail-Closed Exit Protection (Phase 1 Mihomo Gate + Phase 2 Loopback Proxy)
+
+    @Published var guardPolicy: AIGuardPolicyConfig = AIGuardPolicyConfig.load()
+    @Published var guardSnapshot: AIGuardCoordinatorSnapshot = AIGuardCoordinatorSnapshot()
+    @Published var loopbackProxyStats: AIGuardLoopbackProxyStats = AIGuardLoopbackProxyStats()
+    @Published var isMutatingGuardInfrastructure: Bool = false
+    @Published var lastGuardOperationMessage: String = ""
+
+    let guardAuthBox = AIGuardAuthorizationBox()
+    lazy var guardCoordinator = AIGuardCoordinator(
+        policy: guardPolicy,
+        authBox: guardAuthBox
+    )
+    lazy var loopbackProxy = AIGuardLoopbackProxy(authBox: guardAuthBox)
+    private var guardReconcileTimer: Timer? = nil
+    private var lastGuardSelfMutationTime: TimeInterval = 0
+
     /// AI 护航第一批能力：一键诊断 · 官方状态页 · 基线对比 · 恢复提醒 · 7 天脱敏时间线
     let diagnosis = AIGuardDiagnosisService()
     /// AI 护航高频主屏：本地只读 Claude Code / Codex 用量、费用估算与 5 小时窗口倒计时
@@ -270,7 +287,242 @@ final class AIGuardService: ObservableObject {
         #if !NETMETER_TESTS
         startEventDrivenMonitors()
         refreshNotificationAuthStatus()
+        bootstrapFailClosedGuard()
         #endif
+    }
+
+    // MARK: - Fail-Closed Exit Protection Coordinator & Loopback Proxy Integration
+
+    private func bootstrapFailClosedGuard() {
+        let proxy = self.loopbackProxy
+        let coord = self.guardCoordinator
+        proxy.setStatsCallback { [weak self] st in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.loopbackProxyStats != st {
+                    self.loopbackProxyStats = st
+                }
+            }
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await coord.setCallbacks(
+                onStateChange: { [weak self] snap in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if self.guardSnapshot != snap {
+                            if self.guardSnapshot.state != snap.state {
+                                self.lastGuardSelfMutationTime = Date().timeIntervalSince1970
+                            }
+                            self.guardSnapshot = snap
+                            self.recomputeDerivedAlertState()
+                        }
+                    }
+                },
+                onTripKillLocalTunnels: {
+                    proxy.killAllActiveAITunnels()
+                }
+            )
+            // If protection was previously enabled, NEVER trust old cached success on startup: re-arm fail-closed!
+            if await MainActor.run(body: { self.guardPolicy.isEnforcementEnabled }) {
+                await MainActor.run {
+                    self.syncLoopbackProxyConfig()
+                    if self.guardPolicy.loopbackProxyEnabled {
+                        _ = self.loopbackProxy.start()
+                    }
+                    self.startGuardReconcileTimer()
+                }
+                await coord.enableAutomaticProtection()
+            } else if await MainActor.run(body: { self.guardPolicy.loopbackProxyEnabled }) {
+                await MainActor.run {
+                    self.syncLoopbackProxyConfig()
+                    _ = self.loopbackProxy.start()
+                }
+            }
+        }
+    }
+
+    private func startGuardReconcileTimer() {
+        guardReconcileTimer?.invalidate()
+        guardReconcileTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.guardPolicy.isEnforcementEnabled else { return }
+                await self.guardCoordinator.reconcileRuntime()
+            }
+        }
+    }
+
+    private func stopGuardReconcileTimer() {
+        guardReconcileTimer?.invalidate()
+        guardReconcileTimer = nil
+    }
+
+    private func syncLoopbackProxyConfig() {
+        let creds = MihomoConfigTransaction.loadCredentials()
+        let mixed = guardSnapshot.lastRuntime.mixedPort > 0
+            ? guardSnapshot.lastRuntime.mixedPort
+            : (cachedDiscoveredPorts.first(where: { $0 > 0 }) ?? 7897)
+        // If dedicated nm-ai listener credentials exist use them; otherwise route authorized AI traffic
+        // to Mihomo's mixed-port so user's existing Clash routing rules handle it seamlessly!
+        let aiPort = (creds?.aiPort ?? 0) > 0 ? creds!.aiPort : mixed
+        let aiUser = (creds?.aiPort ?? 0) > 0 ? (creds?.aiUsername ?? "") : ""
+        let aiPass = (creds?.aiPort ?? 0) > 0 ? (creds?.aiPassword ?? "") : ""
+        let cfg = AIGuardLoopbackProxyConfig(
+            listenPort: guardPolicy.loopbackProxyPort,
+            aiUpstreamPort: aiPort,
+            aiUpstreamUsername: aiUser,
+            aiUpstreamPassword: aiPass,
+            normalUpstreamPort: mixed,
+            customProtectedHosts: guardPolicy.customProtectedHosts,
+            strictBlockRawIPs: guardPolicy.protectionMode == .strict
+        )
+        loopbackProxy.updateConfig(cfg)
+    }
+
+    func refreshGuardRuntimeGroups() {
+        Task {
+            let snap = await guardCoordinator.refreshRuntimeSnapshotOnly()
+            await MainActor.run {
+                if self.guardPolicy.guardedGroupName.isEmpty && !snap.guardedGroupName.isEmpty {
+                    self.guardPolicy.guardedGroupName = snap.guardedGroupName
+                    self.guardPolicy.save()
+                }
+            }
+        }
+    }
+
+    /// 一键开启保护：直接守护用户选定的现有 Clash 策略组（仅在该组缺少 REJECT 时最小化补充 REJECT，完全不动用户分流规则）
+    func enableFailClosedGuard() {
+        guard !isMutatingGuardInfrastructure else { return }
+        isMutatingGuardInfrastructure = true
+        let targetGroup = !guardPolicy.guardedGroupName.isEmpty
+            ? guardPolicy.guardedGroupName
+            : guardSnapshot.lastRuntime.guardedGroupName
+        lastGuardOperationMessage = targetGroup.isEmpty
+            ? "正在读取 Clash 策略组并建立保护…"
+            : "正在检查策略组「\(targetGroup)」并启用零首包保护…"
+
+        workerQueue.async { [weak self] in
+            let resolvedGroup: String = {
+                if !targetGroup.isEmpty { return targetGroup }
+                if let desc = MihomoControllerClient.discoverRuntime() {
+                    let s = MihomoGuardController.inspectRuntimeSync(descriptor: desc)
+                    return s.guardedGroupName
+                }
+                return ""
+            }()
+            guard !resolvedGroup.isEmpty else {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isMutatingGuardInfrastructure = false
+                    self.lastGuardOperationMessage = "未检测到运行中的 Clash / Mihomo 策略组，请先确认代理客户端已启动。"
+                }
+                return
+            }
+
+            let res = MihomoConfigTransaction.ensureRejectOptionInGroup(groupName: resolvedGroup)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isMutatingGuardInfrastructure = false
+                self.lastGuardOperationMessage = res.message
+                self.appendLog(
+                    level: res.ok ? .normal : .anomaly,
+                    title: res.ok ? "已启用「\(resolvedGroup)」防直连保护" : "启用防直连保护失败",
+                    detail: res.message
+                )
+                guard res.ok else { return }
+                self.lastGuardSelfMutationTime = Date().timeIntervalSince1970
+                self.guardPolicy.guardedGroupName = resolvedGroup
+                self.guardPolicy.isEnforcementEnabled = true
+                self.guardPolicy.save()
+                self.syncLoopbackProxyConfig()
+                if self.guardPolicy.loopbackProxyEnabled {
+                    _ = self.loopbackProxy.start()
+                }
+                self.startGuardReconcileTimer()
+                Task {
+                    await self.guardCoordinator.updatePolicy(self.guardPolicy)
+                    await self.guardCoordinator.enableAutomaticProtection()
+                }
+                self.refreshPassiveLocalAuditAsync()
+            }
+        }
+    }
+
+    /// 关闭保护并恢复策略组原节点（若曾写入订阅脚本包装也会一并清理还原）
+    func disableAndRestoreFailClosedGuard() {
+        guard !isMutatingGuardInfrastructure else { return }
+        isMutatingGuardInfrastructure = true
+        lastGuardOperationMessage = "正在关闭保护并恢复策略组…"
+        stopGuardReconcileTimer()
+        loopbackProxy.stop()
+        guardPolicy.isEnforcementEnabled = false
+        guardPolicy.loopbackProxyEnabled = false
+        guardPolicy.save()
+
+        Task {
+            await guardCoordinator.disableProtection(restoreNode: true)
+            await MainActor.run {
+                self.isMutatingGuardInfrastructure = false
+                self.lastGuardOperationMessage = "已关闭 AI 防直连保护并恢复策略组原节点。"
+                self.appendLog(level: .normal, title: "已关闭 AI 防直连保护", detail: "已停止拦截并恢复原策略组节点。")
+                self.refreshPassiveLocalAuditAsync()
+            }
+        }
+    }
+
+    func beginManualNodeSwitchHold() {
+        Task {
+            await guardCoordinator.beginManualHold()
+            await MainActor.run {
+                self.appendLog(level: .notice, title: "已开启换节点手动阻断", detail: "NM-AI-GATE 已切为 REJECT 并清理存量连接，现在可以安全切换节点。")
+            }
+        }
+    }
+
+    func releaseManualNodeSwitchHold() {
+        Task {
+            let res = await guardCoordinator.releaseManualHold()
+            await MainActor.run {
+                self.lastGuardOperationMessage = res.message
+                self.appendLog(
+                    level: res.allowed ? .normal : .anomaly,
+                    title: res.allowed ? "新节点已验证并恢复放行" : "新出口未通过核验 · 保持阻断",
+                    detail: res.message
+                )
+            }
+        }
+    }
+
+    func triggerGuardRevalidateNow() {
+        Task {
+            await guardCoordinator.triggerManualRevalidate()
+        }
+    }
+
+    func updateGuardPolicy(_ newPolicy: AIGuardPolicyConfig) {
+        guardPolicy = newPolicy
+        guardPolicy.save()
+        syncLoopbackProxyConfig()
+        if guardPolicy.loopbackProxyEnabled {
+            _ = loopbackProxy.start()
+        } else {
+            loopbackProxy.stop()
+        }
+        Task {
+            await guardCoordinator.updatePolicy(newPolicy)
+        }
+    }
+
+    func bindClaudeCLIToLoopbackGuardProxy() {
+        if !guardPolicy.loopbackProxyEnabled {
+            guardPolicy.loopbackProxyEnabled = true
+            guardPolicy.save()
+        }
+        syncLoopbackProxyConfig()
+        _ = loopbackProxy.start()
+        let url = "http://127.0.0.1:\(guardPolicy.loopbackProxyPort)"
+        applyClaudeCLIProxyBinding(proxyURL: url)
     }
 
     // MARK: - Default Gateways
@@ -341,7 +593,7 @@ final class AIGuardService: ObservableObject {
                 guard self.lastKnownPathSignature != sig else { return }
                 self.lastKnownPathSignature = sig
                 if !isInitial {
-                    self.handleEnvironmentInvalidation(reason: "网络路由或虚拟网卡状态发生变化")
+                    self.handleEnvironmentInvalidation(reason: "网络路由或虚拟网卡状态发生变化", isOSNetworkOrWakeChange: true)
                 }
             }
         }
@@ -407,7 +659,13 @@ final class AIGuardService: ObservableObject {
         vnodeDebounceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                self?.handleEnvironmentInvalidation(reason: "代理配置或订阅规则已更新")
+                guard let self else { return }
+                // 忽略 NetMeter 自身切换策略组触发 Mihomo 写 cache.db 或安装配置产生的目录事件，防止自激死循环
+                if self.guardPolicy.isEnforcementEnabled,
+                   (Date().timeIntervalSince1970 - self.lastGuardSelfMutationTime) < 6.0 {
+                    return
+                }
+                self.handleEnvironmentInvalidation(reason: "代理配置或订阅规则已更新", isOSNetworkOrWakeChange: false)
             }
         }
         vnodeDebounceWorkItem = item
@@ -416,10 +674,10 @@ final class AIGuardService: ObservableObject {
 
     func handleSystemDidWake(diagnostics: NetworkDiagnosticsService) {
         cachedDiagnostics = diagnostics
-        handleEnvironmentInvalidation(reason: "Mac 唤醒恢复联网")
+        handleEnvironmentInvalidation(reason: "Mac 唤醒恢复联网", isOSNetworkOrWakeChange: true)
     }
 
-    private func handleEnvironmentInvalidation(reason: String) {
+    private func handleEnvironmentInvalidation(reason: String, isOSNetworkOrWakeChange: Bool = false) {
         networkGeneration &+= 1
         gatewayProbeGeneration &+= 1
         activeCheckTask?.cancel()
@@ -437,9 +695,16 @@ final class AIGuardService: ObservableObject {
         splitExitComparison.markAllStale()
         stunDualTrack.markStale()
         diagnosis.handleNetworkInvalidation(reason: reason, newGeneration: networkGeneration)
+        // 仅将真实系统网络变化/唤醒转发给门禁状态机；策略组节点变化由 coordinator 自身的 2s reconcileRuntime 精准感知，杜绝自激循环！
+        if guardPolicy.isEnforcementEnabled && isOSNetworkOrWakeChange {
+            Task {
+                await guardCoordinator.handleNetworkOrWakeChange(reason: reason)
+            }
+        }
         let stamp = Fmt.timeHMSFormatter.string(from: Date())
 
         if isPageCurrentlyVisible {
+            refreshGuardRuntimeGroups()
             refreshPassiveLocalAuditAsync(diagnostics: cachedDiagnostics, ipAudit: cachedIPAudit)
         }
 
@@ -495,7 +760,12 @@ final class AIGuardService: ObservableObject {
                 guard self.lastKnownProxySelectionSignature != sig else { return }
                 self.lastKnownProxySelectionSignature = sig
                 if !wasEmpty {
-                    self.handleEnvironmentInvalidation(reason: "代理节点或系统代理切换")
+                    // 忽略门禁自身切 REJECT/放行 导致的签名变动，防止每 4 秒自激刷新
+                    if self.guardPolicy.isEnforcementEnabled,
+                       (Date().timeIntervalSince1970 - self.lastGuardSelfMutationTime) < 6.0 {
+                        return
+                    }
+                    self.handleEnvironmentInvalidation(reason: "代理节点或系统代理切换", isOSNetworkOrWakeChange: false)
                 }
             }
         }
@@ -520,6 +790,7 @@ final class AIGuardService: ObservableObject {
 
         if visible {
             refreshNotificationAuthStatus()
+            refreshGuardRuntimeGroups()
             refreshPassiveLocalAuditAsync(diagnostics: diagnostics, ipAudit: ipAudit)
             scanLocalLLMExposuresAsync()
             usageTelemetry.refreshIfNeeded()
@@ -608,6 +879,12 @@ final class AIGuardService: ObservableObject {
         ipAudit: IPPrivacyAuditService?,
         triggerNote: String = "手动检查出口"
     ) {
+        // 若强制保护正处于阻断/核验态，暂停向 Claude/ChatGPT 发送主动 trace 探针，防止向目标服务泄露坏出口！
+        if guardPolicy.isEnforcementEnabled && guardSnapshot.state.isActivelyBlocking {
+            lastObservationStatusText = "AI 出口强制保护正在阻断/核验中，已暂停向 Claude/ChatGPT 发送主动探测以防泄露"
+            return
+        }
+
         autoReprobeWorkItem?.cancel()
         autoReprobeWorkItem = nil
         activeCheckTask?.cancel()
@@ -669,6 +946,22 @@ final class AIGuardService: ObservableObject {
 
             self.refreshPassiveLocalAuditAsync(diagnostics: diagnostics, ipAudit: ipAudit)
             self.recomputeDerivedAlertState(ipAudit: ipAudit)
+
+            // 真实路由复核若发现 CN 直连或受限地区，立即触发状态机熔断！
+            if !freshDirectV4.isEmpty {
+                await self.guardCoordinator.updateKnownDirectCNIP(freshDirectV4)
+            }
+            if self.guardPolicy.isEnforcementEnabled {
+                if splitSnap.claudeWeb.state == .directExposureRisk {
+                    await self.guardCoordinator.handleRealRouteViolation(reason: .directExposureDetected(ip: splitSnap.claudeWeb.ip))
+                } else if splitSnap.openAIChatGPT.state == .directExposureRisk {
+                    await self.guardCoordinator.handleRealRouteViolation(reason: .directExposureDetected(ip: splitSnap.openAIChatGPT.ip))
+                } else if splitSnap.claudeWeb.state == .restrictedRegionRisk {
+                    await self.guardCoordinator.handleRealRouteViolation(reason: .restrictedRegion(countryCode: splitSnap.claudeWeb.countryCode, ip: splitSnap.claudeWeb.ip))
+                } else if splitSnap.openAIChatGPT.state == .restrictedRegionRisk {
+                    await self.guardCoordinator.handleRealRouteViolation(reason: .restrictedRegion(countryCode: splitSnap.openAIChatGPT.countryCode, ip: splitSnap.openAIChatGPT.ip))
+                }
+            }
         }
     }
 
@@ -1183,6 +1476,18 @@ final class AIGuardService: ObservableObject {
 
     private func recomputeDerivedAlertState(ipAudit: IPPrivacyAuditService? = nil) {
         var reasons: [String] = []
+
+        // -1. 强制出口保护失效告警（最高优先级，绝不假绿）
+        if guardPolicy.isEnforcementEnabled {
+            switch guardSnapshot.state {
+            case .enforcementLost(let loss):
+                reasons.append("AI 出口强制保护失效：\(loss.title)")
+            case .recoveryRequired(let msg):
+                reasons.append("AI 出口保护需要恢复配置：\(msg)")
+            default:
+                break
+            }
+        }
 
         // 0. 换节点防漏保护若处于开启态，清晰提醒用户换好节点后关闭恢复连接
         if cliNetblockStatus.isNetblocked {

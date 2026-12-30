@@ -1413,6 +1413,9 @@ private func runCoreRegressionSuite() async {
     }
 
     await DashboardAndAlertTests.run()
+    await AIGateStateTests.run()
+    await AIGateControllerTests.run()
+    await AIGuardProxyTests.run()
 
     if failedAssertions == 0 {
         print("✅ All \(passedAssertions) assertions passed!")

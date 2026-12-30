@@ -68,7 +68,11 @@ struct AIGuardPageView: View {
                         )
 
                     case .exitAndDiagnosis:
-                        // 分区 2：AI 出口保护主控台 + 一键分层诊断/官方状态页/基线对比/恢复提醒 + 活跃进程三跳链路
+                        // 分区 2：AI 出口强制保护（先验后放）+ 出口观测主控台 + 一键分层诊断 + 活跃进程三跳链路
+                        AIGuardFailClosedCardView(
+                            appState: appState,
+                            guardSvc: guardSvc
+                        )
                         AIExitHeroSectionView(
                             appState: appState,
                             guardSvc: guardSvc,
